@@ -89,12 +89,17 @@ def age_cache(seconds: float) -> None:
 
 
 def _hermes_version() -> str:
-    try:
-        from hermes_cli import __version__  # imported lazily: Hermes internals are not API, a failure must never break /health
+    """Hermes's version from its public package metadata. A source checkout reports 0.0.0 there: that reads as "unknown".
 
-        return str(__version__)
-    except Exception:  # noqa: BLE001 - any failure reads as "unknown"
+    No Hermes internals are imported (catalog rule 9); the app already learns the real version from Hermes's own status route.
+    """
+    try:
+        from importlib.metadata import version
+
+        found = version("hermes-agent")
+    except Exception:  # noqa: BLE001 - any failure reads as "unknown", never an error
         return "unknown"
+    return "unknown" if found in ("", "0.0.0") else found
 
 
 @router.get("/health")
