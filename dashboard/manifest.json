@@ -1,0 +1,10 @@
+{
+  "name": "positronick",
+  "label": "Positronick",
+  "description": "Positronick Agent companion: read-only catalog proxy for the phone and web app.",
+  "icon": "Package",
+  "version": "0.1.0",
+  "tab": { "path": "/positronick", "hidden": true },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

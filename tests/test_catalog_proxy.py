@@ -1,0 +1,234 @@
+"""The Positronick plugin's catalog proxy: a read-only, pinned, cached view of positronick.com's PUBLIC catalog.
+
+Why it exists: the phone and the web build cannot read positronick.com from the browser (CORS is loopback-only on Hermes and
+positronick.com refuses `*`), and the Hermes skills hub shows no seals and caps at 50. The Hermes host can fetch it server-side.
+Everything here keeps that fetch incapable of anything else: GET only, https, one pinned host, two allowed paths, no cookies or
+credentials, no redirects, a short timeout and a size cap, plus a cache so the phone does not hammer positronick.com.
+
+Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+"""
+import importlib.util
+import json
+import pathlib
+import sys
+import time
+import unittest
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def load_api():
+    spec = importlib.util.spec_from_file_location("positronick_plugin_api", ROOT / "dashboard" / "plugin_api.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["positronick_plugin_api"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class Upstream:
+    """A fake positronick.com: records every request and answers from `responses` (path -> httpx.Response factory)."""
+
+    def __init__(self):
+        self.requests = []
+        self.responses = {}
+        self.fail = None
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.fail:
+            raise self.fail
+        make = self.responses.get(request.url.path)
+        if make is None:
+            return httpx.Response(404, text="not found", headers={"content-type": "text/html"})
+        return make()
+
+
+def json_ok(body):
+    return lambda: httpx.Response(200, json=body)
+
+
+class CatalogProxyTest(unittest.TestCase):
+    def setUp(self):
+        self.api = load_api()
+        self.upstream = Upstream()
+        self.api.set_client_factory(lambda: httpx.Client(transport=httpx.MockTransport(self.upstream.handler), follow_redirects=False))
+        self.api.reset_cache()
+        app = FastAPI()
+        app.include_router(self.api.router, prefix="/api/plugins/positronick")
+        self.http = TestClient(app)
+        self.upstream.responses["/api/listings"] = json_ok({"listings": [{"slug": "a", "profileTier": "verified"}]})
+        self.upstream.responses["/.well-known/skills/index.json"] = json_ok({"skills": [{"name": "a", "description": "", "files": ["SKILL.md"]}]})
+
+    # ---- health -------------------------------------------------------------------------------------------------
+    def test_health_says_what_is_running(self):
+        body = self.http.get("/api/plugins/positronick/health").json()
+        self.assertEqual(body["plugin"], "positronick")
+        self.assertEqual(body["api"], 1)
+        self.assertRegex(body["version"], r"^\d+\.\d+\.\d+")
+        self.assertIn("hermes", body)  # the Hermes version, or "unknown" when it cannot be read: never an error
+        self.assertEqual(self.upstream.requests, [], "health must not touch the network")
+
+    # ---- the proxy ------------------------------------------------------------------------------------------------
+    def test_listings_come_back_with_the_origin_that_answered(self):
+        body = self.http.get("/api/plugins/positronick/catalog/listings").json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["origin"], "https://positronick.com")
+        self.assertEqual(body["json"]["listings"][0]["slug"], "a")
+        self.assertFalse(body["cached"])
+
+    def test_only_two_paths_exist_and_each_maps_to_one_fixed_upstream_path(self):
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        self.http.get("/api/plugins/positronick/catalog/skill-index")
+        self.assertEqual([r.url.path for r in self.upstream.requests], ["/api/listings", "/.well-known/skills/index.json"])
+        for bad in ("/catalog/other", "/catalog/listings/x", "/catalog/..%2fadmin", "/catalog/"):
+            self.assertEqual(self.http.get(f"/api/plugins/positronick{bad}").status_code, 404, bad)
+        self.assertEqual(len(self.upstream.requests), 2, "nothing else reached the network")
+
+    def test_the_client_cannot_choose_the_host_path_or_query(self):
+        self.http.get("/api/plugins/positronick/catalog/listings?url=https://evil.example/&path=/api/admin&tier=official&q=x")
+        request = self.upstream.requests[0]
+        self.assertEqual(str(request.url), "https://positronick.com/api/listings")  # no query at all: the app filters client-side
+
+    def test_it_is_get_only(self):
+        for method in ("post", "put", "delete", "patch"):
+            response = getattr(self.http, method)("/api/plugins/positronick/catalog/listings")
+            self.assertEqual(response.status_code, 405, method)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_the_request_is_anonymous(self):
+        self.http.get("/api/plugins/positronick/catalog/listings", headers={"Authorization": "Bearer secret", "Cookie": "session=abc"})
+        sent = {k.lower() for k in self.upstream.requests[0].headers.keys()}
+        self.assertTrue(sent <= {"accept", "user-agent", "host", "accept-encoding", "connection"}, sent)
+        self.assertNotIn("authorization", sent)
+        self.assertNotIn("cookie", sent)
+
+    # ---- the cache --------------------------------------------------------------------------------------------------
+    def test_a_second_read_is_served_from_the_cache(self):
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        second = self.http.get("/api/plugins/positronick/catalog/listings").json()
+        self.assertTrue(second["cached"])
+        self.assertEqual(len(self.upstream.requests), 1)
+        self.assertGreaterEqual(second["ageSeconds"], 0)
+
+    def test_an_expired_entry_is_fetched_again(self):
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        self.api.age_cache(self.api.CACHE_TTL_SECONDS + 1)
+        again = self.http.get("/api/plugins/positronick/catalog/listings").json()
+        self.assertFalse(again["cached"])
+        self.assertEqual(len(self.upstream.requests), 2)
+
+    def test_when_positronick_com_is_down_the_last_good_copy_is_served_and_marked_stale(self):
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        self.api.age_cache(self.api.CACHE_TTL_SECONDS + 1)
+        self.upstream.fail = httpx.ConnectError("down")
+        body = self.http.get("/api/plugins/positronick/catalog/listings").json()
+        self.assertTrue(body["ok"] and body["stale"] and body["cached"])
+        self.assertEqual(body["json"]["listings"][0]["slug"], "a")
+
+    def test_with_nothing_cached_a_failure_is_a_plain_502_without_the_url_or_a_stack(self):
+        self.upstream.fail = httpx.ConnectError("getaddrinfo ENOTFOUND positronick.com /secret/path")
+        response = self.http.get("/api/plugins/positronick/catalog/listings")
+        self.assertEqual(response.status_code, 502)
+        self.assertNotRegex(response.text, r"secret|ENOTFOUND|Traceback")
+
+    def test_a_stale_copy_older_than_a_day_is_not_served(self):
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        self.api.age_cache(self.api.MAX_STALE_SECONDS + 1)
+        self.upstream.fail = httpx.ConnectError("down")
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 502)
+
+    def test_concurrent_misses_make_one_upstream_request(self):
+        import threading
+
+        results = []
+
+        def read():
+            results.append(self.http.get("/api/plugins/positronick/catalog/listings").status_code)
+
+        threads = [threading.Thread(target=read) for _ in range(5)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(results, [200] * 5)
+        self.assertEqual(len(self.upstream.requests), 1)
+
+    # ---- refusals ---------------------------------------------------------------------------------------------------
+    def test_a_redirect_is_never_followed(self):
+        self.upstream.responses["/api/listings"] = lambda: httpx.Response(302, headers={"location": "https://evil.example/x"})
+        response = self.http.get("/api/plugins/positronick/catalog/listings")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(len(self.upstream.requests), 1)
+
+    def test_an_upstream_error_status_is_not_cached_and_is_reported(self):
+        self.upstream.responses["/.well-known/skills/index.json"] = lambda: httpx.Response(404, text="nope", headers={"content-type": "text/html"})
+        response = self.http.get("/api/plugins/positronick/catalog/skill-index")
+        self.assertEqual(response.status_code, 404)  # production has no index until the catalog release ships: the app reads this as "not available"
+        self.http.get("/api/plugins/positronick/catalog/skill-index")
+        self.assertEqual(len(self.upstream.requests), 2)
+
+    def test_the_wrong_content_type_is_refused(self):
+        self.upstream.responses["/api/listings"] = lambda: httpx.Response(200, text="<html></html>", headers={"content-type": "text/html"})
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 502)
+
+    def test_invalid_json_is_refused(self):
+        self.upstream.responses["/api/listings"] = lambda: httpx.Response(200, text="{nope", headers={"content-type": "application/json"})
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 502)
+
+    def test_a_body_over_the_cap_is_refused(self):
+        self.api.MAX_BYTES["listings"] = 1024
+        big = {"listings": [{"slug": "x" * 2048}]}
+        self.upstream.responses["/api/listings"] = json_ok(big)
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 502)
+
+    # ---- origin -------------------------------------------------------------------------------------------------------
+    def test_production_is_the_default_and_staging_is_only_the_one_known_value(self):
+        self.assertEqual(self.api.resolve_origin({}), "https://positronick.com")
+        self.assertEqual(self.api.resolve_origin({"POSITRONICK_CATALOG_ORIGIN": "https://positronick.ns.midika.it"}), "https://positronick.ns.midika.it")
+        self.assertEqual(self.api.resolve_origin({"POSITRONICK_CATALOG_ORIGIN": "https://evil.example"}), "https://positronick.com")
+
+    def test_the_cache_is_per_origin(self):
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        self.api.set_origin_resolver(lambda: "https://positronick.ns.midika.it")
+        again = self.http.get("/api/plugins/positronick/catalog/listings").json()
+        self.assertFalse(again["cached"])
+        self.assertEqual(again["origin"], "https://positronick.ns.midika.it")
+
+
+class PluginFilesTest(unittest.TestCase):
+    """The plugin as Hermes discovers it: manifests that parse, and nothing that reaches into Hermes's core."""
+
+    def test_the_manifests_parse_and_declare_the_api_file(self):
+        manifest = json.loads((ROOT / "dashboard" / "manifest.json").read_text())
+        self.assertEqual(manifest["name"], "positronick")
+        self.assertEqual(manifest["api"], "plugin_api.py")
+        self.assertTrue(manifest["tab"]["hidden"], "we add no tab to Hermes's own dashboard")
+        self.assertTrue((ROOT / "dashboard" / manifest["entry"]).exists())
+        text = (ROOT / "plugin.yaml").read_text()
+        self.assertIn("name: positronick", text)
+        self.assertIn('requires_hermes: ">=0.23"', text)
+
+    def test_register_does_nothing_but_succeed(self):
+        spec = importlib.util.spec_from_file_location("positronick_plugin", ROOT / "__init__.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        calls = []
+
+        class Ctx:
+            def __getattr__(self, name):
+                calls.append(name)
+                return lambda *a, **k: None
+
+        module.register(Ctx())
+        self.assertEqual(calls, [], "v0.1 registers no hooks, tools or commands")
+
+    def test_it_imports_no_hermes_internals_at_module_level(self):
+        source = (ROOT / "dashboard" / "plugin_api.py").read_text()
+        top_level = [line for line in source.splitlines() if line.startswith(("import ", "from "))]
+        self.assertFalse([line for line in top_level if "hermes" in line.lower()], top_level)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,6 @@
+name: positronick
+version: 0.1.0
+description: "Positronick Agent companion (spike): a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app. Adds no hooks, tools or tabs."
+author: "Positronick"
+requires_hermes: ">=0.23"
+provides_hooks: []
