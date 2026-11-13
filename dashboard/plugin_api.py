@@ -1,23 +1,31 @@
 """Positronick plugin API, mounted by Hermes at /api/plugins/positronick/ (behind the dashboard's normal auth).
 
-Routes (v0.1, all GET):
-  /health                 -> {plugin, version, api, hermes}   (the app's feature test: 404 means "not installed")
+Routes:
+  /health                 -> {plugin, version, api, hermes, features}   (the app's feature test: 404 means "not installed")
   /catalog/listings       -> positronick.com /api/listings, cached
   /catalog/skill-index    -> positronick.com /.well-known/skills/index.json, cached
+  /ticket-meta            -> GET items of one board (v0.2, plugin-owned size / due / milestone)
+  /ticket-meta/export     -> GET every row (declared before the two-segment item route)
+  /ticket-meta/{board}/{task_id} -> PUT one item
+  /ticket-meta/prune      -> POST delete rows the board no longer has (dry run by default)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
 fresh; the last good copy up to a day old is served, marked stale, when positronick.com is unreachable).
 
 Documented surfaces only: FastAPI + httpx (both ship with Hermes). Handlers are plain `def`, which Hermes runs in a worker
-thread, so a slow fetch never blocks its event loop. Imports no Hermes internals at module level.
+thread, so a slow fetch never blocks its event loop. Imports no Hermes internals at module level; the ticket-meta storage
+module (pure stdlib sqlite3) is loaded by file path because Hermes loads this file outside a package.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
@@ -25,8 +33,25 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.1.0"
-API_VERSION = 1
+PLUGIN_VERSION = "0.2.0"
+API_VERSION = 2
+FEATURES = ["catalog", "ticket_meta"]
+
+
+def _load_ticket_meta():
+    """Load ticket_meta.py by path (Hermes loads this file outside a package), reusing sys.modules."""
+    name = "positronick_ticket_meta"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "ticket_meta.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ticket_meta = _load_ticket_meta()
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"
@@ -104,7 +129,8 @@ def _hermes_version() -> str:
 
 @router.get("/health")
 def health() -> Dict[str, Any]:
-    return {"plugin": PLUGIN_NAME, "version": PLUGIN_VERSION, "api": API_VERSION, "hermes": _hermes_version()}
+    return {"plugin": PLUGIN_NAME, "version": PLUGIN_VERSION, "api": API_VERSION,
+            "hermes": _hermes_version(), "features": list(FEATURES)}
 
 
 class _Refused(Exception):
@@ -190,3 +216,62 @@ def catalog_listings() -> JSONResponse:
 @router.get("/catalog/skill-index")
 def catalog_skill_index() -> JSONResponse:
     return _read("skill-index")
+
+
+# -- ticket meta (v0.2) ------------------------------------------------------------------------------------------------
+def _meta_error(message: str, status: int = 400) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": message}, status_code=status)
+
+
+@router.get("/ticket-meta/export")
+def ticket_meta_export(board: Optional[str] = None) -> JSONResponse:
+    try:
+        items = ticket_meta.export_items(board)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"items": items})
+
+
+@router.get("/ticket-meta")
+def ticket_meta_list(board: Optional[str] = None, ids: Optional[str] = None) -> JSONResponse:
+    if board is None:
+        return _meta_error("board is required.")
+    try:
+        wanted = None
+        if ids is not None:
+            wanted = [part.strip() for part in ids.split(",") if part.strip()]
+            if len(wanted) > 500:
+                return _meta_error("ids is limited to 500 task ids.")
+        items = ticket_meta.get_items(board, wanted)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"items": items})
+
+
+@router.post("/ticket-meta/prune")
+def ticket_meta_prune(body: Dict[str, Any]) -> JSONResponse:
+    if "board" not in body:
+        return _meta_error("board is required.")
+    try:
+        result = ticket_meta.prune(
+            body["board"],
+            body.get("live_ids"),
+            dry_run=body.get("dry_run", True),
+            allow_empty=body.get("allow_empty", False),
+        )
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse(result)
+
+
+@router.put("/ticket-meta/{board}/{task_id}")
+def ticket_meta_put(board: str, task_id: str, body: Dict[str, Any]) -> JSONResponse:
+    payload = dict(body)
+    if_updated_at = payload.pop("if_updated_at", None)
+    try:
+        item = ticket_meta.put_item(board, task_id, payload, if_updated_at=if_updated_at, updated_by="app")
+    except ticket_meta.ConflictError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "current": exc.current}, status_code=409)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True, "item": item})

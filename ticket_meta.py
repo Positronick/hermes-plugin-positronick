@@ -1,0 +1,326 @@
+"""Plugin-owned ticket metadata (v0.2): size / due / milestone per kanban ticket.
+
+Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
+only for the one documented helper). One database per Hermes ROOT home, not per profile:
+
+    <root home>/plugin-data/positronick/data.db
+
+So a bot tool running in profile ``scout`` writes the same file the dashboard (which has no profile)
+reads. Delete that one folder by hand to drop every value.
+
+Tri-state per field:
+    column NULL   -> no plugin value (the ticket itself says nothing, as far as this plugin knows)
+    "" / 0        -> explicitly none (size "", due "", milestone false)
+    a value       -> set
+
+``updated_at`` is unix milliseconds. Rows whose fields are all NULL are kept (with their last
+``updated_at``/``updated_by``); they are indistinguishable from "never set" on read.
+"""
+from __future__ import annotations
+
+import datetime as _datetime
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional
+
+PLUGIN_NAME = "positronick"
+SCHEMA_VERSION = 1
+
+_BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_DUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_SIZES = frozenset({"S", "M", "L", "XL"})
+_FIELDS = ("size", "due", "milestone")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ticket_meta (
+    board      TEXT    NOT NULL,
+    task_id    TEXT    NOT NULL,
+    size       TEXT,
+    due        TEXT,
+    milestone  INTEGER,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT,
+    PRIMARY KEY (board, task_id)
+);
+CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
+"""
+
+
+class ConflictError(Exception):
+    """``if_updated_at`` did not match. ``current`` is the row as it is now (None when absent)."""
+
+    def __init__(self, message: str, current: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.message = message
+        self.current = current
+
+
+# -- location ---------------------------------------------------------------------------------------------------------
+def db_path() -> Path:
+    """``<root home>/plugin-data/positronick/data.db``; the ROOT home, never the active profile's."""
+    from hermes_constants import get_default_hermes_root  # lazy: no Hermes import at module load
+
+    return Path(get_default_hermes_root()) / "plugin-data" / PLUGIN_NAME / "data.db"
+
+
+def _open(path: Path) -> sqlite3.Connection:
+    """Open with WAL + busy_timeout. The first WAL switch can lose a race with another opener."""
+    conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    for attempt in range(20):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            break
+        except sqlite3.OperationalError:
+            if attempt == 19:
+                conn.close()
+                raise
+            time.sleep(0.05)
+    return conn
+
+
+def connect() -> sqlite3.Connection:
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = _open(path)
+    init_db(conn)
+    return conn
+
+
+@contextmanager
+def _connection():
+    conn = connect()
+    try:
+        with conn:  # commit on success, roll back on error
+            yield conn
+    finally:
+        conn.close()
+
+
+# -- schema -----------------------------------------------------------------------------------------------------------
+def init_db(conn: Optional[sqlite3.Connection] = None) -> None:
+    """Create the schema, then apply additive migrations up to SCHEMA_VERSION. Idempotent."""
+    own = conn is None
+    if own:
+        path = db_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = _open(path)
+    try:
+        with conn:
+            conn.executescript(_SCHEMA)
+            row = conn.execute("SELECT MAX(v) FROM schema_version").fetchone()
+            current = int(row[0]) if row and row[0] is not None else 0
+            while current < SCHEMA_VERSION:
+                current += 1
+                # Future versions append their ALTER/CREATE statements here, one step at a time.
+                conn.execute("INSERT INTO schema_version (v) VALUES (?)", (current,))
+    finally:
+        if own:
+            conn.close()
+
+
+# -- validation -------------------------------------------------------------------------------------------------------
+def validate_board(value: Any) -> str:
+    if not isinstance(value, str) or not _BOARD_RE.fullmatch(value):
+        raise ValueError("board must be a lowercase slug: letters, digits, '-' or '_', 1-64 characters, "
+                         "starting with a letter or digit.")
+    return value
+
+
+def validate_task_id(value: Any) -> str:
+    if not isinstance(value, str) or not _TASK_ID_RE.fullmatch(value):
+        raise ValueError("task_id must be 1-64 characters of letters, digits, '.', '_' or '-'.")
+    return value
+
+
+def validate_size(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("size must be one of S, M, L, XL, or an empty string for none.")
+    normalized = value.upper()
+    if normalized == "":
+        return ""
+    if normalized not in _SIZES:
+        raise ValueError("size must be one of S, M, L, XL, or an empty string for none.")
+    return normalized
+
+
+def validate_due(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("due must be a date as YYYY-MM-DD, or an empty string for none.")
+    if value == "":
+        return ""
+    if not _DUE_RE.fullmatch(value):
+        raise ValueError("due must be a date as YYYY-MM-DD, or an empty string for none.")
+    try:
+        parsed = _datetime.date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"due is not a real calendar date: {value}.") from None
+    if not 2000 <= parsed.year <= 2100:
+        raise ValueError("due must be between 2000-01-01 and 2100-12-31.")
+    return value
+
+
+def validate_milestone(value: Any) -> Optional[bool]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError("milestone must be true, false, 0 or 1.")
+
+
+def normalize_updates(updates: Any) -> Dict[str, Any]:
+    """Validate a partial update and return database values (size/due str, milestone 0/1/None).
+
+    Only the keys present are returned. Unknown fields are rejected; a key mapped to None clears
+    the column back to "no plugin value".
+    """
+    if not isinstance(updates, dict):
+        raise ValueError("the update must be a JSON object.")
+    unknown = sorted(set(updates) - set(_FIELDS))
+    if unknown:
+        raise ValueError(f"unknown field(s): {', '.join(unknown)}. Allowed: size, due, milestone.")
+    clean: Dict[str, Any] = {}
+    for key, raw in updates.items():
+        if key == "size":
+            clean["size"] = validate_size(raw)
+        elif key == "due":
+            clean["due"] = validate_due(raw)
+        elif key == "milestone":
+            milestone = validate_milestone(raw)
+            clean["milestone"] = None if milestone is None else int(milestone)
+    return clean
+
+
+def _validate_if_updated_at(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("if_updated_at must be the integer updated_at of the row you read, or null.")
+    return value
+
+
+# -- reads / writes ---------------------------------------------------------------------------------------------------
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _item(row: sqlite3.Row) -> Dict[str, Any]:
+    milestone = row["milestone"]
+    return {
+        "size": row["size"],
+        "due": row["due"],
+        "milestone": None if milestone is None else bool(milestone),
+        "updated_at": int(row["updated_at"]),
+        "updated_by": row["updated_by"],
+    }
+
+
+def _row_items(rows: Iterable[sqlite3.Row]) -> Dict[str, Dict[str, Any]]:
+    return {row["task_id"]: _item(row) for row in rows}
+
+
+def get_items(board: Any, ids: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """Every row of *board* (optionally limited to *ids*) keyed by task_id."""
+    board = validate_board(board)
+    task_ids = None
+    if ids is not None:
+        task_ids = [validate_task_id(task_id) for task_id in ids]
+        if not task_ids:
+            return {}
+    sql = "SELECT * FROM ticket_meta WHERE board = ?"
+    params: List[Any] = [board]
+    if task_ids is not None:
+        sql += f" AND task_id IN ({', '.join('?' for _ in task_ids)})"
+        params.extend(task_ids)
+    sql += " ORDER BY task_id"
+    with _connection() as conn:
+        return _row_items(conn.execute(sql, params).fetchall())
+
+
+def put_item(board: Any, task_id: Any, updates: Any, *, if_updated_at: Any = None,
+             updated_by: Optional[str] = None) -> Dict[str, Any]:
+    """Apply a partial update. Raises ValueError on bad input, ConflictError on a stale precondition."""
+    board = validate_board(board)
+    task_id = validate_task_id(task_id)
+    clean = normalize_updates(updates)
+    expected = _validate_if_updated_at(if_updated_at)
+    with _connection() as conn:
+        # Take the write lock BEFORE reading the row: with the default deferred transaction two writers can both read the same
+        # updated_at, both pass the precondition below, and the second silently overwrites the first.
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM ticket_meta WHERE board = ? AND task_id = ?",
+                           (board, task_id)).fetchone()
+        if expected is not None:
+            if row is None:
+                raise ConflictError("There is no ticket metadata for this ticket yet.", None)
+            if int(row["updated_at"]) != expected:
+                raise ConflictError("The ticket metadata changed since you read it.", _item(row))
+        now = _now_ms()
+        if row is None:
+            values = {key: clean.get(key) for key in _FIELDS}
+            conn.execute(
+                "INSERT INTO ticket_meta (board, task_id, size, due, milestone, updated_at, updated_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (board, task_id, values["size"], values["due"], values["milestone"], now, updated_by),
+            )
+        else:
+            merged = {key: (clean[key] if key in clean else row[key]) for key in _FIELDS}
+            conn.execute(
+                "UPDATE ticket_meta SET size = ?, due = ?, milestone = ?, updated_at = ?, updated_by = ? "
+                "WHERE board = ? AND task_id = ?",
+                (merged["size"], merged["due"], merged["milestone"], now,
+                 updated_by if updated_by is not None else row["updated_by"], board, task_id),
+            )
+        stored = conn.execute("SELECT * FROM ticket_meta WHERE board = ? AND task_id = ?",
+                              (board, task_id)).fetchone()
+    return _item(stored)
+
+
+def export_items(board: Any = None) -> List[Dict[str, Any]]:
+    """Every row as a flat object. *board* limits it to one board."""
+    sql = "SELECT * FROM ticket_meta"
+    params: List[Any] = []
+    if board is not None:
+        sql += " WHERE board = ?"
+        params.append(validate_board(board))
+    sql += " ORDER BY board, task_id"
+    with _connection() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [{"board": row["board"], "task_id": row["task_id"], **_item(row)} for row in rows]
+
+
+def prune(board: Any, live_ids: Any, dry_run: bool = True, allow_empty: bool = False) -> Dict[str, Any]:
+    """Delete (or just report) rows of *board* whose task_id is not in *live_ids*."""
+    board = validate_board(board)
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be true or false.")
+    if not isinstance(allow_empty, bool):
+        raise ValueError("allow_empty must be true or false.")
+    if not isinstance(live_ids, (list, tuple)):
+        raise ValueError("live_ids must be a list of task ids.")
+    live = {validate_task_id(task_id) for task_id in live_ids}
+    if not live and not allow_empty:
+        raise ValueError("Refusing to prune with an empty live_ids list; pass allow_empty: true to "
+                         "delete every row of this board.")
+    with _connection() as conn:
+        rows = conn.execute("SELECT task_id FROM ticket_meta WHERE board = ? ORDER BY task_id",
+                            (board,)).fetchall()
+        dead = [row["task_id"] for row in rows if row["task_id"] not in live]
+        if not dry_run and dead:
+            conn.executemany("DELETE FROM ticket_meta WHERE board = ? AND task_id = ?",
+                             [(board, task_id) for task_id in dead])
+    if dry_run:
+        return {"dry_run": True, "would_delete": dead}
+    return {"dry_run": False, "deleted": dead}
