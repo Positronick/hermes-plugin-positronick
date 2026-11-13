@@ -8,6 +8,10 @@ Routes:
   /ticket-meta/export     -> GET every row (declared before the two-segment item route)
   /ticket-meta/{board}/{task_id} -> PUT one item
   /ticket-meta/prune      -> POST delete rows the board no longer has (dry run by default)
+  /pins                   -> GET pins of one chat, or changes since a seq (v0.3)
+  /pins/export            -> GET every pin and keep flag (declared before the item route)
+  /pins/{pin_id}          -> PUT create/update, DELETE tombstone
+  /pin-keep/{chat}        -> GET/PUT whether Hermes' session "pinned" flag was set by us
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -33,9 +37,9 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.2.0"
-API_VERSION = 2
-FEATURES = ["catalog", "ticket_meta"]
+PLUGIN_VERSION = "0.3.0"
+API_VERSION = 3
+FEATURES = ["catalog", "ticket_meta", "pins"]
 
 
 def _load_ticket_meta():
@@ -51,7 +55,21 @@ def _load_ticket_meta():
     return module
 
 
+def _load_pins():
+    """Load pins.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
+    name = "positronick_pins"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "pins.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
+pins = _load_pins()
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"
@@ -275,3 +293,68 @@ def ticket_meta_put(board: str, task_id: str, body: Dict[str, Any]) -> JSONRespo
     except ValueError as exc:
         return _meta_error(str(exc))
     return JSONResponse({"ok": True, "item": item})
+
+
+# -- pins (v0.3) -------------------------------------------------------------------------------------------------------
+@router.get("/pins/export")
+def pins_export() -> JSONResponse:
+    try:
+        return JSONResponse(pins.export_pins())
+    except ValueError as exc:
+        return _meta_error(str(exc))
+
+
+@router.get("/pins")
+def pins_list(chat: Optional[str] = None, since: Optional[int] = None,
+              bot: Optional[str] = None) -> JSONResponse:
+    try:
+        result = pins.list_pins(chat=chat, since=since, include_deleted=False)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    if bot is not None:
+        result["pins"] = [pin for pin in result["pins"] if pin["bot"] == bot]
+    return JSONResponse(result)
+
+
+@router.put("/pins/{pin_id}")
+def pins_put(pin_id: str, body: Dict[str, Any]) -> JSONResponse:
+    payload = dict(body)
+    if_updated_at = payload.pop("if_updated_at", None)
+    try:
+        pin = pins.put_pin(pin_id, payload, if_updated_at=if_updated_at, updated_by="app")
+    except pins.ConflictError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "current": exc.current}, status_code=409)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True, "pin": pin})
+
+
+@router.delete("/pins/{pin_id}")
+def pins_delete(pin_id: str, if_updated_at: Optional[int] = None) -> JSONResponse:
+    try:
+        pin = pins.delete_pin(pin_id, if_updated_at=if_updated_at, updated_by="app")
+    except pins.ConflictError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "current": exc.current}, status_code=409)
+    except ValueError as exc:
+        return _meta_error(str(exc), 404 if "not found" in str(exc) else 400)
+    return JSONResponse({"ok": True, "pin": pin})
+
+
+@router.put("/pin-keep/{chat}")
+def pin_keep_put(chat: str, body: Dict[str, Any]) -> JSONResponse:
+    if "set_by_us" not in body:
+        return _meta_error("set_by_us is required.")
+    try:
+        pins.set_keep(chat, body["set_by_us"])
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True})
+
+
+@router.get("/pin-keep/{chat}")
+def pin_keep_get(chat: str) -> JSONResponse:
+    try:
+        value = pins.get_keep(chat)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"set_by_us": value})

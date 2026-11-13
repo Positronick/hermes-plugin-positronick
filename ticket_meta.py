@@ -1,5 +1,8 @@
 """Plugin-owned ticket metadata (v0.2): size / due / milestone per kanban ticket.
 
+This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
+``pin_keep`` tables used by ``pins.py``), so either module can open a database the other created.
+
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
 
@@ -27,7 +30,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 PLUGIN_NAME = "positronick"
-SCHEMA_VERSION = 1
+# One schema chain for the whole plugin database: v1 ticket_meta, v2 pins + pin_keep. Both
+# ticket_meta.py and pins.py open through this module, so either can upgrade a database the other
+# created. Additive only: CREATE ... IF NOT EXISTS keeps existing rows.
+SCHEMA_VERSION = 2
 
 _BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -46,6 +52,39 @@ CREATE TABLE IF NOT EXISTS ticket_meta (
     updated_at INTEGER NOT NULL,
     updated_by TEXT,
     PRIMARY KEY (board, task_id)
+);
+CREATE TABLE IF NOT EXISTS pins (
+    id          TEXT PRIMARY KEY,
+    scope       TEXT    NOT NULL,
+    bot         TEXT    NOT NULL,
+    chat        TEXT    NOT NULL,
+    message_uid TEXT    NOT NULL,
+    row_id      INTEGER,
+    role        TEXT    NOT NULL,
+    snapshot    TEXT    NOT NULL,
+    snippet     TEXT    NOT NULL,
+    msg_at      INTEGER,
+    note        TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    deleted_at  INTEGER,
+    seq         INTEGER NOT NULL,
+    updated_by  TEXT
+);
+CREATE INDEX IF NOT EXISTS pins_chat_seq ON pins (chat, seq);
+CREATE INDEX IF NOT EXISTS pins_seq ON pins (seq);
+-- At most one LIVE pin per message: two devices pinning the same message converge on one pin.
+CREATE UNIQUE INDEX IF NOT EXISTS pins_live_unique
+    ON pins (scope, chat, message_uid) WHERE deleted_at IS NULL;
+CREATE TABLE IF NOT EXISTS pin_keep (
+    chat        TEXT PRIMARY KEY,
+    set_by_us   INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+-- Highest seq ever handed out, kept when a purge removes the newest tombstone, so a number is never reused.
+CREATE TABLE IF NOT EXISTS pin_seq_floor (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    seq INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """

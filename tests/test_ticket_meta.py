@@ -228,12 +228,12 @@ class RoutesTest(TempHome):
     def put(self, board, task_id, body):
         return self.http.put(f"{self.base}/ticket-meta/{board}/{task_id}", json=body)
 
-    def test_health_reports_api_2_and_the_features(self):
+    def test_health_reports_api_3_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 2)
-        self.assertEqual(body["version"], "0.2.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta"])
+        self.assertEqual(body["api"], 3)
+        self.assertEqual(body["version"], "0.3.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins"])
 
     def test_get_is_empty_before_anything_is_set(self):
         response = self.http.get(f"{self.base}/ticket-meta", params={"board": "scout"})
@@ -381,8 +381,8 @@ class ToolsTest(TempHome):
     def call(self, name, args):
         return json.loads(self.ctx.tools[name]["handler"](args))
 
-    def test_register_registers_both_tools_and_the_prompt_section(self):
-        self.assertEqual(sorted(self.ctx.tools), ["ticket_meta_get", "ticket_meta_set"])
+    def test_register_registers_all_three_tools_and_the_prompt_section(self):
+        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "ticket_meta_get", "ticket_meta_set"])
         for entry in self.ctx.tools.values():
             self.assertEqual(entry["toolset"], "positronick")
             self.assertEqual(entry["schema"]["parameters"]["type"], "object")
@@ -482,11 +482,13 @@ class MigrationTest(TempHome):
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("ticket_meta", tables)
+            self.assertIn("pins", tables)
+            self.assertIn("pin_keep", tables)
             self.assertIn("schema_version", tables)
-            self.assertEqual(conn.execute("SELECT v FROM schema_version").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 2)
         self.meta.init_db()  # idempotent
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 2)
 
 
 if __name__ == "__main__":

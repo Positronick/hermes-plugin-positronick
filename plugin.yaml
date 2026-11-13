@@ -1,9 +1,10 @@
 name: positronick
-version: 0.2.0
-description: "Positronick Agent companion: a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app, plus plugin-owned ticket metadata (size, due date, milestone) with two bot tools and four REST routes. Adds no hooks or tabs."
+version: 0.3.0
+description: "Positronick Agent companion: a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app, plus plugin-owned ticket metadata (size, due date, milestone) and chat pins, with three bot tools and REST routes. Adds no hooks or tabs."
 author: "Positronick"
 requires_hermes: ">=0.23"
 provides_tools:
   - ticket_meta_get
   - ticket_meta_set
+  - pins_list
 provides_hooks: []

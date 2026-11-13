@@ -1,9 +1,9 @@
 {
   "name": "positronick",
   "label": "Positronick",
-  "description": "Positronick Agent companion: read-only catalog proxy plus plugin-owned ticket metadata (size, due, milestone).",
+  "description": "Positronick Agent companion: read-only catalog proxy plus plugin-owned ticket metadata (size, due, milestone) and chat pins.",
   "icon": "Package",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "tab": { "path": "/positronick", "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"

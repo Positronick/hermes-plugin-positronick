@@ -1,13 +1,13 @@
-"""Positronick Agent companion plugin (v0.2).
+"""Positronick Agent companion plugin (v0.3).
 
-The agent half registers two tools (``ticket_meta_get`` / ``ticket_meta_set``, toolset
-``positronick``) plus one short system-prompt section. The values live in plugin-owned sqlite
-storage (``ticket_meta.py``, ``<root home>/plugin-data/positronick/data.db``), so they survive
-Hermes updates and are visible to every profile with this plugin installed. The dashboard half
-(``dashboard/plugin_api.py``) serves the same rows over REST.
+The agent half registers three tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list``,
+toolset ``positronick``) plus one short system-prompt section. The values live in plugin-owned
+sqlite storage (``ticket_meta.py`` and ``pins.py``, ``<root home>/plugin-data/positronick/data.db``),
+so they survive Hermes updates and are visible to every profile with this plugin installed. The
+dashboard half (``dashboard/plugin_api.py``) serves the same rows over REST.
 
-Documented surfaces only: no hooks, no core edits. ``ticket_meta.py`` is loaded by file path
-because Hermes loads a plugin's ``__init__.py`` outside a package.
+Documented surfaces only: no hooks, no core edits. ``ticket_meta.py`` and ``pins.py`` are loaded by
+file path because Hermes loads a plugin's ``__init__.py`` outside a package.
 """
 from __future__ import annotations
 
@@ -47,6 +47,22 @@ def _load_ticket_meta():
 
 
 ticket_meta = _load_ticket_meta()
+
+
+def _load_pins():
+    """Load pins.py by path (same module name and path as dashboard/plugin_api.py)."""
+    name = "positronick_pins"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = PLUGIN_DIR / "pins.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+pins = _load_pins()
 
 
 def _env(name: str) -> str:
@@ -149,7 +165,25 @@ def make_handlers(ctx):
             return _error(str(exc))
         return json.dumps({"ok": True, "board": board, "task_id": task_id, "item": item})
 
-    return handle_get, handle_set
+    def handle_pins_list(args: Dict[str, Any], **_kwargs: Any) -> str:
+        unknown = sorted(set(args) - {"chat", "bot"})
+        if unknown:
+            return _error(f"Unknown parameter(s): {', '.join(unknown)}. Allowed: chat, bot.")
+        try:
+            result = pins.list_pins(chat=args.get("chat"), since=None, include_deleted=False)
+        except ValueError as exc:
+            return _error(str(exc))
+        rows = result["pins"]
+        if args.get("bot") is not None:
+            rows = [row for row in rows if row["bot"] == args["bot"]]
+        rows = sorted(rows, key=lambda row: row["seq"], reverse=True)[:50]
+        return json.dumps({"ok": True, "pins": [
+            {"id": row["id"], "scope": row["scope"], "bot": row["bot"], "chat": row["chat"],
+             "role": row["role"], "snippet": row["snippet"], "note": row["note"], "msg_at": row["msg_at"]}
+            for row in rows
+        ]})
+
+    return handle_get, handle_set, handle_pins_list
 
 
 def _task_id_prop() -> Dict[str, Any]:
@@ -202,11 +236,29 @@ TICKET_META_SET_SCHEMA = {
 }
 
 
+PINS_LIST_SCHEMA = {
+    "name": "pins_list",
+    "description": ("List the live pinned chat messages, newest first (at most 50). Optionally filter "
+                    "by chat session id and/or bot profile. Returns id, scope, bot, chat, role, "
+                    "snippet, note and msg_at; the message body is not included."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "chat": {"type": "string", "description": "Chat session id to filter by."},
+            "bot": {"type": "string", "description": "Bot profile name to filter by."},
+        },
+        "additionalProperties": False,
+    },
+}
+
+
 def register(ctx) -> None:
-    handle_get, handle_set = make_handlers(ctx)
+    handle_get, handle_set, handle_pins_list = make_handlers(ctx)
     ctx.register_tool(name="ticket_meta_get", toolset=TOOLSET, schema=TICKET_META_GET_SCHEMA,
                       handler=handle_get, emoji="📐")
     ctx.register_tool(name="ticket_meta_set", toolset=TOOLSET, schema=TICKET_META_SET_SCHEMA,
                       handler=handle_set, emoji="📐")
+    ctx.register_tool(name="pins_list", toolset=TOOLSET, schema=PINS_LIST_SCHEMA,
+                      handler=handle_pins_list, emoji="📌")
     ctx.register_system_prompt_section(id=SYSTEM_PROMPT_SECTION_ID, content=SYSTEM_PROMPT_CONTENT,
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
