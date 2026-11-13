@@ -74,7 +74,21 @@ def _board(args: Dict[str, Any]) -> str:
 
 
 def _updated_by() -> str:
-    return _env("HERMES_PROFILE_NAME") or _env("HERMES_PROFILE") or "bot"
+    """The bot's profile: the dispatcher's env when it says, else the session's own home (<root>/profiles/<name>).
+
+    A chat session on the attached gateway has no HERMES_PROFILE* env (found in the dev rehearsal), but its Hermes home is the
+    profile's directory. The plain root home is the default profile.
+    """
+    named = _env("HERMES_PROFILE_NAME") or _env("HERMES_PROFILE")
+    if named:
+        return named
+    try:
+        from hermes_constants import get_hermes_home  # lazy: the one documented helper, no Hermes import at module load
+
+        home = Path(get_hermes_home())
+    except Exception:  # noqa: BLE001 - a name is nice to have, never a reason to refuse a write
+        return "bot"
+    return home.name if home.parent.name == "profiles" else "default"
 
 
 def _not_found_reason(task_id: str, raw: Any) -> Optional[str]:

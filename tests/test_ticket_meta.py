@@ -422,7 +422,21 @@ class ToolsTest(TempHome):
         os.environ["HERMES_PROFILE"] = "other"
         self.assertEqual(self.call("ticket_meta_set", {"size": "S"})["item"]["updated_by"], "other")
         os.environ.pop("HERMES_PROFILE")
-        self.assertEqual(self.call("ticket_meta_set", {"size": "M"})["item"]["updated_by"], "bot")
+        # No env at all: the plain home is the default profile.
+        self.assertEqual(self.call("ticket_meta_set", {"size": "M"})["item"]["updated_by"], "default")
+
+    # Found in the dev rehearsal: a chat session on the attached gateway has no HERMES_PROFILE* env, so every value read "bot".
+    # The session's own Hermes home names its profile (<root>/profiles/<name>).
+    def test_set_names_the_profile_from_its_home_when_the_env_does_not(self):
+        os.environ["HERMES_KANBAN_TASK"] = "t1"
+        os.environ["HERMES_KANBAN_BOARD"] = "scout"
+        root = self.home
+        os.environ["HERMES_HOME"] = os.path.join(root, "profiles", "scout")
+        os.makedirs(os.environ["HERMES_HOME"], exist_ok=True)
+        body = self.call("ticket_meta_set", {"size": "XL"})
+        self.assertEqual(body["item"]["updated_by"], "scout")
+        # ... and it is still the ROOT file (the same row the dashboard reads).
+        self.assertTrue(os.path.exists(os.path.join(root, "plugin-data", "positronick", "data.db")))
 
     def test_set_for_another_ticket_checks_kanban_first(self):
         os.environ["HERMES_KANBAN_TASK"] = "t1"

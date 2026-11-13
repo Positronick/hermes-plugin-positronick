@@ -50,7 +50,8 @@ it is indistinguishable from “never set”.
 ### Bot tools
 `ticket_meta_get(task_id?, board?)` and `ticket_meta_set(task_id?, board?, size?, due?, milestone?)`. `task_id`/`board`
 default to `HERMES_KANBAN_TASK`/`HERMES_KANBAN_BOARD` (then `default`). `ticket_meta_set` records `updated_by` from
-`HERMES_PROFILE_NAME`, else `HERMES_PROFILE`, else `"bot"`. Setting a ticket other than `HERMES_KANBAN_TASK` first
+`HERMES_PROFILE_NAME`, else `HERMES_PROFILE`, else the profile named by the session's own Hermes home
+(`<root>/profiles/<name>`; the plain root home is `"default"`). Setting a ticket other than `HERMES_KANBAN_TASK` first
 verifies it exists via `kanban_show` and refuses otherwise.
 
 ### Limits
