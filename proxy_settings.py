@@ -480,23 +480,28 @@ def record_runtime(pid: Any, role: Any, hermes: Any, applied: Any, skipped: Any)
 
 
 def _store_note() -> Dict[str, Any]:
-    """Where the stored settings stand, read-only and without creating the database.
+    """Where the stored settings stand, read-only and without creating the database. Never raises.
 
     No database (or no stored row) means DEFAULTS apply, and the default is ON: deleting ``data.db`` also deletes a stored "off". That
-    is kept on purpose (a fresh install has to work with no setup) and is said here so nobody is surprised.
+    is kept on purpose (a fresh install has to work with no setup) and is said here so nobody is surprised. A folder or file that cannot
+    be read is reported with its reason (``error``), not raised.
     """
-    path = db_path()
-    if not path.exists():
-        return {"database": False, "global_row": False, "bot_rows": 0,
-                "note": "No settings database yet: defaults apply (the proxy is on)."}
+    present = False
     try:
+        path = db_path()
+        if not path.exists():
+            return {"database": False, "global_row": False, "bot_rows": 0,
+                    "note": "No settings database yet: defaults apply (the proxy is on)."}
+        present = True
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=_READ_TIMEOUT_SECONDS)
         try:
             scopes = [row[0] for row in conn.execute("SELECT scope FROM proxy_settings")]
         finally:
             conn.close()
-    except Exception as exc:  # noqa: BLE001
-        return {"database": True, "global_row": False, "bot_rows": 0, "note": f"Stored settings cannot be read: {_short_error(exc)}"}
+    except Exception as exc:  # noqa: BLE001 - the status route must answer, with the reason
+        reason = _short_error(exc)
+        return {"database": present, "global_row": False, "bot_rows": 0, "error": reason,
+                "note": f"Stored settings cannot be read: {reason}"}
     has_global = "global" in scopes
     bots = sum(1 for scope in scopes if scope.startswith("bot:"))
     note = None if scopes else "No stored settings: defaults apply (the proxy is on)."

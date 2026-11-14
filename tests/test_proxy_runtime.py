@@ -719,6 +719,95 @@ class N4LivenessTest(RuntimeTest):
         self.assertEqual(len(proxy._state["alive"]), 1)
 
 
+class N5ReleaseMarkerTest(RuntimeTest):
+    # N5: after the LAST registration unloads there are no probes left, which used to read as "no probe ever installed" = alive. A
+    # wrapper kept somewhere other than a module attribute (a reference taken earlier) would then redirect again.
+    def test_a_wrapper_reference_held_elsewhere_passes_through_after_the_last_unload(self):
+        probe = lambda: True  # noqa: E731
+        proxy.set_alive(probe)
+        self.apply()
+        held = self.adapter.build_anthropic_client  # a reference the module attribute swap does not reach
+        self.assertEqual(held("k", CATALOG)["base_url"], LOOP)
+        proxy.release(probe)
+        self.assertEqual(held("k", CATALOG)["base_url"], CATALOG)
+        self.assertFalse(proxy.is_alive())
+        self.assertFalse(proxy.status()["alive"])
+
+    def test_a_registration_after_the_unload_switches_it_on_again(self):
+        first = lambda: True  # noqa: E731
+        proxy.set_alive(first)
+        self.apply()
+        proxy.release(first)
+        proxy.set_alive(lambda: True)
+        self.assertTrue(proxy.is_alive())
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+
+    def test_clearing_the_probes_clears_the_marker(self):
+        probe = lambda: True  # noqa: E731
+        proxy.set_alive(probe)
+        proxy.release(probe)
+        proxy.set_alive(None)
+        self.assertTrue(proxy.is_alive(), "no probe ever installed (a test, or a Hermes without handles) counts as alive")
+
+    def test_releasing_one_of_two_does_not_set_the_marker(self):
+        a, b = (lambda: True), (lambda: True)
+        proxy.set_alive(a)
+        proxy.set_alive(b)
+        proxy.release(a)
+        self.assertTrue(proxy.is_alive())
+
+
+class UnloadRecordTest(RuntimeTest):
+    # Info: after `plugins disable/remove` the wrappers are gone but the database row still listed the patches as applied, so the app's
+    # Proxy screen would show a stale "applied". The last unload re-records the row: nothing applied, and why.
+    def setUp(self):
+        super().setUp()
+        self.recorded = []
+        recorded = self.recorded
+
+        class Settings:
+            @staticmethod
+            def record_runtime(pid, role, hermes, applied, skipped):
+                recorded.append({"pid": pid, "role": role, "applied": applied, "skipped": skipped})
+
+        self._load = proxy._load_settings_module
+        proxy._load_settings_module = lambda: Settings
+        self.addCleanup(lambda: setattr(proxy, "_load_settings_module", self._load))
+
+    def test_the_last_unload_leaves_a_row_that_says_nothing_is_applied_and_why(self):
+        probe = lambda: True  # noqa: E731
+        proxy.set_alive(probe)
+        self.apply()
+        self.recorded.clear()
+        proxy.release(probe)
+        self.assertEqual(len(self.recorded), 1)
+        row = self.recorded[0]
+        self.assertEqual(row["pid"], os.getpid())
+        self.assertEqual(row["applied"], [])
+        reasons = " ".join(item["reason"] for item in row["skipped"])
+        self.assertIn("unloaded", reasons)
+        self.assertIn("restart", reasons.lower())
+        self.assertEqual(row["skipped"][0]["patch"], "all")
+
+    def test_an_unload_that_leaves_another_registration_does_not_touch_the_row(self):
+        a, b = (lambda: True), (lambda: True)
+        proxy.set_alive(a)
+        proxy.set_alive(b)
+        self.apply()
+        self.recorded.clear()
+        proxy.release(a)
+        self.assertEqual(self.recorded, [])
+
+    def test_a_failing_recorder_never_breaks_the_unload(self):
+        proxy._load_settings_module = lambda: (_ for _ in ()).throw(RuntimeError("db gone"))
+        probe = lambda: True  # noqa: E731
+        proxy.set_alive(probe)
+        self.apply()
+        proxy.release(probe)  # must not raise
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+
+
 class HelpersTest(unittest.TestCase):
     def test_loopback_detection(self):
         for url in ("http://127.0.0.1:3456", "https://127.0.0.1", "HTTP://127.0.0.1:80/x"):

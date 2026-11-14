@@ -718,6 +718,40 @@ class RoutesTest(TempHome):
         self.assertEqual(stale.json()["detail"], stale.json()["error"])
         self.assertIn("current", stale.json())
 
+    # N6: runtime_status() promises never to raise; an unreadable settings folder made the existence check raise and the route answer 500.
+    def test_an_unreadable_settings_folder_does_not_break_the_status(self):
+        class Unreadable:
+            def exists(self):
+                raise PermissionError("[Errno 13] Permission denied")
+
+            def resolve(self):
+                raise PermissionError("[Errno 13] Permission denied")
+
+        original = self.proxy.ticket_meta.db_path
+        self.proxy.ticket_meta.db_path = lambda: Unreadable()
+        try:
+            status = self.proxy.runtime_status()
+        finally:
+            self.proxy.ticket_meta.db_path = original
+        self.assertEqual(status["processes"], [])
+        store = status["settings_store"]
+        self.assertIn("Permission denied", store["error"])
+        self.assertIn("cannot be read", store["note"])
+
+    def test_the_status_route_answers_200_with_the_reason_when_the_folder_is_unreadable(self):
+        class Unreadable:
+            def exists(self):
+                raise PermissionError("[Errno 13] Permission denied")
+
+        original = self.proxy.ticket_meta.db_path
+        self.proxy.ticket_meta.db_path = lambda: Unreadable()
+        try:
+            response = self.http.get(f"{self.base}/proxy/status")
+        finally:
+            self.proxy.ticket_meta.db_path = original
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Permission denied", response.json()["settings_store"]["error"])
+
     def test_status_route(self):
         self.proxy.record_runtime(os.getpid(), "bot", "0.23.0", ["a"], [])
         body = self.http.get(f"{self.base}/proxy/status").json()

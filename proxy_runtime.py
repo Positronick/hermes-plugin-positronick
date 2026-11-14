@@ -46,7 +46,7 @@ _MARK = "_positronick_proxy_original"
 
 _state: Dict[str, Any] = {
     "applied": [], "skipped": [], "originals": {}, "hermes": None, "at": None, "done": False,
-    "fail_closed": [], "alive": [],
+    "fail_closed": [], "alive": [], "released": False,
 }
 _warned: set = set()
 
@@ -112,6 +112,7 @@ def set_alive(probe: Optional[Callable[[], Any]]) -> None:
     One probe per registration: a gateway can load the plugin for several profile scopes, and the wrappers stay on while ANY of them is
     alive. A probe that already answers dead is dropped here, so reloads do not pile them up.
     """
+    _state["released"] = False
     if probe is None:
         _state["alive"] = []
         return
@@ -119,7 +120,13 @@ def set_alive(probe: Optional[Callable[[], Any]]) -> None:
 
 
 def is_alive() -> bool:
-    """True when no probe was ever installed, or when at least one still answers alive (a raising probe counts as dead)."""
+    """True when no probe was ever installed, or when at least one still answers alive (a raising probe counts as dead).
+
+    After the LAST registration was released it stays False until the next ``set_alive``: an empty list must not read as "never installed",
+    or a wrapper reference held outside a module attribute would redirect again.
+    """
+    if _state["released"]:
+        return False
     probes = _state["alive"]
     return not probes or any(_probe_answers(probe) for probe in probes)
 
@@ -130,7 +137,21 @@ def release(probe: Callable[[], Any]) -> None:
         return
     _state["alive"] = [known for known in _state["alive"] if known is not probe]
     if not any(_probe_answers(known) for known in _state["alive"]):
+        _state["released"] = True
         revert()
+        _record_unloaded()
+
+
+def _record_unloaded() -> None:
+    """Leave this process's row saying nothing is applied any more (the wrappers were just put back), so GET /proxy/status does not show
+    a stale "applied" after ``plugins disable``/``remove``. Never raises."""
+    try:
+        reason = "plugin unloaded in this process (disabled or removed): its patches are off; restart Hermes to apply the plugin again"
+        _load_settings_module().record_runtime(
+            os.getpid(), role(), _state["hermes"], [], [{"patch": "all", "target": "-", "reason": reason}]
+        )
+    except Exception:  # noqa: BLE001 - recording is a convenience; the unload must finish
+        pass
 
 
 def current_profile() -> str:

@@ -153,6 +153,10 @@ registers (once per Hermes process; gateway, dashboard and CLI each do it):
   The body also has `settings_store` (`database`, `global_row`, `bot_rows`, `note`): with no `data.db`, or no stored row,
   **defaults apply and the default is ON**, so deleting `data.db` also deletes a stored "off". That is kept on purpose (a
   fresh install must work with no setup) and the `note` says so.
+- **After `plugins disable`/`remove` in a running process** the wrappers pass through at once (and are put back when the last
+  registration unloads), and that process's row says so: `applied` empty, a `skipped` entry "plugin unloaded in this process
+  ... restart Hermes to apply the plugin again". `alive` stays false until a new registration. An unreadable settings folder
+  does not break `GET /proxy/status`: `settings_store` carries the reason in `error`.
 - **Several registrations.** A gateway may load the plugin once per profile scope. The wrappers stay on while any of those
   registrations is alive and are put back only when the last one unloads.
 - **Error bodies.** A refused write (400) or stale write (409) carries the sentence under both `error` and `detail`, so the
