@@ -337,7 +337,8 @@ def register(ctx) -> None:
     on_unload = inspect.getattr_static(ctx, "on_unload", None)  # a real attribute: a catch-all __getattr__ must not count as a hook
     if callable(on_unload):
         try:
-            ctx.on_unload(proxy_runtime.revert)
+            # One probe per registration: only the last registration to unload puts Hermes's functions back.
+            ctx.on_unload(lambda: proxy_runtime.release(probe))
         except Exception:  # noqa: BLE001
             pass
 

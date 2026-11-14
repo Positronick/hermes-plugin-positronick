@@ -150,6 +150,13 @@ registers (once per Hermes process; gateway, dashboard and CLI each do it):
   Hermes behaves exactly as stock. A bug in the route lookup falls back to the original function (logged every time).
 - **See it.** `GET /proxy/status` lists, per Hermes process, which patches were applied and which skipped and why, plus
   `fail_closed` reasons (for example "settings unreadable") and whether the plugin is still `alive`.
+  The body also has `settings_store` (`database`, `global_row`, `bot_rows`, `note`): with no `data.db`, or no stored row,
+  **defaults apply and the default is ON**, so deleting `data.db` also deletes a stored "off". That is kept on purpose (a
+  fresh install must work with no setup) and the `note` says so.
+- **Several registrations.** A gateway may load the plugin once per profile scope. The wrappers stay on while any of those
+  registrations is alive and are put back only when the last one unloads.
+- **Error bodies.** A refused write (400) or stale write (409) carries the sentence under both `error` and `detail`, so the
+  app's transport can show it.
 - **Switch off.** `POSITRONICK_PROXY=off` in the environment (no patch at all), or `enabled: false` in the settings
   (the wrappers pass through to stock within two seconds).
 - **Hot install, update and remove (`hermes plugins install/enable/update/remove`).** A running gateway re-discovers

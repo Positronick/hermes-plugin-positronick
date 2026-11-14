@@ -627,6 +627,98 @@ class RebindSafetyTest(RuntimeTest):
         self.assertEqual(touched, [])
 
 
+class N1EmptyUrlTest(RuntimeTest):
+    # N1: the 429 wait is for the proxy (a loopback URL) or for a session whose agent still says api.anthropic.com. An EMPTY or missing
+    # URL is neither: a different provider's call that lost its URL must keep Hermes's own wait.
+    def call(self, url, model="gpt-5"):
+        return self.retry.adaptive_rate_limit_backoff(1, base_url=url, model=model, error=RateLimited(), default_wait=2.0)
+
+    def test_an_empty_or_missing_base_url_keeps_the_default_wait(self):
+        self.apply()
+        self.assertEqual(self.call(""), (2.0, None))
+        self.assertEqual(self.call(None), (2.0, None))
+        self.assertEqual(self.call("None"), (2.0, None))  # run_agent passes str(base_url)
+
+    def test_the_catalog_host_with_a_route_still_waits(self):
+        self.apply()
+        self.assertEqual(self.call(CATALOG, "claude-sonnet-4-5"), (30.0, "loopback_rate_limit"))
+        self.assertEqual(self.call("https://API.anthropic.com/v1"), (30.0, "loopback_rate_limit"))
+
+
+class N2ConfiguredRouteGuardTest(RuntimeTest):
+    # N2: the module promises "if our own code raises, the original answer is used". It must hold for every wrapper.
+    def test_a_failure_in_the_plugins_own_code_returns_the_original_answer(self):
+        self.settings_now["base_url"] = "http://127.0.0.1:4000"
+        self.apply()
+        original = proxy._allows_provider
+        proxy._allows_provider = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bug"))
+        try:
+            self.assertEqual(self.rp._anthropic_cfg_base_url({"base_url": CATALOG}), CATALOG)
+            self.assertEqual(self.rp._anthropic_cfg_base_url({}), "")
+        finally:
+            proxy._allows_provider = original
+
+    def test_the_env_lookup_failing_returns_the_original_answer(self):
+        self.apply()
+        os.environ["ANTHROPIC_BASE_URL"] = LOOP
+        original = proxy.is_loopback_url
+        proxy.is_loopback_url = lambda url: (_ for _ in ()).throw(RuntimeError("bug"))
+        try:
+            self.assertEqual(self.rp._anthropic_cfg_base_url({}), "")
+        finally:
+            proxy.is_loopback_url = original
+
+    # An answer that carries an error is "could not read the settings": OFF, even if it also says enabled (effective() never does).
+    def test_an_error_beside_enabled_true_still_means_stock_behaviour(self):
+        proxy.apply(
+            resolve=lambda name: self.mods[name], profile=lambda: "x", config=lambda: dict(self.config_now), force=True,
+            settings=lambda p: {"enabled": True, "base_url": None, "backoff_seconds": 30, "prefer_over_remembered": True, "source": {},
+                                "error": "no such table: proxy_settings"},
+        )
+        self.assertFalse(self.rp._anthropic_base_url_override_ok(LOOP))
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+        self.assertIn("no such table", proxy.status()["fail_closed"][0])
+
+
+class N4LivenessTest(RuntimeTest):
+    # N4: a gateway can load the plugin for several profile scopes, each with its own registration. One disposed registration must not
+    # switch the proxy off for the others, and the last one going must (and reverts).
+    def test_the_proxy_stays_on_while_any_registration_is_alive(self):
+        first, second = {"on": True}, {"on": True}
+        proxy.set_alive(lambda: first["on"])
+        proxy.set_alive(lambda: second["on"])
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+        first["on"] = False
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+        second["on"] = False
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+        self.assertFalse(proxy.status()["alive"])
+
+    def test_releasing_one_registration_reverts_only_when_none_is_left(self):
+        probe_a, probe_b = (lambda: True), (lambda: True)
+        proxy.set_alive(probe_a)
+        proxy.set_alive(probe_b)
+        self.apply()
+        proxy.release(probe_a)
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+        self.assertEqual(len(proxy.status()["applied"]), 4)
+        proxy.release(probe_b)
+        self.assertEqual(proxy.status()["applied"], [])
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+
+    def test_releasing_an_unknown_probe_changes_nothing(self):
+        proxy.set_alive(lambda: True)
+        self.apply()
+        proxy.release(lambda: True)
+        self.assertEqual(len(proxy.status()["applied"]), 4)
+
+    def test_a_dead_probe_is_dropped_when_the_next_one_registers(self):
+        proxy.set_alive(lambda: False)
+        proxy.set_alive(lambda: True)
+        self.assertEqual(len(proxy._state["alive"]), 1)
+
+
 class HelpersTest(unittest.TestCase):
     def test_loopback_detection(self):
         for url in ("http://127.0.0.1:3456", "https://127.0.0.1", "HTTP://127.0.0.1:80/x"):

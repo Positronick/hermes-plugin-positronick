@@ -257,7 +257,8 @@ def catalog_skill_index() -> JSONResponse:
 
 # -- ticket meta (v0.2) ------------------------------------------------------------------------------------------------
 def _meta_error(message: str, status: int = 400) -> JSONResponse:
-    return JSONResponse({"ok": False, "error": message}, status_code=status)
+    # `detail` repeats the sentence: the app's transport surfaces that key, so a refusal reaches the person in words.
+    return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=status)
 
 
 @router.get("/ticket-meta/export")
@@ -426,7 +427,7 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
         settings = proxy_settings.put_settings(scope, payload, if_updated_at=if_updated_at,
                                                updated_by="app")
     except proxy_settings.ConflictError as exc:
-        return JSONResponse({"ok": False, "error": exc.message, "current": exc.current},
+        return JSONResponse({"ok": False, "error": exc.message, "detail": exc.message, "current": exc.current},
                             status_code=409)
     except ValueError as exc:
         return _meta_error(str(exc))

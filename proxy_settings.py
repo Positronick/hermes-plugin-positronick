@@ -479,8 +479,35 @@ def record_runtime(pid: Any, role: Any, hermes: Any, applied: Any, skipped: Any)
     return None
 
 
+def _store_note() -> Dict[str, Any]:
+    """Where the stored settings stand, read-only and without creating the database.
+
+    No database (or no stored row) means DEFAULTS apply, and the default is ON: deleting ``data.db`` also deletes a stored "off". That
+    is kept on purpose (a fresh install has to work with no setup) and is said here so nobody is surprised.
+    """
+    path = db_path()
+    if not path.exists():
+        return {"database": False, "global_row": False, "bot_rows": 0,
+                "note": "No settings database yet: defaults apply (the proxy is on)."}
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=_READ_TIMEOUT_SECONDS)
+        try:
+            scopes = [row[0] for row in conn.execute("SELECT scope FROM proxy_settings")]
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"database": True, "global_row": False, "bot_rows": 0, "note": f"Stored settings cannot be read: {_short_error(exc)}"}
+    has_global = "global" in scopes
+    bots = sum(1 for scope in scopes if scope.startswith("bot:"))
+    note = None if scopes else "No stored settings: defaults apply (the proxy is on)."
+    return {"database": True, "global_row": has_global, "bot_rows": bots, "note": note}
+
+
 def runtime_status() -> Dict[str, Any]:
-    """Every recorded process, newest first, with ``alive`` computed now. Never raises."""
+    """Every recorded process, newest first, with ``alive`` computed now, plus where the stored settings stand. Never raises."""
+    store = _store_note()
+    if not store["database"]:
+        return {"processes": [], "settings_store": store}
     try:
         with _connection() as conn:
             rows = conn.execute(
@@ -498,9 +525,9 @@ def runtime_status() -> Dict[str, Any]:
                 "skipped": _json_value(row["skipped"]),
                 "alive": _pid_alive(pid),
             })
-        return {"processes": processes}
+        return {"processes": processes, "settings_store": store}
     except Exception:  # noqa: BLE001
-        return {"processes": []}
+        return {"processes": [], "settings_store": store}
 
 
 # Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.

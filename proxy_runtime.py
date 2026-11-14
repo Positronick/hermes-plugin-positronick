@@ -46,7 +46,7 @@ _MARK = "_positronick_proxy_original"
 
 _state: Dict[str, Any] = {
     "applied": [], "skipped": [], "originals": {}, "hermes": None, "at": None, "done": False,
-    "fail_closed": [], "alive": None,
+    "fail_closed": [], "alive": [],
 }
 _warned: set = set()
 
@@ -99,20 +99,38 @@ def _note_fail_closed(reason: str) -> None:
         pass
 
 
-def set_alive(probe: Optional[Callable[[], Any]]) -> None:
-    """Install (or clear) the liveness probe: Hermes sets the plugin's tool handle inactive when it disposes the plugin."""
-    _state["alive"] = probe
-
-
-def is_alive() -> bool:
-    """True unless a probe is installed and it answers falsy or raises."""
-    probe = _state["alive"]
-    if probe is None:
-        return True
+def _probe_answers(probe: Callable[[], Any]) -> bool:
     try:
         return bool(probe())
     except Exception:  # noqa: BLE001 - an unreadable probe counts as dead
         return False
+
+
+def set_alive(probe: Optional[Callable[[], Any]]) -> None:
+    """Add a liveness probe, or clear them all with ``None``. Hermes sets the plugin's tool handle inactive when it disposes the plugin.
+
+    One probe per registration: a gateway can load the plugin for several profile scopes, and the wrappers stay on while ANY of them is
+    alive. A probe that already answers dead is dropped here, so reloads do not pile them up.
+    """
+    if probe is None:
+        _state["alive"] = []
+        return
+    _state["alive"] = [known for known in _state["alive"] if _probe_answers(known)] + [probe]
+
+
+def is_alive() -> bool:
+    """True when no probe was ever installed, or when at least one still answers alive (a raising probe counts as dead)."""
+    probes = _state["alive"]
+    return not probes or any(_probe_answers(probe) for probe in probes)
+
+
+def release(probe: Callable[[], Any]) -> None:
+    """A registration was unloaded: forget its probe and, when no other registration is alive, put every original back."""
+    if probe not in _state["alive"]:
+        return
+    _state["alive"] = [known for known in _state["alive"] if known is not probe]
+    if not any(_probe_answers(known) for known in _state["alive"]):
+        revert()
 
 
 def current_profile() -> str:
@@ -249,7 +267,7 @@ class _Patch:
             _note_fail_closed(f"settings unreadable: unexpected answer {type(answer).__name__}")
             return None
         error = answer.get("error")
-        if error and not answer.get("enabled"):
+        if error:  # "could not read the settings", whatever else the answer claims (effective() never says enabled beside an error)
             _note_fail_closed(f"settings unreadable: {error}")
             return None
         if not answer.get("enabled", True):
@@ -354,17 +372,23 @@ class _ConfiguredRoute(_Patch):
         patch = self
 
         def _anthropic_cfg_base_url(model_cfg):
-            eff = patch.settings_now()
-            if eff is not None:
-                explicit = eff.get("base_url")
-                if explicit and is_loopback_url(explicit) and _allows_provider(model_cfg, eff):
-                    return str(explicit).rstrip("/")
+            # Our own code is guarded; the original is called outside the guard so its errors are Hermes's own.
+            eff = None
+            try:
+                eff = patch.settings_now()
+                if eff is not None:
+                    explicit = eff.get("base_url")
+                    if explicit and is_loopback_url(explicit) and _allows_provider(model_cfg, eff):
+                        return str(explicit).rstrip("/")
+            except Exception:  # noqa: BLE001
+                eff = None
             found = original(model_cfg)
-            if found:
+            if found or eff is None:
                 return found
-            if eff is not None:
-                return patch._env_url(module)
-            return found
+            try:
+                return patch._env_url(module) or found
+            except Exception:  # noqa: BLE001
+                return found
 
         return _anthropic_cfg_base_url
 
@@ -441,7 +465,9 @@ class _LoopbackBackoff(_Patch):
             # one more way of reaching the proxy.
             if is_loopback_url(base_url):
                 return True
-            return is_catalog_url(base_url) and bool(patch.configured_route(eff))
+            # An empty or missing URL is not the catalog host (is_catalog_url would say so): another provider's call that lost its URL
+            # keeps Hermes's own wait.
+            return host_of(base_url) == CATALOG_HOST and bool(patch.configured_route(eff))
 
         def adaptive_rate_limit_backoff(attempt, *args, **kwargs):
             result = original(attempt, *args, **kwargs)

@@ -132,13 +132,29 @@ class HotLoadTest(unittest.TestCase):
     def test_register_hooks_revert_into_on_unload_when_hermes_has_it(self):
         plugin = import_plugin_init()
         runtime = sys.modules["positronick_proxy_runtime"]
-        runtime.apply_and_record = lambda **kwargs: None
+        runtime.apply_and_record = lambda **kwargs: runtime.set_alive(kwargs["alive"])  # what the real one does first
         reverted = []
         runtime.revert = lambda: reverted.append(True)
         ctx = FakeCtx(with_on_unload=True)
         plugin.register(ctx)
         self.assertEqual(len(ctx.unload_callbacks), 1)
         ctx.unload_callbacks[0]()
+        self.assertEqual(reverted, [True])
+
+    def test_one_of_two_registrations_unloading_keeps_the_wrappers(self):
+        plugin = import_plugin_init()
+        runtime = sys.modules["positronick_proxy_runtime"]
+        runtime.apply_and_record = lambda **kwargs: runtime.set_alive(kwargs["alive"])
+        reverted = []
+        runtime.revert = lambda: reverted.append(True)
+        first, second = FakeCtx(), FakeCtx()
+        plugin.register(first)
+        plugin.register(second)
+        first.handle.active = False
+        first.unload_callbacks[0]()
+        self.assertEqual(reverted, [], "the second scope's registration is still alive")
+        second.handle.active = False
+        second.unload_callbacks[0]()
         self.assertEqual(reverted, [True])
 
     def test_register_works_on_a_hermes_without_on_unload_or_tool_handles(self):

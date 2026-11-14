@@ -534,6 +534,29 @@ class MigrationTest(TempHome):
 # ---------------------------------------------------------------------------------------------------------------------
 # runtime status
 # ---------------------------------------------------------------------------------------------------------------------
+class StoreNoteTest(TempHome):
+    """N3: no database file means defaults (the proxy is on); deleting data.db also deletes a stored "off". Kept on purpose, and said so."""
+
+    def test_status_says_when_nothing_is_stored(self):
+        status = self.proxy.runtime_status()
+        self.assertEqual(status["processes"], [])
+        self.assertIs(status["settings_store"]["database"], False)
+        self.assertIn("defaults apply", status["settings_store"]["note"])
+        self.assertFalse(self.meta.db_path().exists(), "reading the status must not create the database")
+
+    def test_status_notes_an_empty_store_and_is_silent_about_a_stored_one(self):
+        self.proxy.ensure_ready()
+        empty = self.proxy.runtime_status()["settings_store"]
+        self.assertIs(empty["database"], True)
+        self.assertIs(empty["global_row"], False)
+        self.assertIn("defaults apply", empty["note"])
+        self.proxy.put_settings("global", {"enabled": False})
+        self.proxy.put_settings("bot:scout", {"enabled": True})
+        stored = self.proxy.runtime_status()["settings_store"]
+        self.assertEqual((stored["database"], stored["global_row"], stored["bot_rows"]), (True, True, 1))
+        self.assertIsNone(stored["note"])
+
+
 class RuntimeTest(TempHome):
     def test_record_runtime_replaces_the_row_of_a_pid(self):
         self.proxy.record_runtime(os.getpid(), "bot", "0.23.0", ["a"], ["b"])
@@ -585,7 +608,7 @@ class RuntimeTest(TempHome):
         self.proxy.ticket_meta.db_path = lambda: pathlib.Path(self.home)
         try:
             self.assertIsNone(self.proxy.record_runtime(os.getpid(), "bot", None, [], []))
-            self.assertEqual(self.proxy.runtime_status(), {"processes": []})
+            self.assertEqual(self.proxy.runtime_status()["processes"], [])
         finally:
             self.proxy.ticket_meta.db_path = original
 
@@ -682,6 +705,18 @@ class RoutesTest(TempHome):
         body = self.http.get(f"{self.base}/proxy/effective", params={"bot": "scout"}).json()
         self.assertIs(body["effective"]["enabled"], False)
         self.assertEqual(body["effective"]["source"]["enabled"], "global")
+
+    # The app's transport only surfaces a `detail` string, so a refused value must carry the plugin's sentence under that key too.
+    def test_refusals_carry_the_sentence_as_detail(self):
+        bad = self.put_global({"base_url": "http://localhost:3456"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(bad.json()["detail"], bad.json()["error"])
+        self.assertIn("127.0.0.1", bad.json()["detail"])
+        self.put_global({"enabled": True})
+        stale = self.put_global({"enabled": False, "if_updated_at": 1})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()["detail"], stale.json()["error"])
+        self.assertIn("current", stale.json())
 
     def test_status_route(self):
         self.proxy.record_runtime(os.getpid(), "bot", "0.23.0", ["a"], [])
