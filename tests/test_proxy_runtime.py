@@ -95,6 +95,7 @@ class RuntimeTest(unittest.TestCase):
 
     def _cleanup(self):
         proxy.revert()
+        getattr(proxy, "set_alive", lambda fn: None)(None)
         sys.modules.pop("fake_agent.run_agent", None)
         os.environ.clear()
         os.environ.update(self._env)
@@ -127,10 +128,18 @@ class HonorLoopbackTest(RuntimeTest):
         self.assertTrue(self.rp._anthropic_base_url_override_ok(LOOP))
         self.assertEqual(self.rp._anthropic_cfg_base_url({"base_url": LOOP + "/"}), LOOP)
 
-    def test_localhost_and_ipv6_loopback_are_honoured_too(self):
+    def test_https_and_a_port_and_a_path_on_127_0_0_1_are_honoured(self):
         self.apply()
-        for url in ("http://localhost:3456", "http://[::1]:3456", "https://127.0.0.1:8443/x"):
+        for url in ("https://127.0.0.1:8443/x", "http://127.0.0.1", "http://127.0.0.1:3456/teamclaude"):
             self.assertTrue(self.rp._anthropic_base_url_override_ok(url), url)
+
+    # F5: Nick's Hermes trusts only the literal 127.0.0.1 (`localhost` can resolve to ::1, another listener).
+    def test_localhost_and_ipv6_are_not_honoured(self):
+        self.apply()
+        for url in ("http://localhost:3456", "http://[::1]:3456", "https://LOCALHOST"):
+            self.assertFalse(self.rp._anthropic_base_url_override_ok(url), url)
+        os.environ["ANTHROPIC_BASE_URL"] = "http://localhost:3456"
+        self.assertEqual(self.rp._anthropic_cfg_base_url({}), "")
 
     # WHY (security): the patch must never let a credential be sent to another machine.
     def test_nothing_but_loopback_is_added(self):
@@ -268,7 +277,8 @@ class BackoffTest(RuntimeTest):
 
     def test_other_hosts_and_other_errors_keep_the_default(self):
         self.apply()
-        self.assertEqual(self.call(CATALOG, RateLimited()), (2.0, None))
+        self.assertEqual(self.call("https://proxy.example.com", RateLimited()), (2.0, None))
+        self.assertEqual(self.call("https://openrouter.ai/api/v1", RateLimited()), (2.0, None))
         self.assertEqual(self.call(LOOP, ValueError("boom")), (2.0, None))
 
     def test_the_setting_changes_the_wait_and_zero_turns_it_off(self):
@@ -374,11 +384,255 @@ class FailClosedTest(RuntimeTest):
         self.assertEqual(next(item for item in result["applied"] if item["patch"] == "prefer_configured_route")["rebound_modules"], 1)  # the consumer
 
 
+class FailClosedSettingsTest(RuntimeTest):
+    """F2: when the settings cannot be read, Hermes keeps its stock behaviour (the switch fails OFF, never on), and the status says why."""
+
+    def boom(self, profile=None):
+        raise RuntimeError("database is locked")
+
+    def apply_with(self, settings):
+        return proxy.apply(resolve=lambda name: self.mods[name], settings=settings, profile=lambda: "scout",
+                           config=lambda: dict(self.config_now), force=True)
+
+    def assert_stock(self):
+        self.assertFalse(self.rp._anthropic_base_url_override_ok(LOOP))
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+        self.assertEqual(self.retry.adaptive_rate_limit_backoff(1, base_url=LOOP, model="m", error=RateLimited(), default_wait=2.0), (2.0, None))
+
+    def test_a_settings_read_that_raises_means_stock_behaviour(self):
+        self.apply_with(self.boom)
+        self.assert_stock()
+
+    def test_a_settings_answer_that_carries_an_error_and_enabled_false_means_stock_behaviour(self):
+        self.apply_with(lambda p: {"enabled": False, "base_url": None, "backoff_seconds": 30, "prefer_over_remembered": True,
+                                   "source": {}, "error": "no such table: proxy_settings"})
+        self.assert_stock()
+
+    def test_the_reason_is_in_the_status_and_logged_once(self):
+        result = self.apply_with(self.boom)
+        with self.assertLogs("positronick.proxy", level="WARNING") as logs:
+            self.rp._anthropic_base_url_override_ok(LOOP)
+            self.rp._anthropic_base_url_override_ok(LOOP)
+        self.assertEqual(sum("settings" in line for line in logs.output), 1)
+        reasons = proxy.status()["fail_closed"]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("database is locked", reasons[0])
+        self.assertIn("applied", result)
+
+    def test_default_settings_fall_back_to_off_when_the_settings_module_cannot_load(self):
+        original = proxy._load_settings_module
+        proxy._load_settings_module = lambda: (_ for _ in ()).throw(ImportError("gone"))
+        try:
+            answer = proxy.default_settings("scout")
+        finally:
+            proxy._load_settings_module = original
+        self.assertIs(answer["enabled"], False)
+
+    def test_a_ready_check_that_fails_leaves_hermes_untouched_and_says_so(self):
+        def not_ready():
+            raise RuntimeError("settings storage is not ready: no such table")
+
+        with self.assertLogs("positronick.proxy", level="WARNING"):
+            result = proxy.apply(resolve=lambda name: self.mods[name], settings=lambda p: dict(self.settings_now), profile=lambda: "x",
+                                 config=lambda: self.config_now, force=True, ready=not_ready)
+        self.assertEqual(result["applied"], [])
+        self.assertIn("not ready", result["skipped"][0]["reason"])
+        self.assert_stock()
+
+    # F3: a hot load that found the storage not ready must be able to try again at the next register(), not stay off until a restart.
+    def test_a_not_ready_start_is_retried_on_the_next_apply(self):
+        state = {"ready": False}
+
+        def ready():
+            if not state["ready"]:
+                raise RuntimeError("no such table")
+
+        kwargs = dict(resolve=lambda name: self.mods[name], settings=lambda p: dict(self.settings_now), profile=lambda: "x",
+                      config=lambda: self.config_now, ready=ready)
+        with self.assertLogs("positronick.proxy", level="WARNING"):
+            first = proxy.apply(force=True, **kwargs)
+        self.assertEqual(first["applied"], [])
+        state["ready"] = True
+        second = proxy.apply(**kwargs)  # no force: the same call a second register() makes
+        self.assertEqual(len(second["applied"]), 4)
+
+    def test_the_ready_check_runs_before_any_wrapper_is_installed(self):
+        order = []
+        original = self.adapter.build_anthropic_client
+
+        def ready():
+            order.append(("ready", self.adapter.build_anthropic_client is original))
+
+        proxy.apply(resolve=lambda name: self.mods[name], settings=lambda p: dict(self.settings_now), profile=lambda: "x",
+                    config=lambda: self.config_now, force=True, ready=ready)
+        self.assertEqual(order, [("ready", True)])
+
+
+class LivenessTest(RuntimeTest):
+    """F3: after `hermes plugins remove/disable` Hermes disposes the plugin's registrations; the wrappers must then pass through."""
+
+    def test_wrappers_pass_through_once_the_plugin_is_no_longer_alive(self):
+        alive = {"now": True}
+        proxy.set_alive(lambda: alive["now"])
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+        alive["now"] = False
+        self.assertFalse(self.rp._anthropic_base_url_override_ok(LOOP))
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+        self.assertEqual(self.retry.adaptive_rate_limit_backoff(1, base_url=LOOP, model="m", error=RateLimited(), default_wait=2.0), (2.0, None))
+        self.assertFalse(proxy.status()["alive"])
+        alive["now"] = True
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+
+    def test_a_liveness_probe_that_raises_counts_as_not_alive(self):
+        proxy.set_alive(lambda: (_ for _ in ()).throw(RuntimeError("x")))
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+
+    def test_without_a_probe_the_plugin_counts_as_alive(self):
+        proxy.set_alive(None)
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], LOOP)
+
+    # F3: a newer copy of this module (a hot update) must not stack its wrappers on the older copy's.
+    def test_a_second_copy_of_the_module_replaces_the_first_copys_wrappers_instead_of_stacking(self):
+        calls = []
+        original = self.adapter.build_anthropic_client
+
+        def counting(api_key, base_url=None, timeout=None, *, drop_context_1m_beta=False):
+            calls.append(base_url)
+            return original(api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta)
+
+        self.adapter.build_anthropic_client = counting
+        self.apply()  # copy one wraps
+        spec = importlib.util.spec_from_file_location("positronick_proxy_runtime_copy2", ROOT / "proxy_runtime.py")
+        copy2 = importlib.util.module_from_spec(spec)
+        sys.modules["positronick_proxy_runtime_copy2"] = copy2
+        spec.loader.exec_module(copy2)
+        self.addCleanup(lambda: (copy2.revert(), sys.modules.pop("positronick_proxy_runtime_copy2", None)))
+        result = copy2.apply(resolve=lambda name: self.mods[name], settings=lambda p: dict(self.settings_now), profile=lambda: "scout",
+                             config=lambda: dict(self.config_now), force=True)
+        self.assertIn("prefer_configured_route", [item["patch"] for item in result["applied"]])
+        self.adapter.build_anthropic_client("k", CATALOG)
+        self.assertEqual(calls, [LOOP], "one layer: the original is reached once, with the rewritten URL")
+        copy2.revert()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+
+
+class ProviderScopeTest(RuntimeTest):
+    """F4: a proxy URL set in the plugin applies to bots that use Anthropic, not to every bot that happens to build an Anthropic client."""
+
+    other = {"provider": "xai-oauth", "base_url": "https://api.x.ai/v1"}
+
+    def test_the_explicit_url_is_not_used_for_a_model_config_of_another_provider(self):
+        self.settings_now["base_url"] = "http://127.0.0.1:4000"
+        self.apply()
+        for provider in ("openrouter", "xai-oauth", "openai-codex"):
+            self.assertEqual(self.rp._anthropic_cfg_base_url({"provider": provider}), "", provider)
+        self.assertEqual(self.rp._anthropic_cfg_base_url({"provider": "anthropic"}), "http://127.0.0.1:4000")
+        self.assertEqual(self.rp._anthropic_cfg_base_url({"provider": "auto"}), "http://127.0.0.1:4000")
+        self.assertEqual(self.rp._anthropic_cfg_base_url({}), "http://127.0.0.1:4000")
+
+    def test_a_client_for_a_bot_on_another_provider_is_not_redirected_by_the_explicit_url(self):
+        self.settings_now["base_url"] = "http://127.0.0.1:4000"
+        self.config_now = dict(self.other)
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+
+    def test_a_bot_that_is_explicitly_enabled_is_redirected_whatever_its_main_provider(self):
+        self.settings_now.update(base_url="http://127.0.0.1:4000", source={"enabled": "bot"})
+        self.config_now = dict(self.other)
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], "http://127.0.0.1:4000")
+        self.assertEqual(self.rp._anthropic_cfg_base_url({"provider": "xai-oauth"}), "http://127.0.0.1:4000")
+
+    def test_global_enablement_alone_is_not_an_explicit_bot_choice(self):
+        self.settings_now.update(base_url="http://127.0.0.1:4000", source={"enabled": "global"})
+        self.config_now = dict(self.other)
+        self.apply()
+        self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+
+
+class RouteAgreementTest(RuntimeTest):
+    """F7: a redirected client's agent still believes it talks to api.anthropic.com. Every Hermes decision keyed on that URL that the
+    plugin can keep consistent is tested here; the rest are listed in the README ("What a redirected session looks like")."""
+
+    def call(self, url):
+        return self.retry.adaptive_rate_limit_backoff(1, base_url=url, model="m", error=RateLimited(), default_wait=2.0)
+
+    def test_a_429_on_a_redirected_session_waits_like_one_routed_to_the_proxy(self):
+        self.apply()
+        self.assertEqual(self.call(LOOP), (30.0, "loopback_rate_limit"))
+        self.assertEqual(self.call(CATALOG), (30.0, "loopback_rate_limit"), "the agent still says api.anthropic.com")
+
+    def test_without_a_configured_route_a_429_from_the_catalog_host_keeps_the_default(self):
+        self.config_now = {"provider": "anthropic", "base_url": CATALOG}
+        self.apply()
+        self.assertEqual(self.call(CATALOG), (2.0, None))
+
+    def test_a_bot_on_another_provider_keeps_the_default_wait_for_the_catalog_host(self):
+        self.config_now = {"provider": "xai-oauth", "base_url": LOOP}
+        self.apply()
+        self.assertEqual(self.call(CATALOG), (2.0, None))
+
+    def test_prefer_over_remembered_false_means_the_session_is_not_redirected_so_no_extra_wait(self):
+        self.settings_now["prefer_over_remembered"] = False
+        self.apply()
+        self.assertEqual(self.call(CATALOG), (2.0, None))
+
+
+class BuildFailureTest(RuntimeTest):
+    # F9: if building the loopback client fails, the error must reach Hermes. Quietly building a client for api.anthropic.com would send
+    # the proxy's key to Anthropic, the very thing this feature exists to stop.
+    def test_a_failure_building_the_redirected_client_is_not_swallowed(self):
+        seen = []
+
+        def failing(api_key, base_url=None, timeout=None, *, drop_context_1m_beta=False):
+            seen.append(base_url)
+            raise ValueError("cannot build")
+
+        self.adapter.build_anthropic_client = failing
+        self.apply()
+        with self.assertRaises(ValueError):
+            self.adapter.build_anthropic_client("tc-key", CATALOG)
+        self.assertEqual(seen, [LOOP], "never retried against api.anthropic.com")
+
+    def test_a_failure_in_the_route_lookup_still_falls_back_to_the_original_call(self):
+        def boom():
+            raise RuntimeError("config unreadable")
+
+        proxy.apply(resolve=lambda name: self.mods[name], settings=lambda p: dict(self.settings_now), profile=lambda: "x", config=boom, force=True)
+        with self.assertLogs("positronick.proxy", level="WARNING") as logs:
+            self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
+            self.adapter.build_anthropic_client("k", CATALOG)
+        self.assertEqual(len(logs.output), 2, "every fallback is logged, not just the first")
+        self.assertFalse(any("config unreadable" in line for line in logs.output), "no exception text in the log")
+
+
+class RebindSafetyTest(RuntimeTest):
+    # F11: looking for `from x import name` copies must not trigger a lazy module's __getattr__ (an import, a warning).
+    def test_the_rebind_scan_does_not_touch_module_getattr(self):
+        touched = []
+
+        class Lazy(types.ModuleType):
+            def __getattr__(self, name):
+                touched.append(name)
+                raise AttributeError(name)
+
+        lazy = Lazy("fake_lazy_module")
+        sys.modules["fake_lazy_module"] = lazy
+        self.addCleanup(lambda: sys.modules.pop("fake_lazy_module", None))
+        self.apply()
+        proxy.revert()
+        self.assertEqual(touched, [])
+
+
 class HelpersTest(unittest.TestCase):
     def test_loopback_detection(self):
-        for url in ("http://127.0.0.1:3456", "https://localhost", "http://[::1]:1/x", "HTTP://LOCALHOST:80"):
+        for url in ("http://127.0.0.1:3456", "https://127.0.0.1", "HTTP://127.0.0.1:80/x"):
             self.assertTrue(proxy.is_loopback_url(url), url)
-        for url in ("", None, "http://0.0.0.0", "http://10.0.0.1", "http://127.0.0.1.nip.io", "127.0.0.1:3456", "file:///tmp/x", "http://[::2]/"):
+        for url in ("", None, "http://0.0.0.0", "http://10.0.0.1", "http://127.0.0.1.nip.io", "127.0.0.1:3456", "file:///tmp/x", "http://[::2]/",
+                    "https://localhost", "http://[::1]:1/x", "HTTP://LOCALHOST:80", "http://127.0.0.2"):
             self.assertFalse(proxy.is_loopback_url(url), url)
 
     def test_catalog_detection(self):

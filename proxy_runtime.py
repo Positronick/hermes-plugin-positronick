@@ -9,12 +9,16 @@ How it stays safe across Hermes updates (every rule is tested):
   * PROBE BEFORE WRAP. Each patch first checks that its target exists with the expected shape AND that stock behaviour is what we mean
     to change. A Hermes that already honours loopback (a fix upstream, or a locally patched build) is left alone: "already supported".
   * FAIL CLOSED. A target that is missing, has another signature, or answers unexpectedly is NOT wrapped: Hermes keeps its stock
-    behaviour, a WARNING is logged, and the reason is recorded (``status()``, and the plugin's ``GET /proxy/status``).
-  * NO FORKING OF LOGIC. A wrapper calls the original and only adds a case; if our own code raises, the original answer is used.
+    behaviour, a WARNING is logged, and the reason is recorded (``status()``, and the plugin's ``GET /proxy/status``). The same holds at
+    call time: settings that cannot be read (or that say ``enabled: false``) mean stock behaviour, never a guess.
+  * NO FORKING OF LOGIC. A wrapper calls the original and only adds a case; if our own code raises, the original answer is used. The one
+    exception is building a redirected client: that error reaches Hermes, because retrying against api.anthropic.com would leak the key.
   * REVERSIBLE and OFF-SWITCHABLE: ``revert()`` restores every original; the settings' ``enabled: false`` (per bot or global) and the
-    ``POSITRONICK_PROXY=off`` environment variable turn the behaviour off at call time.
-  * LOOPBACK ONLY. The only URLs ever honoured or injected are ``127.0.0.1``, ``localhost`` and ``[::1]``. The route is never taken from a
-    remote value, so a credential cannot be sent to a different host by this module.
+    ``POSITRONICK_PROXY=off`` environment variable turn the behaviour off at call time. A liveness probe (``set_alive``) makes every
+    wrapper pass through once Hermes has disposed the plugin's registrations.
+  * LOOPBACK ONLY. The only URLs ever honoured or injected are ``127.0.0.1`` (the literal address; ``localhost`` and ``[::1]`` are
+    refused because they can resolve to another listener). The route is never taken from a remote value, so a credential cannot be sent
+    to a different host by this module.
 
 NOT here, on purpose: presenting Hermes as another client (user agent, ``x-app``, a system-prompt prefix). That exists to pass a vendor's
 check that subscription credentials are used from the vendor's own client; this plugin does not build client impersonation.
@@ -36,11 +40,14 @@ logger = logging.getLogger("positronick.proxy")
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 CATALOG_HOST = "api.anthropic.com"
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1"})
 ENV_OFF = "POSITRONICK_PROXY"
 _MARK = "_positronick_proxy_original"
 
-_state: Dict[str, Any] = {"applied": [], "skipped": [], "originals": {}, "hermes": None, "at": None, "done": False}
+_state: Dict[str, Any] = {
+    "applied": [], "skipped": [], "originals": {}, "hermes": None, "at": None, "done": False,
+    "fail_closed": [], "alive": None,
+}
 _warned: set = set()
 
 
@@ -54,7 +61,7 @@ def host_of(url: Any) -> str:
 
 
 def is_loopback_url(url: Any) -> bool:
-    """True only for http(s) URLs whose host is 127.0.0.1, localhost or ::1 (never 0.0.0.0, never a LAN address)."""
+    """True only for http(s) URLs whose host is the literal 127.0.0.1 (never localhost, ::1, 0.0.0.0 or a LAN address)."""
     try:
         parts = urlsplit(str(url or "").strip())
     except ValueError:
@@ -76,6 +83,36 @@ def _warn_once(key: str, message: str, *args: Any) -> None:
     if key not in _warned:
         _warned.add(key)
         logger.warning(message, *args)
+
+
+def _note_fail_closed(reason: str) -> None:
+    """Record why the proxy is off (once per distinct reason), warn once, and leave the reason in this process's row. Never raises."""
+    reasons = _state["fail_closed"]
+    if reason in reasons:
+        return
+    reasons.append(reason)
+    logger.warning("positronick proxy: %s; proxy is OFF, Hermes keeps its stock behaviour", reason)
+    try:
+        skipped = list(_state["skipped"]) + [{"patch": "all", "target": "-", "reason": reason}]
+        _load_settings_module().record_runtime(os.getpid(), role(), _state["hermes"], _state["applied"], skipped)
+    except Exception:  # noqa: BLE001 - recording is a convenience; Hermes must keep working
+        pass
+
+
+def set_alive(probe: Optional[Callable[[], Any]]) -> None:
+    """Install (or clear) the liveness probe: Hermes sets the plugin's tool handle inactive when it disposes the plugin."""
+    _state["alive"] = probe
+
+
+def is_alive() -> bool:
+    """True unless a probe is installed and it answers falsy or raises."""
+    probe = _state["alive"]
+    if probe is None:
+        return True
+    try:
+        return bool(probe())
+    except Exception:  # noqa: BLE001 - an unreadable probe counts as dead
+        return False
 
 
 def current_profile() -> str:
@@ -103,31 +140,71 @@ def _load_settings_module():
 
 
 def default_settings(profile: Optional[str] = None) -> Dict[str, Any]:
-    """The effective proxy settings for *profile* (see proxy_settings.effective); never raises."""
+    """The effective proxy settings for *profile* (see proxy_settings.effective); never raises.
+
+    Fail closed: if the settings module cannot be loaded or ``effective()`` raises, the answer is ``enabled: False`` plus an ``error``.
+    """
     try:
-        return dict(_load_settings_module().effective(profile))
-    except Exception:  # noqa: BLE001 - settings are a convenience; Hermes must keep working
-        return {"enabled": True, "base_url": None, "backoff_seconds": 30, "prefer_over_remembered": True}
+        answer = dict(_load_settings_module().effective(profile))
+        return answer
+    except Exception as exc:  # noqa: BLE001 - settings are a convenience; Hermes must keep working
+        return {"enabled": False, "base_url": None, "backoff_seconds": 30, "prefer_over_remembered": True,
+                "source": {}, "error": str(exc) or type(exc).__name__}
 
 
 def _rebind_everywhere(original: Callable, replacement: Callable, name: str) -> int:
     """Point every module attribute *name* that holds *original* at *replacement* (a ``from x import name`` copy made earlier would
-    otherwise keep calling the stock function). Modules imported later get the replacement from their source module."""
+    otherwise keep calling the stock function). Modules imported later get the replacement from their source module.
+
+    Reads each module's ``__dict__`` directly: ``getattr`` on a lazy module would run its ``__getattr__`` (an import, a warning)."""
     count = 0
     for module in list(sys.modules.values()):
-        if module is None:
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        if namespace.get(name) is not original:
             continue
         try:
-            if getattr(module, name, None) is original:
+            namespace[name] = replacement
+            count += 1
+        except Exception:  # noqa: BLE001 - exotic module objects
+            try:
                 setattr(module, name, replacement)
                 count += 1
-        except Exception:  # noqa: BLE001 - exotic lazy modules
-            continue
+            except Exception:  # noqa: BLE001
+                continue
     return count
 
 
 class _Fake429(Exception):
     status_code = 429
+
+
+def _provider_name(model_cfg: Any) -> str:
+    """The provider of a model config block, normalized through ``providers.get_provider_profile`` when that is available."""
+    if not isinstance(model_cfg, dict):
+        return ""
+    provider = str(model_cfg.get("provider") or "").strip().lower()
+    if not provider:
+        return ""
+    try:
+        from providers import get_provider_profile  # lazy: no Hermes import at module load
+
+        profile = get_provider_profile(provider)
+        if profile is not None:
+            provider = str(getattr(profile, "name", provider)).strip().lower()
+    except Exception:  # noqa: BLE001 - an absent providers module leaves the name as written
+        pass
+    return provider
+
+
+def _allows_provider(model_cfg: Any, eff: Dict[str, Any]) -> bool:
+    """Whether the plugin's own proxy URL may be used for *model_cfg*: Anthropic (or no/auto provider), or a bot that switched it on."""
+    provider = _provider_name(model_cfg)
+    if not provider or provider in ("auto", "anthropic"):
+        return True
+    source = eff.get("source") if isinstance(eff.get("source"), dict) else {}
+    return bool(eff.get("enabled")) and source.get("enabled") == "bot"
 
 
 # -- the four patches -------------------------------------------------------------------------------------------------
@@ -153,8 +230,54 @@ class _Patch:
     def eff(self) -> Dict[str, Any]:
         return self.settings(self.profile())
 
-    def active(self) -> bool:
-        return not _off_by_env() and bool(self.eff().get("enabled", True))
+    def settings_now(self) -> Optional[Dict[str, Any]]:
+        """The effective settings, read ONCE per wrapper call, or None when every wrapper must behave exactly as stock.
+
+        None covers: the environment kill switch, a plugin Hermes no longer considers alive (R7), settings that cannot be read
+        (recorded as a fail-closed reason), and the settings saying ``enabled: false``.
+        """
+        if _off_by_env():
+            return None
+        if not is_alive():
+            return None
+        try:
+            answer = self.eff()
+        except Exception as exc:  # noqa: BLE001 - unreadable settings are a switch that fails OFF
+            _note_fail_closed(f"settings unreadable: {exc}")
+            return None
+        if not isinstance(answer, dict):
+            _note_fail_closed(f"settings unreadable: unexpected answer {type(answer).__name__}")
+            return None
+        error = answer.get("error")
+        if error and not answer.get("enabled"):
+            _note_fail_closed(f"settings unreadable: {error}")
+            return None
+        if not answer.get("enabled", True):
+            return None
+        return answer
+
+    def configured_route(self, eff: Optional[Dict[str, Any]] = None) -> str:
+        """The loopback route a native-Anthropic client should use ('' when there is none).
+
+        Reads the settings once (callers that already hold them pass *eff*). '' when the proxy is off, when remembered routes are not
+        preferred, or when the bot's provider does not qualify.
+        """
+        eff = self.settings_now() if eff is None else eff
+        if not isinstance(eff, dict) or not eff.get("enabled", True) or not eff.get("prefer_over_remembered", True):
+            return ""
+        model_cfg = self.config()
+        model_cfg = model_cfg if isinstance(model_cfg, dict) else {}
+        explicit = eff.get("base_url")
+        if explicit and is_loopback_url(explicit) and _allows_provider(model_cfg, eff):
+            return str(explicit).rstrip("/")
+        if _provider_name(model_cfg) != "anthropic":
+            return ""
+        configured = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+        if is_loopback_url(configured):
+            return configured
+        env = getattr(self.runtime, "get_secret_str", None)
+        value = str((env("ANTHROPIC_BASE_URL", "") if callable(env) else "") or os.environ.get("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
+        return value if is_loopback_url(value) else ""
 
     def probe(self, module: Any, original: Callable) -> Optional[str]:
         """None when the target is in the shape and state we expect; else why not."""
@@ -189,7 +312,8 @@ class _HonorLoopbackUrl(_Patch):
             if original(base_url):
                 return True
             try:
-                return bool(patch.active() and is_loopback_url(base_url))
+                # Check the URL first: a non-loopback URL needs no settings read (and a probe of another patch calls this with "").
+                return bool(is_loopback_url(base_url) and patch.settings_now() is not None)
             except Exception:  # noqa: BLE001
                 return False
 
@@ -198,7 +322,8 @@ class _HonorLoopbackUrl(_Patch):
 
 class _ConfiguredRoute(_Patch):
     """``_anthropic_cfg_base_url(model_cfg)``: the base URL a native-Anthropic runtime uses. Stock reads ``model.base_url`` only. This
-    adds the plugin's explicit proxy URL (first) and ``ANTHROPIC_BASE_URL`` (last), both loopback only."""
+    adds the plugin's explicit proxy URL (first, and only for a bot whose provider is Anthropic unless the bot itself switched it on)
+    and ``ANTHROPIC_BASE_URL`` (last), both loopback only."""
 
     key = "configured_route"
     module_name = "hermes_cli.runtime_provider"
@@ -229,21 +354,16 @@ class _ConfiguredRoute(_Patch):
         patch = self
 
         def _anthropic_cfg_base_url(model_cfg):
-            try:
-                if patch.active():
-                    explicit = patch.eff().get("base_url")
-                    if explicit and is_loopback_url(explicit):
-                        return str(explicit).rstrip("/")
-            except Exception:  # noqa: BLE001
-                pass
+            eff = patch.settings_now()
+            if eff is not None:
+                explicit = eff.get("base_url")
+                if explicit and is_loopback_url(explicit) and _allows_provider(model_cfg, eff):
+                    return str(explicit).rstrip("/")
             found = original(model_cfg)
             if found:
                 return found
-            try:
-                if patch.active():
-                    return patch._env_url(module)
-            except Exception:  # noqa: BLE001
-                pass
+            if eff is not None:
+                return patch._env_url(module)
             return found
 
         return _anthropic_cfg_base_url
@@ -268,48 +388,27 @@ class _PreferConfiguredRoute(_Patch):
             return "unexpected signature"
         return None
 
-    def configured_route(self, module) -> str:
-        eff = self.eff()
-        if not eff.get("enabled", True) or not eff.get("prefer_over_remembered", True):
-            return ""
-        explicit = eff.get("base_url")
-        if explicit and is_loopback_url(explicit):
-            return str(explicit).rstrip("/")
-        model_cfg = self.config()
-        model_cfg = model_cfg if isinstance(model_cfg, dict) else {}
-        provider = str(model_cfg.get("provider") or "").strip().lower()
-        if provider:
-            try:
-                from providers import get_provider_profile
-
-                profile = get_provider_profile(provider)
-                provider = profile.name if profile is not None else provider
-            except Exception:  # noqa: BLE001
-                pass
-        if provider != "anthropic":
-            return ""
-        configured = str(model_cfg.get("base_url") or "").strip().rstrip("/")
-        if is_loopback_url(configured):
-            return configured
-        env = getattr(self.runtime, "get_secret_str", None)
-        value = str((env("ANTHROPIC_BASE_URL", "") if callable(env) else "") or os.environ.get("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
-        return value if is_loopback_url(value) else ""
-
     def wrap(self, module, original):
         patch = self
         signature = inspect.signature(original)
 
         def build_anthropic_client(*args, **kwargs):
+            # Choose the route inside the try (a failure there falls back to the caller's own arguments) but build the client OUTSIDE
+            # it: an error from the redirected client must reach Hermes, never be retried against api.anthropic.com.
+            bound = None
+            route = ""
             try:
-                if not _off_by_env():
-                    bound = signature.bind(*args, **kwargs)
-                    if is_catalog_url(bound.arguments.get("base_url")):
-                        route = patch.configured_route(module)
-                        if route:
-                            bound.arguments["base_url"] = route
-                            return original(*bound.args, **bound.kwargs)
+                bound = signature.bind(*args, **kwargs)
+                if is_catalog_url(bound.arguments.get("base_url")):
+                    eff = patch.settings_now()
+                    if eff is not None:
+                        route = patch.configured_route(eff)
             except Exception as exc:  # noqa: BLE001 - never break client construction
-                _warn_once("route", "positronick proxy: could not choose a route (%s); using Hermes's own", exc)
+                logger.warning("positronick proxy: could not choose a route (%s); using Hermes's own", type(exc).__name__)
+                bound, route = None, ""
+            if bound is not None and route:
+                bound.arguments["base_url"] = route
+                return original(*bound.args, **bound.kwargs)
             return original(*args, **kwargs)
 
         return build_anthropic_client
@@ -337,6 +436,13 @@ class _LoopbackBackoff(_Patch):
     def wrap(self, module, original):
         patch = self
 
+        def _is_proxied_call(base_url, eff) -> bool:
+            # A redirected session's agent still reports api.anthropic.com, so a bot with a configured route treats the catalog host as
+            # one more way of reaching the proxy.
+            if is_loopback_url(base_url):
+                return True
+            return is_catalog_url(base_url) and bool(patch.configured_route(eff))
+
         def adaptive_rate_limit_backoff(attempt, *args, **kwargs):
             result = original(attempt, *args, **kwargs)
             try:
@@ -345,14 +451,14 @@ class _LoopbackBackoff(_Patch):
                 if (
                     isinstance(result, tuple)
                     and result[1] is None
-                    and is_loopback_url(base_url)
-                    and patch.active()
                     and (getattr(error, "status_code", None) == 429 or type(error).__name__ == "RateLimitError")
                 ):
-                    seconds = patch.eff().get("backoff_seconds")
-                    seconds = 30 if seconds is None else int(seconds)
-                    if seconds > 0:
-                        return max(float(kwargs.get("default_wait") or result[0] or 0.0), float(seconds)), "loopback_rate_limit"
+                    eff = patch.settings_now()
+                    if eff is not None and _is_proxied_call(base_url, eff):
+                        seconds = eff.get("backoff_seconds")
+                        seconds = 30 if seconds is None else int(seconds)
+                        if seconds > 0:
+                            return max(float(kwargs.get("default_wait") or result[0] or 0.0), float(seconds)), "loopback_rate_limit"
             except Exception:  # noqa: BLE001
                 pass
             return result
@@ -394,8 +500,13 @@ def apply(
     profile: Optional[Callable[[], str]] = None,
     config: Optional[Callable[[], Any]] = None,
     force: bool = False,
+    ready: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """Probe each target and wrap those that need it. Never raises. Idempotent per process (``force`` re-runs, for tests)."""
+    """Probe each target and wrap those that need it. Never raises. Idempotent per process (``force`` re-runs, for tests).
+
+    ``ready`` runs before anything is wrapped (the default, when no settings callable is injected, is
+    ``proxy_settings.ensure_ready()``); if it raises, nothing is wrapped and the reason is recorded.
+    """
     if _state["done"] and not force:
         return status()
     revert()
@@ -403,6 +514,18 @@ def apply(
     if _off_by_env():
         _state["skipped"].append({"patch": "all", "target": "-", "reason": f"switched off by {ENV_OFF}"})
         return status()
+    if ready is None and settings is None:
+        ready = lambda: _load_settings_module().ensure_ready()  # noqa: E731 - the real default
+    if ready is not None:
+        try:
+            ready()
+        except Exception as exc:  # noqa: BLE001 - an unusable settings store means nothing may be wrapped
+            reason = f"settings storage not ready: {exc}"
+            _state["skipped"].append({"patch": "all", "target": "-", "reason": reason})
+            logger.warning("positronick proxy: settings storage not ready (%s); Hermes keeps its stock behaviour", exc)
+            _note_fail_closed(reason)
+            _state["done"] = False  # not applied: the next register() (a hot update retry) may try again
+            return status()
     resolve = resolve or importlib.import_module
     try:
         runtime = resolve("hermes_cli.runtime_provider")
@@ -420,9 +543,13 @@ def apply(
             _state["skipped"].append({**entry, "reason": f"target missing: {exc}"})
             _warn_once(patch.key, "positronick proxy: %s NOT applied (target missing: %s); Hermes keeps its stock behaviour", patch.key, exc)
             continue
-        if getattr(original, _MARK, None) is not None:
-            _state["skipped"].append({**entry, "reason": "already wrapped"})
-            continue
+        previous = getattr(original, _MARK, None)
+        if previous is not None:
+            # A wrapper left behind by an older copy of this module that was never reverted (a hot update): put its original back and
+            # wrap that, so the two copies do not stack.
+            setattr(module, patch.attr, previous)
+            _rebind_everywhere(original, previous, patch.attr)
+            original = previous
         reason = patch.probe(module, original)
         if reason:
             _state["skipped"].append({**entry, "reason": reason})
@@ -439,7 +566,7 @@ def apply(
 
 
 def revert() -> None:
-    """Put every original back (and every ``from x import name`` copy that was rebound)."""
+    """Put every original back (and every ``from x import name`` copy that was rebound). Keeps the liveness probe."""
     for key, (module, attr, original, wrapper) in list(_state["originals"].items()):
         try:
             if getattr(module, attr, None) is wrapper:
@@ -448,17 +575,19 @@ def revert() -> None:
         except Exception:  # noqa: BLE001
             pass
     _state["originals"].clear()
-    _state.update(applied=[], skipped=[], done=False)
+    _state.update(applied=[], skipped=[], done=False, fail_closed=[])
 
 
 def status() -> Dict[str, Any]:
-    """What this process did: which patches are applied, which were declined and why."""
+    """What this process did: which patches are applied, which were declined and why, and whether the proxy is alive."""
     return {
         "hermes": _state["hermes"],
         "at": _state["at"],
         "applied": [dict(item) for item in _state["applied"]],
         "skipped": [dict(item) for item in _state["skipped"]],
         "off_by_env": _off_by_env(),
+        "alive": is_alive(),
+        "fail_closed": list(_state["fail_closed"]),
     }
 
 
@@ -470,19 +599,31 @@ def role() -> str:
     return "cli"
 
 
-def apply_and_record() -> Dict[str, Any]:
-    """Plugin entry point: apply, log one line, and leave a row for ``GET /proxy/status``. Never raises."""
+def apply_and_record(alive: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """Plugin entry point: install the liveness probe, apply, log one line, and leave a row for ``GET /proxy/status``. Never raises."""
     try:
+        if alive is not None:
+            set_alive(alive)
         result = apply()
         logger.info(
             "positronick proxy: applied=%s skipped=%s",
             [item["patch"] for item in result["applied"]], [f"{item['patch']} ({item['reason']})" for item in result["skipped"]],
         )
         try:
-            _load_settings_module().record_runtime(os.getpid(), role(), result["hermes"], result["applied"], result["skipped"])
+            known = {item.get("reason") for item in result["skipped"]}
+            skipped = list(result["skipped"]) + [
+                {"patch": "all", "target": "-", "reason": reason} for reason in result.get("fail_closed", []) if reason not in known
+            ]
+            _load_settings_module().record_runtime(os.getpid(), role(), result["hermes"], result["applied"], skipped)
         except Exception:  # noqa: BLE001
             pass
         return result
     except Exception as exc:  # noqa: BLE001
         logger.warning("positronick proxy: runtime not applied (%s); Hermes keeps its stock behaviour", exc)
         return {"applied": [], "skipped": [{"patch": "all", "reason": str(exc)}], "hermes": None, "at": None, "off_by_env": False}
+
+
+# Marks which copy of this file is loaded, so ``__init__`` can tell a stale module from the current file (a hot update in a running
+# gateway keeps helper modules under their own sys.modules names).
+_positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)
+

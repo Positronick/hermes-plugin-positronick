@@ -89,16 +89,21 @@ class ValidationTest(TempHome):
         for good, expected in (
             ("http://127.0.0.1:3456", "http://127.0.0.1:3456"),
             ("https://127.0.0.1", "https://127.0.0.1"),
-            ("http://localhost:3456", "http://localhost:3456"),
-            ("http://[::1]:3456", "http://[::1]:3456"),
             ("http://127.0.0.1:3456/", "http://127.0.0.1:3456"),
             ("http://127.0.0.1:3456/teamclaude", "http://127.0.0.1:3456/teamclaude"),
             ("http://127.0.0.1:3456/teamclaude/", "http://127.0.0.1:3456/teamclaude"),
-            ("https://localhost", "https://localhost"),
         ):
             self.assertEqual(self.proxy.validate_base_url(good), expected, good)
         self.assertIsNone(self.proxy.validate_base_url(None))
         self.assertIsNone(self.proxy.validate_base_url(""))
+
+    # F5: Nick's Hermes trusts only the literal 127.0.0.1 (`localhost` can resolve to ::1, a different listener), so the
+    # setting must not accept the names Hermes itself refuses.
+    def test_only_the_literal_ipv4_loopback_is_accepted(self):
+        for bad in ("http://localhost:3456", "https://localhost", "http://[::1]:3456", "http://LOCALHOST", "http://127.1:3456",
+                    "http://2130706433:3456", "http://127.0.0.2:3456"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.proxy.validate_base_url(bad)
 
     def test_base_url_rejects_anything_that_is_not_loopback(self):
         for bad in (
@@ -283,17 +288,32 @@ class EffectiveTest(TempHome):
         self.assertEqual(result["source"]["backoff_seconds"], "default")
 
     def test_bot_overrides_global_and_profile_none_means_global_only(self):
-        self.proxy.put_settings("global", {"enabled": False, "backoff_seconds": 5})
-        self.proxy.put_settings("bot:scout", {"enabled": True})
+        self.proxy.put_settings("global", {"enabled": True, "backoff_seconds": 5})
+        self.proxy.put_settings("bot:scout", {"enabled": False, "backoff_seconds": 9})
         bot = self.proxy.effective("scout")
-        self.assertIs(bot["enabled"], True)
-        self.assertEqual(bot["backoff_seconds"], 5)
+        self.assertIs(bot["enabled"], False)
+        self.assertEqual(bot["backoff_seconds"], 9)
         self.assertEqual(bot["source"]["enabled"], "bot")
-        self.assertEqual(bot["source"]["backoff_seconds"], "global")
+        self.assertEqual(bot["source"]["backoff_seconds"], "bot")
         self.assertEqual(bot["source"]["base_url"], "default")
         global_only = self.proxy.effective()
-        self.assertIs(global_only["enabled"], False)
+        self.assertIs(global_only["enabled"], True)
+        self.assertEqual(global_only["backoff_seconds"], 5)
         self.assertEqual(global_only["source"]["enabled"], "global")
+
+    # F6: global OFF is a kill switch: a bot row with enabled=true must not turn it back on.
+    def test_a_bot_cannot_switch_on_what_global_switched_off(self):
+        self.proxy.put_settings("global", {"enabled": False})
+        self.proxy.put_settings("bot:scout", {"enabled": True})
+        bot = self.proxy.effective("scout")
+        self.assertIs(bot["enabled"], False)
+        self.assertEqual(bot["source"]["enabled"], "global")
+
+    def test_a_bot_can_still_opt_out_when_global_is_on(self):
+        self.proxy.put_settings("global", {"enabled": True})
+        self.proxy.put_settings("bot:scout", {"enabled": False})
+        self.assertIs(self.proxy.effective("scout")["enabled"], False)
+        self.assertIs(self.proxy.effective("other")["enabled"], True)
 
     def test_a_null_bot_field_inherits_global(self):
         self.proxy.put_settings("global", {"enabled": False})
@@ -325,12 +345,118 @@ class EffectiveTest(TempHome):
             result = self.proxy.effective("scout")
         finally:
             self.proxy.ticket_meta.db_path = original
-        self.assertIs(result["enabled"], True)
+        # F2: when the settings cannot be read, the proxy is OFF (stock Hermes behaviour), never silently on.
+        self.assertIs(result["enabled"], False)
         self.assertIsNone(result["base_url"])
-        self.assertEqual(result["backoff_seconds"], 30)
-        self.assertIs(result["prefer_over_remembered"], True)
         self.assertEqual(set(result["source"].values()), {"default"})
         self.assertIn("error", result)
+
+
+class FailClosedTest(TempHome):
+    """F2/F8: every way of NOT being able to read the settings means OFF (stock Hermes), cheaply, and says why."""
+
+    def make_v2_database(self):
+        with closing(self.meta.connect()) as conn:
+            conn.executescript("DROP TABLE proxy_settings; DROP TABLE proxy_runtime; DELETE FROM schema_version; INSERT INTO schema_version (v) VALUES (2);")
+            conn.commit()
+
+    def tables(self):
+        with closing(sqlite3.connect(self.meta.db_path())) as conn:
+            return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+    def test_a_read_error_means_off_and_is_remembered_for_two_seconds(self):
+        calls = []
+
+        def broken(scopes):
+            calls.append(list(scopes))
+            raise sqlite3.OperationalError("database is locked")
+
+        original = self.proxy._read_rows
+        self.proxy._read_rows = broken
+        try:
+            first = self.proxy.effective("scout", now=1000.0)
+            again = self.proxy.effective("scout", now=1001.0)
+            later = self.proxy.effective("scout", now=1002.5)
+        finally:
+            self.proxy._read_rows = original
+        self.assertIs(first["enabled"], False)
+        self.assertIn("locked", first["error"])
+        self.assertIs(again["enabled"], False)
+        self.assertEqual(len(calls), 2, "the failure is cached for 2 s like a success (F8), then read again")
+        self.assertIs(later["enabled"], False)
+
+    def test_a_cold_read_uses_one_connection_for_global_and_bot(self):
+        seen = []
+        original = self.proxy._read_rows
+        self.proxy._read_rows = lambda scopes: (seen.append(list(scopes)), original(scopes))[1]
+        try:
+            self.proxy.effective("scout", now=5000.0)
+        finally:
+            self.proxy._read_rows = original
+        self.assertEqual(seen, [["global", "bot:scout"]])
+
+    def test_a_profile_name_outside_the_pattern_still_sees_the_global_switch(self):
+        self.proxy.put_settings("global", {"enabled": False})
+        for name in ("my profile", "x" * 80, "a/b", "", "bot:scout"):
+            self.proxy.reset_cache()
+            result = self.proxy.effective(name)
+            self.assertIs(result["enabled"], False, name)
+            self.assertEqual(result["source"]["enabled"], "global", name)
+
+    def test_a_bad_profile_name_with_global_on_is_just_global(self):
+        self.proxy.put_settings("global", {"enabled": True, "backoff_seconds": 7})
+        result = self.proxy.effective("my profile")
+        self.assertIs(result["enabled"], True)
+        self.assertEqual(result["backoff_seconds"], 7)
+
+    def test_a_v03_database_without_the_proxy_tables_reads_as_off_and_a_read_does_not_migrate_it(self):
+        self.make_v2_database()
+        self.proxy.reset_cache()
+        result = self.proxy.effective("scout")
+        self.assertIs(result["enabled"], False)
+        self.assertIn("proxy_settings", result["error"])
+        self.assertNotIn("proxy_settings", self.tables(), "the hot path only reads; ensure_ready() is what migrates")
+
+    def test_no_database_yet_means_nothing_is_set_and_a_read_creates_none(self):
+        self.assertFalse(self.meta.db_path().exists())
+        result = self.proxy.effective("scout")
+        self.assertIs(result["enabled"], True)
+        self.assertNotIn("error", result)
+        self.assertFalse(self.meta.db_path().exists())
+
+    def test_ensure_ready_migrates_a_v2_database_and_the_settings_then_work(self):
+        self.make_v2_database()
+        self.proxy.ensure_ready()
+        self.assertIn("proxy_settings", self.tables())
+        self.assertIn("proxy_runtime", self.tables())
+        self.proxy.put_settings("global", {"enabled": False})
+        self.proxy.reset_cache()
+        self.assertIs(self.proxy.effective("scout")["enabled"], False)
+
+    # F3: a gateway that still holds v0.3's ticket_meta (schema 2) must not be treated as ready.
+    def test_ensure_ready_refuses_a_stale_schema_module(self):
+        original = self.proxy.ticket_meta.SCHEMA_VERSION
+        self.proxy.ticket_meta.SCHEMA_VERSION = 2
+        try:
+            with self.assertRaises(RuntimeError):
+                self.proxy.ensure_ready()
+        finally:
+            self.proxy.ticket_meta.SCHEMA_VERSION = original
+
+    def test_the_read_path_cannot_write(self):
+        self.proxy.put_settings("global", {"enabled": True})
+        before = self.meta.db_path().stat().st_mtime_ns
+        self.proxy.reset_cache()
+        self.proxy.effective("scout")
+        rows = self.proxy._read_rows(["global"])
+        self.assertIn("global", rows)
+        with self.assertRaises(sqlite3.OperationalError):
+            conn = sqlite3.connect(f"file:{self.meta.db_path()}?mode=ro", uri=True)
+            try:
+                conn.execute("INSERT INTO proxy_settings (scope, updated_at) VALUES ('x', 1)")
+            finally:
+                conn.close()
+        self.assertEqual(before, self.meta.db_path().stat().st_mtime_ns)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -541,14 +667,21 @@ class RoutesTest(TempHome):
         self.assertEqual(self.http.delete(f"{self.base}/proxy/bot/bad name").status_code, 400)
 
     def test_effective_route(self):
-        self.put_global({"enabled": False, "backoff_seconds": 5})
-        self.put_bot("scout", {"enabled": True})
+        self.put_global({"enabled": True, "backoff_seconds": 5})
+        self.put_bot("scout", {"enabled": False})
         body = self.http.get(f"{self.base}/proxy/effective", params={"bot": "scout"}).json()
-        self.assertIs(body["effective"]["enabled"], True)
+        self.assertIs(body["effective"]["enabled"], False)
         self.assertEqual(body["effective"]["backoff_seconds"], 5)
         self.assertEqual(body["effective"]["source"]["enabled"], "bot")
         global_only = self.http.get(f"{self.base}/proxy/effective").json()
-        self.assertIs(global_only["effective"]["enabled"], False)
+        self.assertIs(global_only["effective"]["enabled"], True)
+
+    def test_effective_route_global_off_wins_over_a_bot_on(self):
+        self.put_global({"enabled": False})
+        self.put_bot("scout", {"enabled": True})
+        body = self.http.get(f"{self.base}/proxy/effective", params={"bot": "scout"}).json()
+        self.assertIs(body["effective"]["enabled"], False)
+        self.assertEqual(body["effective"]["source"]["enabled"], "global")
 
     def test_status_route(self):
         self.proxy.record_runtime(os.getpid(), "bot", "0.23.0", ["a"], [])

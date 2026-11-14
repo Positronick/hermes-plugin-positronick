@@ -17,8 +17,14 @@ Scopes and inheritance:
     ``bot:<profile>`` one bot's override
 A NULL column means "inherit": a bot inherits global, global inherits :data:`DEFAULTS`.
 
-Security: :func:`validate_base_url` accepts only ``127.0.0.1``, ``localhost`` and ``[::1]``. The
-setting can never point Hermes's Anthropic key at a non-loopback host.
+Security: :func:`validate_base_url` accepts only the literal ``127.0.0.1`` (Hermes itself trusts nothing
+else: ``localhost`` can resolve to ``::1``, a different listener). The setting can never point Hermes's
+Anthropic key at a non-loopback host.
+
+Failing closed: :func:`effective` runs on every Anthropic request inside Hermes. When the settings cannot
+be read (database locked, tables missing, bad path) it answers ``enabled: False`` with an ``error`` text,
+so Hermes keeps its stock behaviour; it never silently answers "on". A global ``enabled: false`` is a kill
+switch that no bot row can switch back on.
 """
 from __future__ import annotations
 
@@ -48,9 +54,10 @@ _PUBLIC_FIELDS = ("enabled", "base_url", "backoff_seconds", "prefer_over_remembe
 _COLUMNS = ("enabled", "base_url", "backoff_seconds", "prefer_remembered")
 
 _SCOPE_RE = re.compile(r"^bot:[A-Za-z0-9_.-]{1,64}$")
-_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_HOSTS = frozenset({"127.0.0.1"})
 _MAX_BASE_URL = 200
 _MAX_BACKOFF = 300
+_REQUIRED_SCHEMA = 3  # proxy_settings and proxy_runtime arrived in schema v3
 
 CACHE_TTL_SECONDS = 2.0
 _MAX_RUNTIME_ROWS = 20
@@ -111,11 +118,11 @@ def validate_scope(value: Any) -> str:
 
 
 def validate_base_url(value: Any) -> Optional[str]:
-    """None/"" -> None; otherwise a loopback http(s) URL, normalised without a trailing slash."""
+    """None/"" -> None; otherwise an http(s) URL on 127.0.0.1, normalised without a trailing slash."""
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ValueError("base_url must be a loopback http(s) URL, or null.")
+        raise ValueError("base_url must be an http(s) URL on 127.0.0.1, or null.")
     if value == "":
         return None
     if len(value) > _MAX_BASE_URL:
@@ -136,8 +143,8 @@ def validate_base_url(value: Any) -> Optional[str]:
         raise ValueError("base_url must not contain a username or password.")
     host = (parts.hostname or "").lower()
     if host not in _ALLOWED_HOSTS:
-        raise ValueError("base_url must point at 127.0.0.1, localhost or [::1]; a non-loopback "
-                         "host is refused.")
+        raise ValueError("base_url must point at 127.0.0.1 (the literal IPv4 loopback address); any "
+                         "other host, including localhost, is refused.")
     try:
         port = parts.port
     except ValueError:
@@ -145,9 +152,8 @@ def validate_base_url(value: Any) -> Optional[str]:
     if port is not None and not 1 <= port <= 65535:
         raise ValueError("base_url port must be between 1 and 65535.")
     path = parts.path.rstrip("/")
-    host_part = f"[{host}]" if ":" in host else host
     port_part = f":{port}" if port is not None else ""
-    return f"{parts.scheme}://{host_part}{port_part}{path}"
+    return f"{parts.scheme}://{host}{port_part}{path}"
 
 
 def validate_backoff_seconds(value: Any) -> Optional[int]:
@@ -293,11 +299,12 @@ def list_settings() -> Dict[str, Any]:
 
 
 # -- effective settings (hot path) ------------------------------------------------------------------------------------
-# Two rows are cached per process for CACHE_TTL_SECONDS: effective() runs on every Anthropic request
-# inside Hermes, and a settings read must not open sqlite each time. Writes do not clear the cache;
-# a change is visible within two seconds, which is the documented behaviour.
+# effective() runs on every Anthropic client build and rate-limit decision inside Hermes, so: ONE read-only connection per refresh
+# (global and bot row together), the answer (or the failure) cached per process for CACHE_TTL_SECONDS, and no schema work. Writes do not
+# clear the cache; a change is visible within two seconds, which is the documented behaviour.
 _clock = time.monotonic
-_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
+_cache: Dict[Tuple[str, ...], Tuple[float, Optional[Dict[str, Optional[Dict[str, Any]]]], Optional[str]]] = {}
+_READ_TIMEOUT_SECONDS = 0.25
 
 
 def reset_cache() -> None:
@@ -305,13 +312,37 @@ def reset_cache() -> None:
     _cache.clear()
 
 
-def _cached_row(scope: str, stamp: float) -> Optional[Dict[str, Any]]:
-    entry = _cache.get(scope)
-    if entry is not None and stamp - entry[0] < CACHE_TTL_SECONDS:
-        return entry[1]
-    row = get_settings(scope)
-    _cache[scope] = (stamp, row)
-    return row
+def _read_rows(scopes: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+    """The raw rows of *scopes* through a READ-ONLY connection (no schema script, no commit, a short busy timeout).
+
+    No database file yet means nothing was ever stored (every row None). A database without the proxy table (a v0.3 database that no
+    v0.4 process has migrated yet) raises: the caller treats that as "cannot read", i.e. OFF.
+    """
+    path = db_path()
+    if not path.exists():
+        return {scope: None for scope in scopes}
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=_READ_TIMEOUT_SECONDS)
+    try:
+        conn.row_factory = sqlite3.Row
+        marks = ", ".join("?" for _ in scopes)
+        found = {row["scope"]: _settings(row)
+                 for row in conn.execute(f"SELECT * FROM proxy_settings WHERE scope IN ({marks})", scopes)}
+    finally:
+        conn.close()
+    return {scope: found.get(scope) for scope in scopes}
+
+
+def _cached_rows(scopes: Tuple[str, ...], stamp: float) -> Dict[str, Optional[Dict[str, Any]]]:
+    entry = _cache.get(scopes)
+    if entry is None or stamp - entry[0] >= CACHE_TTL_SECONDS:
+        try:
+            entry = (stamp, _read_rows(list(scopes)), None)
+        except Exception as exc:  # noqa: BLE001 - cached too: a locked database must not stall every request
+            entry = (stamp, None, _short_error(exc))
+        _cache[scopes] = entry
+    if entry[1] is None:
+        raise RuntimeError(entry[2])
+    return entry[1]
 
 
 def _short_error(exc: BaseException) -> str:
@@ -319,18 +350,34 @@ def _short_error(exc: BaseException) -> str:
     return text[:200]
 
 
-def effective(profile: Optional[str] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
-    """The settings a bot should use: default < global < bot:<profile>. Never raises.
+def _off(error: str) -> Dict[str, Any]:
+    """What an unreadable settings store means: the proxy is OFF, Hermes keeps its stock behaviour."""
+    result = dict(DEFAULTS)
+    result["enabled"] = False
+    result["source"] = {field: "default" for field in _PUBLIC_FIELDS}
+    result["error"] = error
+    return result
 
-    ``source`` says where each field came from. On any error the defaults are returned with every
-    source ``"default"`` and a short ``error`` string.
+
+def effective(profile: Optional[str] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """The settings a bot should use: default < global < bot:<profile>. Never raises, and never fails open.
+
+    ``source`` says where each field came from. ``enabled`` is the one field where global wins when it says off: a bot row with
+    ``enabled: true`` cannot switch back on what global switched off (it is a kill switch), while a bot can opt out when global is on.
+    On any error the answer is ``enabled: False`` with a short ``error``. A profile name that is not a valid scope has no row of its own;
+    it simply gets the global settings.
     """
     try:
         stamp = _clock() if now is None else float(now)
-        global_row = _cached_row("global", stamp)
-        bot_row = None
+        bot_scope = None
         if profile is not None:
-            bot_row = _cached_row(validate_scope(f"bot:{profile}"), stamp)
+            try:
+                bot_scope = validate_scope(f"bot:{profile}")
+            except ValueError:
+                bot_scope = None
+        rows = _cached_rows(("global", bot_scope) if bot_scope else ("global",), stamp)
+        global_row = rows.get("global")
+        bot_row = rows.get(bot_scope) if bot_scope else None
         result: Dict[str, Any] = {}
         source: Dict[str, str] = {}
         for field in _PUBLIC_FIELDS:
@@ -339,18 +386,33 @@ def effective(profile: Optional[str] = None, *, now: Optional[float] = None) -> 
             if global_row is not None and global_row[field] is not None:
                 value = global_row[field]
                 origin = "global"
-            if bot_row is not None and bot_row[field] is not None:
+            if bot_row is not None and bot_row[field] is not None and not (field == "enabled" and value is False):
                 value = bot_row[field]
                 origin = "bot"
             result[field] = value
             source[field] = origin
         result["source"] = source
         return result
-    except Exception as exc:  # noqa: BLE001 - a settings read must never break a request
-        result = dict(DEFAULTS)
-        result["source"] = {field: "default" for field in _PUBLIC_FIELDS}
-        result["error"] = _short_error(exc)
-        return result
+    except Exception as exc:  # noqa: BLE001 - a settings read must never break a request, and must never mean "on"
+        return _off(_short_error(exc))
+
+
+def ensure_ready() -> None:
+    """Make the settings storage usable BEFORE anything depends on it; raises when it cannot be.
+
+    Creates/migrates the tables (a v0.3 database gets the v3 proxy tables) and refuses to go on when the loaded schema module is older
+    than this file expects: a gateway that re-discovers plugins after ``hermes plugins install`` can still hold v0.3's helper modules.
+    """
+    version = int(getattr(ticket_meta, "SCHEMA_VERSION", 0) or 0)
+    if version < _REQUIRED_SCHEMA:
+        raise RuntimeError(f"settings storage is not ready: the loaded schema module is v{version}, v{_REQUIRED_SCHEMA} is needed "
+                           "(restart Hermes to load the new plugin version)")
+    try:
+        with _connection() as conn:
+            conn.execute("SELECT 1 FROM proxy_settings LIMIT 1").fetchall()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"settings storage is not ready: {_short_error(exc)}") from exc
+    reset_cache()
 
 
 # -- runtime status ---------------------------------------------------------------------------------------------------
@@ -439,3 +501,7 @@ def runtime_status() -> Dict[str, Any]:
         return {"processes": processes}
     except Exception:  # noqa: BLE001
         return {"processes": []}
+
+
+# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+_positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)

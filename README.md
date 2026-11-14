@@ -112,14 +112,26 @@ behaviour is applied inside Hermes processes by `proxy_runtime.py`.
 - **Precedence:** built-in default < `global` < `bot:<profile>`. A field left `NULL` (cleared with JSON `null`) means
   “inherit”, so a bot with no override follows `global`, and `global` with no override follows the default
   (`enabled: true`, `base_url: null`, `backoff_seconds: 30`, `prefer_over_remembered: true`).
-- **Loopback only:** `base_url` accepts `http`/`https` and exactly `127.0.0.1`, `localhost` or `[::1]`, with an optional
-  port and path (a trailing slash is stripped). Nothing else is stored, so the setting can never point Hermes's
-  Anthropic key at a non-loopback host. There is no client impersonation: the plugin does not change the user agent,
+- **Loopback only, and only `127.0.0.1`:** `base_url` accepts `http`/`https` and exactly the literal `127.0.0.1`, with an
+  optional port and path (a trailing slash is stripped). `localhost` and `::1` are refused: `localhost` can resolve to a
+  different listener, and Hermes itself trusts only `127.0.0.1`. Nothing else is stored, so the setting can never point
+  Hermes's Anthropic key at another host. There is no client impersonation: the plugin does not change the user agent,
   `x-app` header or system prompt.
-- **Reads on the hot path:** `effective(profile)` caches the two rows (global and bot) per process for 2 seconds and
-  never raises; on any error it returns the defaults with `"source"` all `"default"` and a short `"error"`.
+- **`enabled` is a kill switch:** a global `enabled: false` wins over any bot row (a bot cannot switch back on what global
+  switched off); a bot can still opt out when global is on.
+- **Fails closed.** `effective(profile)` runs on every Anthropic request, so it reads once per two seconds per process
+  through a read-only connection (the failure is cached for the same two seconds). When the settings cannot be read
+  (database locked, tables missing, bad path) it answers `enabled: false` with an `"error"`: Hermes keeps its stock
+  behaviour, never a silent "on". A profile name that is not a valid scope has no row of its own and gets the global
+  settings.
 - **Compare-and-set:** `updated_at` always moves forward, so pass it as `if_updated_at`; a stale token is a `409` with
   the current row.
+- **Who is redirected:** the explicit `base_url` applies to bots whose provider is Anthropic (or unset/`auto`), plus bots
+  with an explicit `enabled: true` row; a bot on xAI/OpenRouter/etc. is not touched by it. A route that comes from the
+  bot's own `model.base_url` or `ANTHROPIC_BASE_URL` still needs `model.provider: anthropic`.
+- **Who can change it:** anyone with the dashboard token can `PUT /proxy/global`, and can already write `model.base_url`
+  and the environment through `PUT /api/config` (`hermes_cli/web_routers/config_env.py`), so the setting adds no new
+  power; it can only name a port on `127.0.0.1`.
 
 ### How it is applied (and why it cannot hurt a Hermes update)
 Hermes has no plugin hook that reaches the Anthropic base URL, so `proxy_runtime.py` wraps four functions when the plugin
@@ -127,21 +139,41 @@ registers (once per Hermes process; gateway, dashboard and CLI each do it):
 
 | What | Hermes function | Effect |
 |---|---|---|
-| Accept a loopback URL | `hermes_cli.runtime_provider._anthropic_base_url_override_ok` | `127.0.0.1`, `localhost`, `[::1]` (http/https) are no longer ignored. Nothing else is added. |
-| Where the URL comes from | `hermes_cli.runtime_provider._anthropic_cfg_base_url` | The plugin's own `base_url` setting, then the config's `model.base_url`, then a loopback `ANTHROPIC_BASE_URL`. |
-| Loopback beats a remembered route | `agent.anthropic_adapter.build_anthropic_client` | A client about to be built for `api.anthropic.com` (a session remembered it, or a legacy session was adopted) is built for the configured loopback URL instead. |
-| Short wait on a loopback 429 | `agent.retry_utils.adaptive_rate_limit_backoff` | A rate-limit answer from a loopback URL waits `backoff_seconds` (default 30) instead of retrying at once. |
+| Accept a loopback URL | `hermes_cli.runtime_provider._anthropic_base_url_override_ok` | `127.0.0.1` (http/https) is no longer ignored. Nothing else is added. |
+| Where the URL comes from | `hermes_cli.runtime_provider._anthropic_cfg_base_url` | The plugin's own `base_url` setting, then the config's `model.base_url`, then a `127.0.0.1` `ANTHROPIC_BASE_URL`. |
+| Loopback beats a remembered route | `agent.anthropic_adapter.build_anthropic_client` | A client about to be built for `api.anthropic.com` (a session remembered it, or a legacy session was adopted) is built for the configured loopback URL instead. If building that client fails, the error reaches Hermes; it is never retried against `api.anthropic.com`. |
+| Short wait on a loopback 429 | `agent.retry_utils.adaptive_rate_limit_backoff` | A rate-limit answer from a loopback URL, or from a redirected session, waits `backoff_seconds` (default 30) instead of retrying at once. |
 
 - **Probe before wrap.** Each target must exist, have the expected signature and still show the stock behaviour. A Hermes
   that already honours loopback (or already waits on a loopback 429) is left alone: "already supported".
 - **Fail closed.** If a target moved or changed, that patch is skipped, one warning is logged and the reason is recorded;
-  Hermes behaves exactly as stock. A bug inside a wrapper falls back to the original function.
-- **See it.** `GET /proxy/status` lists, per Hermes process, which patches were applied and which skipped and why.
+  Hermes behaves exactly as stock. A bug in the route lookup falls back to the original function (logged every time).
+- **See it.** `GET /proxy/status` lists, per Hermes process, which patches were applied and which skipped and why, plus
+  `fail_closed` reasons (for example "settings unreadable") and whether the plugin is still `alive`.
 - **Switch off.** `POSITRONICK_PROXY=off` in the environment (no patch at all), or `enabled: false` in the settings
-  (the wrappers pass through to stock at call time).
-- **Not covered.** The client is rewritten when it is built; `agent.base_url` as shown by pricing/model metadata may still
-  name `api.anthropic.com` for a remembered route. Model listing and `doctor` connectivity checks are untouched. A proxy
-  that requires a particular client identity is not served: the plugin never changes the user agent, `x-app` or the system prompt.
+  (the wrappers pass through to stock within two seconds).
+- **Hot install, update and remove (`hermes plugins install/enable/update/remove`).** A running gateway re-discovers
+  plugins, so the new `register()` runs next to the old version's modules. It therefore (1) reverts the old copy's
+  wrappers and replaces every helper module whose file changed (a fingerprint check), (2) makes the settings tables ready
+  before it wraps anything and stays OFF, saying why in `/proxy/status`, when it cannot, and (3) ties the wrappers to the
+  plugin's registrations: once Hermes disposes them (`remove`/`disable`) the wrappers pass through to stock and, on a
+  Hermes with `on_unload`, are reverted. Still restart the gateway after an install or update: it is the only way to be sure
+  of a clean process, and the dashboard needs its restart to mount new routes.
+
+### What a redirected session looks like (F7)
+A session that remembered `api.anthropic.com` has its client rebuilt for the proxy, but the agent object still holds
+`api.anthropic.com`. Hermes keys these decisions on the agent's URL, so they treat the session as direct Anthropic:
+- **429 wait:** aligned by the plugin (the wait applies to redirected sessions too; tested).
+- **Context-length lookups and saved limits** (`agent/agent_init.py:1894`, `agent/turn_overflow.py:327-333`,
+  `agent/turn_usage.py:176`) and **cost/billing attribution** (`agent/turn_usage.py:226,276`): the Anthropic catalog entry,
+  which is right because the proxy fronts Anthropic; a session routed to the proxy from the start is keyed to `127.0.0.1`
+  (unknown pricing).
+- **Request body and betas** are built from the same agent URL: native-Anthropic rules. On a Hermes that adds
+  Claude-Code-style identity for loopback clients (a local patch, not this plugin) the headers follow the client's URL
+  (loopback) and the body transform follows the agent's URL (catalog), so a redirected session can differ from a normally
+  routed one. That is a property of that patch, not something this plugin changes.
+- Not covered: model listing and `doctor` connectivity checks; a proxy that needs a particular client identity is not
+  served (the plugin never changes the user agent, `x-app` or the system prompt).
 
 ### REST
 - `GET /proxy` → `{"global": row|null, "bots": {name: row}, "defaults": {...}}`.
@@ -161,9 +193,20 @@ registers (once per Hermes process; gateway, dashboard and CLI each do it):
 ## Install / undo (dev home shown; use the real one only with explicit OK)
 ```sh
 export HERMES_HOME=$HOME/hermes-dev-data
-hermes plugins install <git-url-or-owner/repo> --ref <40-hex commit> --enable     # install
-hermes plugins remove positronick                                                  # undo (ticket meta data stays)
+hermes plugins install <git-url-or-owner/repo> --ref <40-hex commit> --force --enable    # install or update
+hermes plugins remove positronick                                                         # undo (stored data stays)
 ```
+- **Always pass the full `--ref`.** The installed clone's origin is the repo you installed from; a bare
+  `hermes plugins update positronick` would take whatever that repo has checked out. An install held with `--ref` is
+  also skipped by unattended updates.
+- **Then restart the gateway and the dashboards.** A running gateway re-discovers plugins by itself, and v0.4 handles
+  that safely (see "Hot install"), but a restart is the only way to be sure of a clean process, and a dashboard mounts
+  `/proxy/*` only at start. Check `GET /api/plugins/positronick/proxy/status` afterwards.
+- **Undo to the previous version:** `hermes plugins install <url> --ref <previous 40-hex> --force --enable`
+  (v0.3's migration ignores the v0.4 tables; stored data stays), then restart. Or remove it entirely with
+  `hermes plugins remove positronick` and restart. Until the restart, the wrappers already pass through.
+- **Off without removing:** `PUT /proxy/global {"enabled": false}` (within 2 s, only in processes that loaded v0.4),
+  or, certain, `POSITRONICK_PROXY=off` in the gateway's environment and a restart.
 
 ## Tests
 ```sh

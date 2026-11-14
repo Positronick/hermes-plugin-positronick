@@ -23,6 +23,7 @@ Tri-state per field:
 from __future__ import annotations
 
 import datetime as _datetime
+import os
 import re
 import sqlite3
 import time
@@ -385,3 +386,7 @@ def prune(board: Any, live_ids: Any, dry_run: bool = True, allow_empty: bool = F
     if dry_run:
         return {"dry_run": True, "would_delete": dead}
     return {"dry_run": False, "deleted": dead}
+
+
+# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+_positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)

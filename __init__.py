@@ -1,4 +1,4 @@
-"""Positronick Agent companion plugin (v0.3).
+"""Positronick Agent companion plugin (v0.4).
 
 The agent half registers three tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list``,
 toolset ``positronick``) plus one short system-prompt section. The values live in plugin-owned
@@ -6,12 +6,20 @@ sqlite storage (``ticket_meta.py`` and ``pins.py``, ``<root home>/plugin-data/po
 so they survive Hermes updates and are visible to every profile with this plugin installed. The
 dashboard half (``dashboard/plugin_api.py``) serves the same rows over REST.
 
-Documented surfaces only: no hooks, no core edits. ``ticket_meta.py`` and ``pins.py`` are loaded by
-file path because Hermes loads a plugin's ``__init__.py`` outside a package.
+v0.4 adds the proxy runtime (``proxy_runtime.py``): it lets a bot reach the Anthropic API through a
+loopback proxy (``127.0.0.1``) by wrapping four small Hermes functions, probe-then-wrap and
+fail-closed. ``register()`` applies it after the tools are registered and ties its liveness to the
+tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappers pass through.
+
+Documented surfaces only: no hooks, no core edits. The helper modules are loaded by file path
+because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
+leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
+changed (see ``_refresh_helpers``).
 """
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -20,6 +28,14 @@ from typing import Any, Dict, Optional
 
 TOOLSET = "positronick"
 PLUGIN_DIR = Path(__file__).resolve().parent
+
+# (sys.modules name, file name) in load order: each module reuses the ones before it.
+HELPER_MODULES = (
+    ("positronick_ticket_meta", "ticket_meta.py"),
+    ("positronick_pins", "pins.py"),
+    ("positronick_proxy_settings", "proxy_settings.py"),
+    ("positronick_proxy_runtime", "proxy_runtime.py"),
+)
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
 SYSTEM_PROMPT_SECTION_MAX_CHARS = 1200
@@ -33,17 +49,59 @@ SYSTEM_PROMPT_CONTENT = (
 )
 
 
-def _load_ticket_meta():
-    """Load ticket_meta.py by path (same module name and path as dashboard/plugin_api.py)."""
-    name = "positronick_ticket_meta"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = PLUGIN_DIR / "ticket_meta.py"
+def _fingerprint(path: Path):
+    """(mtime_ns, size) of *path*, or None when it cannot be read."""
+    try:
+        stat = path.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+def _is_current(module: Any, path: Path) -> bool:
+    """A cached module is current only when it carries the fingerprint of the file on disk now (v0.3 modules carry none)."""
+    return module is not None and getattr(module, "_positronick_fingerprint", None) == _fingerprint(path)
+
+
+def _load_helper(name: str, filename: str):
+    """Load one helper by path (same module name and path as dashboard/plugin_api.py), reusing a current sys.modules copy."""
+    path = PLUGIN_DIR / filename
+    module = sys.modules.get(name)
+    if _is_current(module, path):
+        return module
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    spec.loader.exec_module(module)  # the module stamps its own _positronick_fingerprint at the end
     return module
+
+
+def _refresh_helpers() -> None:
+    """Replace helper modules left in sys.modules by an older version of this plugin (a hot update in a running gateway).
+
+    The old runtime's wrappers are reverted first, then every helper is dropped and reloaded in dependency order.
+    """
+    stale = [name for name, filename in HELPER_MODULES if not _is_current(sys.modules.get(name), PLUGIN_DIR / filename)]
+    if not stale:
+        return
+    revert = getattr(sys.modules.get("positronick_proxy_runtime"), "revert", None)
+    if callable(revert):
+        try:
+            revert()
+        except Exception:  # noqa: BLE001 - an old copy that cannot revert must not stop the new one
+            pass
+    for name, _filename in HELPER_MODULES:
+        sys.modules.pop(name, None)
+    for name, filename in HELPER_MODULES:
+        _load_helper(name, filename)
+
+
+_refresh_helpers()
+
+
+def _load_ticket_meta():
+    """Load ticket_meta.py by path (same module name and path as dashboard/plugin_api.py)."""
+    return _load_helper("positronick_ticket_meta", "ticket_meta.py")
 
 
 ticket_meta = _load_ticket_meta()
@@ -51,15 +109,7 @@ ticket_meta = _load_ticket_meta()
 
 def _load_pins():
     """Load pins.py by path (same module name and path as dashboard/plugin_api.py)."""
-    name = "positronick_pins"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = PLUGIN_DIR / "pins.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    return _load_helper("positronick_pins", "pins.py")
 
 
 pins = _load_pins()
@@ -67,15 +117,10 @@ pins = _load_pins()
 
 def _load_proxy_runtime():
     """Load proxy_runtime.py by path (same reason as the other modules)."""
-    name = "positronick_proxy_runtime"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = PLUGIN_DIR / "proxy_runtime.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    return _load_helper("positronick_proxy_runtime", "proxy_runtime.py")
+
+
+proxy_runtime = _load_proxy_runtime()
 
 
 def _env(name: str) -> str:
@@ -266,18 +311,33 @@ PINS_LIST_SCHEMA = {
 
 
 def register(ctx) -> None:
-    # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured. It probes each target first,
-    # declines and warns on any it does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
-    try:
-        _load_proxy_runtime().apply_and_record()
-    except Exception:  # noqa: BLE001
-        pass
     handle_get, handle_set, handle_pins_list = make_handlers(ctx)
-    ctx.register_tool(name="ticket_meta_get", toolset=TOOLSET, schema=TICKET_META_GET_SCHEMA,
-                      handler=handle_get, emoji="📐")
+    handle = ctx.register_tool(name="ticket_meta_get", toolset=TOOLSET, schema=TICKET_META_GET_SCHEMA,
+                               handler=handle_get, emoji="📐")
     ctx.register_tool(name="ticket_meta_set", toolset=TOOLSET, schema=TICKET_META_SET_SCHEMA,
                       handler=handle_set, emoji="📐")
     ctx.register_tool(name="pins_list", toolset=TOOLSET, schema=PINS_LIST_SCHEMA,
                       handler=handle_pins_list, emoji="📌")
     ctx.register_system_prompt_section(id=SYSTEM_PROMPT_SECTION_ID, content=SYSTEM_PROMPT_CONTENT,
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
+
+    # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured. It probes each target first,
+    # declines and warns on any it does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
+    # Hermes sets the tool handle inactive when it disposes this plugin's registrations (`plugins remove`/`disable`); the wrappers then
+    # pass through. An older Hermes returns no handle, which counts as alive.
+    def probe() -> bool:
+        if handle is None or not hasattr(handle, "active"):
+            return True
+        return bool(handle.active)
+
+    try:
+        proxy_runtime.apply_and_record(alive=probe)
+    except Exception:  # noqa: BLE001
+        pass
+    on_unload = inspect.getattr_static(ctx, "on_unload", None)  # a real attribute: a catch-all __getattr__ must not count as a hook
+    if callable(on_unload):
+        try:
+            ctx.on_unload(proxy_runtime.revert)
+        except Exception:  # noqa: BLE001
+            pass
+

@@ -16,6 +16,7 @@ compare-and-set token. Deletes are tombstones; a tombstoned id is never revived.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import sqlite3
 import sys
@@ -394,3 +395,7 @@ def purge_tombstones(older_than_ms: Any) -> Dict[str, int]:
                               (older_than_ms,))
         deleted = cursor.rowcount
     return {"deleted": deleted}
+
+
+# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+_positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)
