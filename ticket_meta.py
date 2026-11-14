@@ -1,7 +1,8 @@
 """Plugin-owned ticket metadata (v0.2): size / due / milestone per kanban ticket.
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
-``pin_keep`` tables used by ``pins.py``), so either module can open a database the other created.
+``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
+``proxy_settings.py``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -30,10 +31,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 PLUGIN_NAME = "positronick"
-# One schema chain for the whole plugin database: v1 ticket_meta, v2 pins + pin_keep. Both
-# ticket_meta.py and pins.py open through this module, so either can upgrade a database the other
-# created. Additive only: CREATE ... IF NOT EXISTS keeps existing rows.
-SCHEMA_VERSION = 2
+# One schema chain for the whole plugin database: v1 ticket_meta, v2 pins + pin_keep, v3 proxy
+# settings + runtime status. Every module opens through this one, so any of them can upgrade a
+# database another created. Additive only: CREATE ... IF NOT EXISTS keeps existing rows.
+SCHEMA_VERSION = 3
 
 _BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -85,6 +86,27 @@ CREATE TABLE IF NOT EXISTS pin_keep (
 CREATE TABLE IF NOT EXISTS pin_seq_floor (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     seq INTEGER NOT NULL
+);
+-- v3: how a bot's Anthropic API calls are routed. scope is 'global' or 'bot:<profile>'; a NULL
+-- column means "inherit" (a bot inherits global, global inherits the built-in default).
+CREATE TABLE IF NOT EXISTS proxy_settings (
+    scope             TEXT PRIMARY KEY,
+    enabled           INTEGER,
+    base_url          TEXT,
+    backoff_seconds   INTEGER,
+    prefer_remembered INTEGER,
+    updated_at        INTEGER NOT NULL,
+    updated_by        TEXT
+);
+-- v3: one row per Hermes process that applied (or declined) the runtime patches. applied/skipped
+-- are JSON text. Rows of dead pids are pruned on the next write; at most 20 are kept.
+CREATE TABLE IF NOT EXISTS proxy_runtime (
+    pid        INTEGER PRIMARY KEY,
+    role       TEXT    NOT NULL,
+    hermes     TEXT,
+    started_at INTEGER NOT NULL,
+    applied    TEXT    NOT NULL,
+    skipped    TEXT    NOT NULL
 );
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """

@@ -16,6 +16,9 @@ import sys
 import tempfile
 import threading
 import unittest
+
+# register() applies the proxy runtime to the real Hermes modules of this process: these tests are about the plugin's own tools, so it stays off.
+os.environ.setdefault("POSITRONICK_PROXY", "off")
 from contextlib import closing
 
 from fastapi import FastAPI
@@ -405,7 +408,7 @@ class MigrationTest(TempHome):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("pins", tables)
             self.assertIn("pin_keep", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 3)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
         self.assertEqual(self.meta.get_items("scout")["t1"]["size"], "M")
         self.pins.put_pin(pid(1), pin_fields())
@@ -427,12 +430,12 @@ class RoutesTest(TempHome):
     def put(self, pin_id, body):
         return self.http.put(f"{self.base}/pins/{pin_id}", json=body)
 
-    def test_health_reports_api_3_and_the_features(self):
+    def test_health_reports_api_4_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 3)
-        self.assertEqual(body["version"], "0.3.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins"])
+        self.assertEqual(body["api"], 4)
+        self.assertEqual(body["version"], "0.4.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy"])
 
     def test_put_and_get_round_trip(self):
         response = self.put(pid(1), pin_fields(row_id=2, note="n"))

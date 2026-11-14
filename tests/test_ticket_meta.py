@@ -16,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+# register() applies the proxy runtime to the real Hermes modules of this process: these tests are about the plugin's own tools, so it stays off.
+os.environ.setdefault("POSITRONICK_PROXY", "off")
 from contextlib import closing
 
 from fastapi import FastAPI
@@ -228,12 +231,12 @@ class RoutesTest(TempHome):
     def put(self, board, task_id, body):
         return self.http.put(f"{self.base}/ticket-meta/{board}/{task_id}", json=body)
 
-    def test_health_reports_api_3_and_the_features(self):
+    def test_health_reports_api_4_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 3)
-        self.assertEqual(body["version"], "0.3.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins"])
+        self.assertEqual(body["api"], 4)
+        self.assertEqual(body["version"], "0.4.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy"])
 
     def test_get_is_empty_before_anything_is_set(self):
         response = self.http.get(f"{self.base}/ticket-meta", params={"board": "scout"})
@@ -484,11 +487,13 @@ class MigrationTest(TempHome):
             self.assertIn("ticket_meta", tables)
             self.assertIn("pins", tables)
             self.assertIn("pin_keep", tables)
+            self.assertIn("proxy_settings", tables)
+            self.assertIn("proxy_runtime", tables)
             self.assertIn("schema_version", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 3)
         self.meta.init_db()  # idempotent
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 3)
 
 
 if __name__ == "__main__":

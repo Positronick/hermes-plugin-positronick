@@ -12,7 +12,11 @@ import json
 import pathlib
 import sys
 import time
+import os
 import unittest
+
+# register() applies the proxy runtime to the real Hermes modules of this process: these tests are about the plugin's own tools, so it stays off.
+os.environ.setdefault("POSITRONICK_PROXY", "off")
 
 import httpx
 from fastapi import FastAPI
@@ -67,7 +71,7 @@ class CatalogProxyTest(unittest.TestCase):
     def test_health_says_what_is_running(self):
         body = self.http.get("/api/plugins/positronick/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 3)  # v0.3 raises the API version; /pins arrived with it
+        self.assertEqual(body["api"], 4)  # v0.4 raises the API version; /proxy arrived with it
         self.assertRegex(body["version"], r"^\d+\.\d+\.\d+")
         self.assertIn("hermes", body)  # the Hermes version, or "unknown" when it cannot be read: never an error
         self.assertEqual(self.upstream.requests, [], "health must not touch the network")

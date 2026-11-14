@@ -12,6 +12,11 @@ Routes:
   /pins/export            -> GET every pin and keep flag (declared before the item route)
   /pins/{pin_id}          -> PUT create/update, DELETE tombstone
   /pin-keep/{chat}        -> GET/PUT whether Hermes' session "pinned" flag was set by us
+  /proxy                  -> GET global settings, every bot override, and the defaults (v0.4)
+  /proxy/global           -> PUT the global settings (declared before the bot routes)
+  /proxy/effective        -> GET the settings one bot would use, with their source
+  /proxy/status           -> GET what each Hermes process did with the runtime patches
+  /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -37,9 +42,9 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.3.0"
-API_VERSION = 3
-FEATURES = ["catalog", "ticket_meta", "pins"]
+PLUGIN_VERSION = "0.4.0"
+API_VERSION = 4
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy"]
 
 
 def _load_ticket_meta():
@@ -68,8 +73,22 @@ def _load_pins():
     return module
 
 
+def _load_proxy_settings():
+    """Load proxy_settings.py by path, reusing sys.modules (it reuses ticket_meta too)."""
+    name = "positronick_proxy_settings"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "proxy_settings.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
 pins = _load_pins()
+proxy_settings = _load_proxy_settings()
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"
@@ -358,3 +377,57 @@ def pin_keep_get(chat: str) -> JSONResponse:
     except ValueError as exc:
         return _meta_error(str(exc))
     return JSONResponse({"set_by_us": value})
+
+
+# -- proxy settings (v0.4) ---------------------------------------------------------------------------------------------
+# Literal routes are declared before /proxy/bot/{name} so they are never swallowed by it.
+@router.get("/proxy")
+def proxy_get() -> JSONResponse:
+    try:
+        listed = proxy_settings.list_settings()
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({**listed, "defaults": proxy_settings.DEFAULTS})
+
+
+@router.put("/proxy/global")
+def proxy_put_global(body: Dict[str, Any]) -> JSONResponse:
+    return _proxy_put("global", body)
+
+
+@router.get("/proxy/effective")
+def proxy_effective(bot: Optional[str] = None) -> JSONResponse:
+    return JSONResponse({"effective": proxy_settings.effective(bot)})
+
+
+@router.get("/proxy/status")
+def proxy_status() -> JSONResponse:
+    return JSONResponse(proxy_settings.runtime_status())
+
+
+@router.put("/proxy/bot/{name}")
+def proxy_put_bot(name: str, body: Dict[str, Any]) -> JSONResponse:
+    return _proxy_put(f"bot:{name}", body)
+
+
+@router.delete("/proxy/bot/{name}")
+def proxy_delete_bot(name: str) -> JSONResponse:
+    try:
+        deleted = proxy_settings.delete_settings(f"bot:{name}")
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True, "deleted": deleted})
+
+
+def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
+    payload = dict(body)
+    if_updated_at = payload.pop("if_updated_at", None)
+    try:
+        settings = proxy_settings.put_settings(scope, payload, if_updated_at=if_updated_at,
+                                               updated_by="app")
+    except proxy_settings.ConflictError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "current": exc.current},
+                            status_code=409)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True, "settings": settings})

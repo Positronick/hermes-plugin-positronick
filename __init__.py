@@ -65,6 +65,19 @@ def _load_pins():
 pins = _load_pins()
 
 
+def _load_proxy_runtime():
+    """Load proxy_runtime.py by path (same reason as the other modules)."""
+    name = "positronick_proxy_runtime"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = PLUGIN_DIR / "proxy_runtime.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _env(name: str) -> str:
     return os.environ.get(name, "").strip()
 
@@ -253,6 +266,12 @@ PINS_LIST_SCHEMA = {
 
 
 def register(ctx) -> None:
+    # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured. It probes each target first,
+    # declines and warns on any it does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
+    try:
+        _load_proxy_runtime().apply_and_record()
+    except Exception:  # noqa: BLE001
+        pass
     handle_get, handle_set, handle_pins_list = make_handlers(ctx)
     ctx.register_tool(name="ticket_meta_get", toolset=TOOLSET, schema=TICKET_META_GET_SCHEMA,
                       handler=handle_get, emoji="📐")

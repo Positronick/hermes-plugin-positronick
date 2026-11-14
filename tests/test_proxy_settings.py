@@ -1,0 +1,562 @@
+"""v0.4 "proxy": how a bot's Anthropic API calls are routed (a loopback proxy such as TeamClaude).
+
+Everything here runs against a TEMP HERMES_HOME. ``proxy_settings.py`` is pure stdlib and delegates
+the database location and schema to ``ticket_meta.py`` (v3 adds ``proxy_settings`` and
+``proxy_runtime``), so it opens the same ``<root home>/plugin-data/positronick/data.db``.
+
+Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PROXY = ROOT / "proxy_settings.py"
+TICKET_META = ROOT / "ticket_meta.py"
+
+
+def load_module(name, path, reuse=True):
+    if reuse and name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_proxy():
+    return load_module("positronick_proxy_settings", PROXY)
+
+
+def load_ticket_meta():
+    return load_module("positronick_ticket_meta", TICKET_META)
+
+
+def load_api():
+    return load_module("positronick_plugin_api", ROOT / "dashboard" / "plugin_api.py")
+
+
+class TempHome(unittest.TestCase):
+    """A throwaway HERMES_HOME plus the env vars the tools read, restored afterwards."""
+
+    ENV_KEYS = ("HERMES_HOME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD",
+                "HERMES_PROFILE_NAME", "HERMES_PROFILE")
+
+    def setUp(self):
+        self._saved = {key: os.environ.get(key) for key in self.ENV_KEYS}
+        self.home = tempfile.mkdtemp(prefix="positronick-home-")
+        os.environ["HERMES_HOME"] = self.home
+        for key in self.ENV_KEYS[1:]:
+            os.environ.pop(key, None)
+        self.meta = load_ticket_meta()
+        self.proxy = load_proxy()
+        self.proxy.reset_cache()
+
+    def tearDown(self):
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------------------------------------------------
+class ValidationTest(TempHome):
+    def test_scope_is_global_or_bot_name(self):
+        for good in ("global", "bot:scout", "bot:a", "bot:a.b_c-1", "bot:" + "x" * 64):
+            self.assertEqual(self.proxy.validate_scope(good), good)
+        for bad in ("", "Global", "bot:", "bot:a b", "bot:a/b", "bot:" + "x" * 65,
+                    "scout", "bot:bot:scout", None, 3):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.proxy.validate_scope(bad)
+
+    def test_base_url_accepts_only_loopback(self):
+        for good, expected in (
+            ("http://127.0.0.1:3456", "http://127.0.0.1:3456"),
+            ("https://127.0.0.1", "https://127.0.0.1"),
+            ("http://localhost:3456", "http://localhost:3456"),
+            ("http://[::1]:3456", "http://[::1]:3456"),
+            ("http://127.0.0.1:3456/", "http://127.0.0.1:3456"),
+            ("http://127.0.0.1:3456/teamclaude", "http://127.0.0.1:3456/teamclaude"),
+            ("http://127.0.0.1:3456/teamclaude/", "http://127.0.0.1:3456/teamclaude"),
+            ("https://localhost", "https://localhost"),
+        ):
+            self.assertEqual(self.proxy.validate_base_url(good), expected, good)
+        self.assertIsNone(self.proxy.validate_base_url(None))
+        self.assertIsNone(self.proxy.validate_base_url(""))
+
+    def test_base_url_rejects_anything_that_is_not_loopback(self):
+        for bad in (
+            "https://api.anthropic.com",
+            "http://192.168.1.5:3456",
+            "http://10.0.0.1:3456",
+            "http://0.0.0.0:3456",
+            "http://user:pass@127.0.0.1:3456",
+            "http://user@127.0.0.1:3456",
+            "http://127.0.0.1:3456?x=1",
+            "http://127.0.0.1:3456#frag",
+            "http://127.0.0.1:3456/path?",
+            "ftp://127.0.0.1:3456",
+            "http://",
+            "http://:3456",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:70000",
+            "127.0.0.1:3456",
+            "http://127.0.0.1:3456/" + "x" * 200,
+            3,
+            True,
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.proxy.validate_base_url(bad)
+
+    def test_backoff_seconds_is_an_int_0_to_300(self):
+        for good in (0, 1, 30, 300, None):
+            self.assertEqual(self.proxy.validate_backoff_seconds(good), good)
+        for bad in (-1, 301, True, False, 1.5, "30", []):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.proxy.validate_backoff_seconds(bad)
+
+    def test_normalize_updates_maps_the_public_names(self):
+        self.assertEqual(self.proxy.normalize_updates({"enabled": False}),
+                         {"enabled": 0})
+        self.assertEqual(self.proxy.normalize_updates({"prefer_over_remembered": True}),
+                         {"prefer_remembered": 1})
+        self.assertEqual(self.proxy.normalize_updates({"base_url": "http://127.0.0.1:3456/"}),
+                         {"base_url": "http://127.0.0.1:3456"})
+        self.assertEqual(self.proxy.normalize_updates({"backoff_seconds": 0}),
+                         {"backoff_seconds": 0})
+        self.assertEqual(self.proxy.normalize_updates({"enabled": None, "base_url": None}),
+                         {"enabled": None, "base_url": None})
+        with self.assertRaises(ValueError):
+            self.proxy.normalize_updates({"bogus": 1})
+        with self.assertRaises(ValueError):
+            self.proxy.normalize_updates({"Enabled": True})
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# storage
+# ---------------------------------------------------------------------------------------------------------------------
+class StorageTest(TempHome):
+    def test_put_and_get_round_trip(self):
+        row = self.proxy.put_settings("global", {
+            "enabled": True,
+            "base_url": "http://127.0.0.1:3456",
+            "backoff_seconds": 10,
+            "prefer_over_remembered": False,
+        }, updated_by="app")
+        self.assertEqual(row["scope"], "global")
+        self.assertIs(row["enabled"], True)
+        self.assertEqual(row["base_url"], "http://127.0.0.1:3456")
+        self.assertEqual(row["backoff_seconds"], 10)
+        self.assertIs(row["prefer_over_remembered"], False)
+        self.assertEqual(row["updated_by"], "app")
+        self.assertIsInstance(row["updated_at"], int)
+        self.assertEqual(self.proxy.get_settings("global"), row)
+
+    def test_get_unknown_scope_is_none(self):
+        self.assertIsNone(self.proxy.get_settings("global"))
+        self.assertIsNone(self.proxy.get_settings("bot:scout"))
+
+    def test_a_partial_update_keeps_the_other_fields(self):
+        self.proxy.put_settings("global", {"enabled": False, "backoff_seconds": 5})
+        row = self.proxy.put_settings("global", {"backoff_seconds": 60})
+        self.assertIs(row["enabled"], False)
+        self.assertEqual(row["backoff_seconds"], 60)
+
+    def test_null_clears_a_field_back_to_inherit(self):
+        self.proxy.put_settings("global", {"enabled": False, "base_url": "http://127.0.0.1:3456"})
+        row = self.proxy.put_settings("global", {"enabled": None, "base_url": None})
+        self.assertIsNone(row["enabled"])
+        self.assertIsNone(row["base_url"])
+
+    def test_delete_settings(self):
+        self.proxy.put_settings("bot:scout", {"enabled": True})
+        self.assertTrue(self.proxy.delete_settings("bot:scout"))
+        self.assertFalse(self.proxy.delete_settings("bot:scout"))
+        self.assertIsNone(self.proxy.get_settings("bot:scout"))
+
+    def test_list_settings_splits_global_and_bots(self):
+        self.assertEqual(self.proxy.list_settings(), {"global": None, "bots": {}})
+        self.proxy.put_settings("global", {"enabled": True})
+        self.proxy.put_settings("bot:scout", {"enabled": False})
+        self.proxy.put_settings("bot:other", {"backoff_seconds": 1})
+        listed = self.proxy.list_settings()
+        self.assertEqual(listed["global"]["scope"], "global")
+        self.assertEqual(sorted(listed["bots"]), ["other", "scout"])
+        self.assertEqual(listed["bots"]["scout"]["scope"], "bot:scout")
+
+    def test_a_stale_if_updated_at_is_a_conflict_with_the_current_row(self):
+        first = self.proxy.put_settings("global", {"enabled": True})
+        with self.assertRaises(self.proxy.ConflictError) as caught:
+            self.proxy.put_settings("global", {"enabled": False},
+                                    if_updated_at=first["updated_at"] - 1)
+        self.assertEqual(caught.exception.current["scope"], "global")
+        self.assertIs(caught.exception.current["enabled"], True)
+        updated = self.proxy.put_settings("global", {"enabled": False},
+                                          if_updated_at=first["updated_at"])
+        self.assertIs(updated["enabled"], False)
+
+    def test_if_updated_at_for_a_missing_row_is_a_conflict(self):
+        with self.assertRaises(self.proxy.ConflictError) as caught:
+            self.proxy.put_settings("global", {"enabled": True}, if_updated_at=123)
+        self.assertIsNone(caught.exception.current)
+
+    def test_only_one_of_several_concurrent_writers_with_the_same_precondition_wins(self):
+        for round_number in range(15):
+            first = self.proxy.put_settings("global", {"backoff_seconds": round_number})
+            writers = 8
+            barrier = threading.Barrier(writers)
+            outcomes = []
+
+            def write(value):
+                barrier.wait()
+                try:
+                    self.proxy.put_settings("global", {"backoff_seconds": value},
+                                            if_updated_at=first["updated_at"])
+                    outcomes.append("won")
+                except self.proxy.ConflictError:
+                    outcomes.append("conflict")
+
+            threads = [threading.Thread(target=write, args=(i,)) for i in range(writers)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(outcomes.count("won"), 1, f"round {round_number}: {outcomes}")
+            self.assertEqual(outcomes.count("conflict"), writers - 1)
+
+    def test_updated_at_strictly_increases_even_within_one_millisecond(self):
+        original = self.proxy._now_ms
+        self.proxy._now_ms = lambda: 1000
+        try:
+            a = self.proxy.put_settings("global", {"enabled": True})
+            self.assertEqual(a["updated_at"], 1000)
+            b = self.proxy.put_settings("global", {"enabled": False},
+                                        if_updated_at=a["updated_at"])
+            self.assertEqual(b["updated_at"], 1001)
+            c = self.proxy.put_settings("global", {"backoff_seconds": 1},
+                                        if_updated_at=b["updated_at"])
+            self.assertEqual(c["updated_at"], 1002)
+        finally:
+            self.proxy._now_ms = original
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# effective()
+# ---------------------------------------------------------------------------------------------------------------------
+class EffectiveTest(TempHome):
+    def test_defaults_when_nothing_is_set(self):
+        result = self.proxy.effective()
+        self.assertIs(result["enabled"], True)
+        self.assertIsNone(result["base_url"])
+        self.assertEqual(result["backoff_seconds"], 30)
+        self.assertIs(result["prefer_over_remembered"], True)
+        self.assertEqual(result["source"], {
+            "enabled": "default", "base_url": "default",
+            "backoff_seconds": "default", "prefer_over_remembered": "default",
+        })
+        self.assertNotIn("error", result)
+
+    def test_global_overrides_the_defaults(self):
+        self.proxy.put_settings("global", {"enabled": False, "base_url": "http://127.0.0.1:3456"})
+        result = self.proxy.effective()
+        self.assertIs(result["enabled"], False)
+        self.assertEqual(result["base_url"], "http://127.0.0.1:3456")
+        self.assertEqual(result["backoff_seconds"], 30)
+        self.assertEqual(result["source"]["enabled"], "global")
+        self.assertEqual(result["source"]["base_url"], "global")
+        self.assertEqual(result["source"]["backoff_seconds"], "default")
+
+    def test_bot_overrides_global_and_profile_none_means_global_only(self):
+        self.proxy.put_settings("global", {"enabled": False, "backoff_seconds": 5})
+        self.proxy.put_settings("bot:scout", {"enabled": True})
+        bot = self.proxy.effective("scout")
+        self.assertIs(bot["enabled"], True)
+        self.assertEqual(bot["backoff_seconds"], 5)
+        self.assertEqual(bot["source"]["enabled"], "bot")
+        self.assertEqual(bot["source"]["backoff_seconds"], "global")
+        self.assertEqual(bot["source"]["base_url"], "default")
+        global_only = self.proxy.effective()
+        self.assertIs(global_only["enabled"], False)
+        self.assertEqual(global_only["source"]["enabled"], "global")
+
+    def test_a_null_bot_field_inherits_global(self):
+        self.proxy.put_settings("global", {"enabled": False})
+        self.proxy.put_settings("bot:scout", {"enabled": None, "backoff_seconds": 1})
+        result = self.proxy.effective("scout")
+        self.assertIs(result["enabled"], False)
+        self.assertEqual(result["source"]["enabled"], "global")
+        self.assertEqual(result["backoff_seconds"], 1)
+        self.assertEqual(result["source"]["backoff_seconds"], "bot")
+
+    def test_the_cache_hides_a_change_for_two_seconds(self):
+        self.proxy._clock = lambda: 1000.0
+        try:
+            first = self.proxy.effective()
+            self.assertIs(first["enabled"], True)
+            self.proxy.put_settings("global", {"enabled": False})
+            cached = self.proxy.effective(now=1001.0)
+            self.assertIs(cached["enabled"], True, "within 2 s the cached row is used")
+            fresh = self.proxy.effective(now=1002.1)
+            self.assertIs(fresh["enabled"], False, "after 2 s the row is read again")
+        finally:
+            self.proxy._clock = __import__("time").monotonic
+
+    def test_effective_never_raises(self):
+        original = self.proxy.ticket_meta.db_path
+        self.proxy.ticket_meta.db_path = lambda: pathlib.Path(self.home)  # a directory, not a file
+        try:
+            self.proxy.reset_cache()
+            result = self.proxy.effective("scout")
+        finally:
+            self.proxy.ticket_meta.db_path = original
+        self.assertIs(result["enabled"], True)
+        self.assertIsNone(result["base_url"])
+        self.assertEqual(result["backoff_seconds"], 30)
+        self.assertIs(result["prefer_over_remembered"], True)
+        self.assertEqual(set(result["source"].values()), {"default"})
+        self.assertIn("error", result)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# schema / migration
+# ---------------------------------------------------------------------------------------------------------------------
+class MigrationTest(TempHome):
+    def test_a_v2_database_upgrades_in_place_and_keeps_rows(self):
+        path = self.meta.db_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE ticket_meta (
+                    board      TEXT    NOT NULL,
+                    task_id    TEXT    NOT NULL,
+                    size       TEXT,
+                    due        TEXT,
+                    milestone  INTEGER,
+                    updated_at INTEGER NOT NULL,
+                    updated_by TEXT,
+                    PRIMARY KEY (board, task_id)
+                );
+                CREATE TABLE pins (
+                    id          TEXT PRIMARY KEY,
+                    scope       TEXT    NOT NULL,
+                    bot         TEXT    NOT NULL,
+                    chat        TEXT    NOT NULL,
+                    message_uid TEXT    NOT NULL,
+                    row_id      INTEGER,
+                    role        TEXT    NOT NULL,
+                    snapshot    TEXT    NOT NULL,
+                    snippet     TEXT    NOT NULL,
+                    msg_at      INTEGER,
+                    note        TEXT,
+                    created_at  INTEGER NOT NULL,
+                    updated_at  INTEGER NOT NULL,
+                    deleted_at  INTEGER,
+                    seq         INTEGER NOT NULL,
+                    updated_by  TEXT
+                );
+                CREATE TABLE pin_keep (
+                    chat        TEXT PRIMARY KEY,
+                    set_by_us   INTEGER NOT NULL,
+                    updated_at  INTEGER NOT NULL
+                );
+                CREATE TABLE pin_seq_floor (
+                    id  INTEGER PRIMARY KEY CHECK (id = 1),
+                    seq INTEGER NOT NULL
+                );
+                CREATE TABLE schema_version (v INTEGER NOT NULL);
+                INSERT INTO schema_version (v) VALUES (1);
+                INSERT INTO schema_version (v) VALUES (2);
+                INSERT INTO ticket_meta (board, task_id, size, due, milestone, updated_at, updated_by)
+                VALUES ('scout', 't1', 'M', '2026-05-01', 1, 123, 'bot');
+                INSERT INTO pins (id, scope, bot, chat, message_uid, role, snapshot, snippet,
+                                  created_at, updated_at, seq)
+                VALUES ('00000000000000000000000001', 'chat', 'scout', 'sess-1', 'm1', 'user',
+                        'hello', 'hello', 1, 1, 1);
+                """
+            )
+            conn.commit()
+        self.proxy.init_db()
+        with closing(sqlite3.connect(path)) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("proxy_settings", tables)
+            self.assertIn("proxy_runtime", tables)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
+        self.assertEqual(self.meta.get_items("scout")["t1"]["size"], "M")
+        self.proxy.put_settings("global", {"enabled": True})
+        self.assertIs(self.proxy.get_settings("global")["enabled"], True)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# runtime status
+# ---------------------------------------------------------------------------------------------------------------------
+class RuntimeTest(TempHome):
+    def test_record_runtime_replaces_the_row_of_a_pid(self):
+        self.proxy.record_runtime(os.getpid(), "bot", "0.23.0", ["a"], ["b"])
+        self.proxy.record_runtime(os.getpid(), "bot", "0.24.0", ["c"], [])
+        processes = self.proxy.runtime_status()["processes"]
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0]["pid"], os.getpid())
+        self.assertEqual(processes[0]["hermes"], "0.24.0")
+        self.assertEqual(processes[0]["applied"], ["c"])
+        self.assertEqual(processes[0]["skipped"], [])
+        self.assertIs(processes[0]["alive"], True)
+
+    def test_dead_pids_are_pruned_on_write(self):
+        original = self.proxy._pid_alive
+        self.proxy._pid_alive = lambda pid: pid == os.getpid()
+        try:
+            self.proxy.record_runtime(999999, "bot", None, [], [])
+            self.proxy.record_runtime(os.getpid(), "bot", None, [], [])
+        finally:
+            self.proxy._pid_alive = original
+        pids = [row["pid"] for row in self.proxy.runtime_status()["processes"]]
+        self.assertEqual(pids, [os.getpid()])
+
+    def test_at_most_twenty_rows_are_kept(self):
+        original = self.proxy._pid_alive
+        self.proxy._pid_alive = lambda pid: True
+        try:
+            for pid in range(1, 26):
+                self.proxy.record_runtime(pid, "bot", None, [], [])
+        finally:
+            self.proxy._pid_alive = original
+        processes = self.proxy.runtime_status()["processes"]
+        self.assertEqual(len(processes), 20)
+        self.assertEqual(sorted(row["pid"] for row in processes), list(range(6, 26)))
+
+    def test_alive_is_computed_on_read(self):
+        original = self.proxy._pid_alive
+        self.proxy._pid_alive = lambda pid: True
+        try:
+            self.proxy.record_runtime(999999, "bot", None, [], [])
+        finally:
+            self.proxy._pid_alive = original
+        processes = self.proxy.runtime_status()["processes"]
+        self.assertEqual(len(processes), 1)
+        self.assertIs(processes[0]["alive"], False)
+
+    def test_runtime_helpers_never_raise(self):
+        original = self.proxy.ticket_meta.db_path
+        self.proxy.ticket_meta.db_path = lambda: pathlib.Path(self.home)
+        try:
+            self.assertIsNone(self.proxy.record_runtime(os.getpid(), "bot", None, [], []))
+            self.assertEqual(self.proxy.runtime_status(), {"processes": []})
+        finally:
+            self.proxy.ticket_meta.db_path = original
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# REST routes
+# ---------------------------------------------------------------------------------------------------------------------
+class RoutesTest(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.api = load_api()
+        app = FastAPI()
+        app.include_router(self.api.router, prefix="/api/plugins/positronick")
+        self.http = TestClient(app)
+        self.base = "/api/plugins/positronick"
+
+    def put_global(self, body):
+        return self.http.put(f"{self.base}/proxy/global", json=body)
+
+    def put_bot(self, name, body):
+        return self.http.put(f"{self.base}/proxy/bot/{name}", json=body)
+
+    def test_health_reports_api_4_and_the_features(self):
+        body = self.http.get(f"{self.base}/health").json()
+        self.assertEqual(body["plugin"], "positronick")
+        self.assertEqual(body["api"], 4)
+        self.assertEqual(body["version"], "0.4.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy"])
+
+    def test_get_proxy_is_empty_before_anything_is_set(self):
+        body = self.http.get(f"{self.base}/proxy").json()
+        self.assertIsNone(body["global"])
+        self.assertEqual(body["bots"], {})
+        self.assertEqual(body["defaults"], {
+            "enabled": True, "base_url": None, "backoff_seconds": 30,
+            "prefer_over_remembered": True,
+        })
+
+    def test_put_global_and_bot_round_trip(self):
+        response = self.put_global({"enabled": False, "base_url": "http://127.0.0.1:3456/"})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["settings"]["base_url"], "http://127.0.0.1:3456")
+        self.assertEqual(body["settings"]["updated_by"], "app")
+        bot = self.put_bot("scout", {"enabled": True})
+        self.assertEqual(bot.status_code, 200)
+        self.assertEqual(bot.json()["settings"]["scope"], "bot:scout")
+        listed = self.http.get(f"{self.base}/proxy").json()
+        self.assertIs(listed["global"]["enabled"], False)
+        self.assertEqual(sorted(listed["bots"]), ["scout"])
+
+    def test_bad_input_is_a_400(self):
+        self.assertEqual(self.put_global({"base_url": "https://api.anthropic.com"}).status_code, 400)
+        self.assertEqual(self.put_global({"base_url": "http://192.168.1.5:3456"}).status_code, 400)
+        self.assertEqual(self.put_global({"backoff_seconds": 301}).status_code, 400)
+        self.assertEqual(self.put_global({"enabled": "yes"}).status_code, 400)
+        self.assertEqual(self.put_global({"bogus": 1}).status_code, 400)
+        self.assertEqual(self.put_bot("bad name", {"enabled": True}).status_code, 400)
+
+    def test_a_stale_if_updated_at_is_a_409_with_the_current_row(self):
+        first = self.put_global({"enabled": True}).json()["settings"]
+        response = self.put_global({"enabled": False, "if_updated_at": first["updated_at"] - 1})
+        self.assertEqual(response.status_code, 409)
+        body = response.json()
+        self.assertFalse(body["ok"])
+        self.assertIn("error", body)
+        self.assertIs(body["current"]["enabled"], True)
+        ok = self.put_global({"enabled": False, "if_updated_at": first["updated_at"]})
+        self.assertEqual(ok.status_code, 200)
+
+    def test_delete_bot(self):
+        self.put_bot("scout", {"enabled": True})
+        first = self.http.delete(f"{self.base}/proxy/bot/scout")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json(), {"ok": True, "deleted": True})
+        second = self.http.delete(f"{self.base}/proxy/bot/scout")
+        self.assertEqual(second.json(), {"ok": True, "deleted": False})
+        self.assertEqual(self.http.delete(f"{self.base}/proxy/bot/bad name").status_code, 400)
+
+    def test_effective_route(self):
+        self.put_global({"enabled": False, "backoff_seconds": 5})
+        self.put_bot("scout", {"enabled": True})
+        body = self.http.get(f"{self.base}/proxy/effective", params={"bot": "scout"}).json()
+        self.assertIs(body["effective"]["enabled"], True)
+        self.assertEqual(body["effective"]["backoff_seconds"], 5)
+        self.assertEqual(body["effective"]["source"]["enabled"], "bot")
+        global_only = self.http.get(f"{self.base}/proxy/effective").json()
+        self.assertIs(global_only["effective"]["enabled"], False)
+
+    def test_status_route(self):
+        self.proxy.record_runtime(os.getpid(), "bot", "0.23.0", ["a"], [])
+        body = self.http.get(f"{self.base}/proxy/status").json()
+        self.assertEqual(len(body["processes"]), 1)
+        self.assertEqual(body["processes"][0]["pid"], os.getpid())
+        self.assertIs(body["processes"][0]["alive"], True)
+
+
+if __name__ == "__main__":
+    unittest.main()
