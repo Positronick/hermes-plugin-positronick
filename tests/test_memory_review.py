@@ -473,7 +473,11 @@ class SweepTest(ReviewCase):
         self.assertEqual(row["reason"], decision["reason"], "Hermes's own error is kept")
         self.assertEqual(json.loads(row["payload_json"])["content"][:12], "Fact, plus a")
         self.assertFalse(self.mr.undo(decision["decision_id"])["ok"], "a failed row cannot be undone")
-        # a failed record does not use up the limit; the next sweep tries it again on the same row
+        # a failed record does not use up the limit. Refused for the budget, it is held while the memory is unchanged
+        # (C1: test_memory_review_budget.py); once the memory changes, the next sweep tries it again on the same row
+        held = self.mr.sweep("bot")
+        self.assertEqual((held["decided"], [h["reason"] for h in held["held"]]), ([], ["memory full: waiting for room"]))
+        self.seed([long_entry, "Plus a short one"])  # the pinned entry is still there and it is still over budget, but memory changed
         again = self.mr.sweep("bot")
         self.assertEqual(again["decided"][0]["decision_id"], decision["decision_id"])
         self.assertEqual(len(self.rows()), 1)
@@ -745,7 +749,7 @@ class LogAndRoutesTest(ReviewCase):
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertLessEqual({"memory_review_log", "memory_review_claim"}, tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
             with self.assertRaises(sqlite3.IntegrityError):  # verdict is one of applied / rejected / failed
                 conn.execute("INSERT INTO memory_review_log (decision_id, profile, pending_id, target, decided_at, verdict, "

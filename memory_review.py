@@ -13,6 +13,12 @@ module sweeps one profile's staged memory records and decides each one:
     otherwise      the judge (``judge(record, entries)``; by default ``llm_judge``, one auxiliary-LLM call that answers
                    APPLY, REJECT or UNSURE). APPLY -> apply; REJECT or UNSURE -> reject; no usable answer -> held
 
+A decision to apply that Hermes refuses for the MEMORY BUDGET (its failure class ``over_budget``) is logged ``failed`` with a
+fingerprint of the target's memory (``hold_hash``: its entries and its char limit). Until that fingerprint changes the
+record is held with "memory full: waiting for room" before the rules and before the judge, so a full memory costs no
+judge call per sweep. When the memory (or the limit) changes, the rules and the judge run again from scratch: a stored
+verdict is not reused, because the judge answered about the entries as they were.
+
 Everything that writes memory goes through Hermes's own ``apply_memory_pending`` (pinned entries, threat scan, budget,
 file lock). This module never edits a memory file, never edits config and never reads ``pending/skills``. A decision
 Hermes cannot carry out leaves the record pending. Every apply and every reject is logged first, in the plugin database
@@ -23,6 +29,7 @@ other helpers. ``POSITRONICK_MEMORY_REVIEW=off`` makes ``sweep`` / ``undo`` do n
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -42,8 +49,10 @@ DEFAULT_LIMIT = 10
 MAX_LIMIT = 100
 CLAIM_STALE_SECONDS = 15 * 60  # a sweep that died without releasing its claim stops blocking after this long
 MAX_REASON = 300
+HOLD_REASON = "memory full: waiting for room"
+_OVER_BUDGET = "over_budget"  # Hermes's tools.memory_tool_store.FAILURE_CLASS value for a result over the char limit
 
-_REQUIRED_SCHEMA = 4  # memory_review_log and memory_review_claim arrived in schema v4
+_REQUIRED_SCHEMA = 5  # memory_review_log and memory_review_claim arrived in schema v4, memory_review_log.hold_hash in v5
 _OFF_VALUES = {"off", "0", "false", "no"}
 _PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # the same rule Hermes applies to a profile id
 _PENDING_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # the id becomes a file name: nothing path-like gets through
@@ -419,20 +428,55 @@ def _judge_verdict(judge: Judge, record: Dict[str, Any], entries: List[str]) -> 
 # -- the log ----------------------------------------------------------------------------------------------------------
 def _write_row(conn: sqlite3.Connection, decision_id: str, *, profile: str, pending_id: str, target: str,
                created_at: Any, verdict: str, rule: str, reason: str, payload: Dict[str, Any],
-               before: Optional[List[Optional[str]]], after: Optional[List[Optional[str]]]) -> None:
+               before: Optional[List[Optional[str]]], after: Optional[List[Optional[str]]],
+               hold_hash: Optional[str] = None) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO memory_review_log (decision_id, profile, pending_id, target, created_at, decided_at, "
-        "verdict, rule, reason, payload_json, before_json, after_json, undone_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        "verdict, rule, reason, payload_json, before_json, after_json, undone_at, hold_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
         (decision_id, profile, pending_id, target, created_at if isinstance(created_at, (int, float)) else None,
          time.time(), verdict, rule, _short(reason), json.dumps(payload, ensure_ascii=False),
          None if before is None else json.dumps(before, ensure_ascii=False),
-         None if after is None else json.dumps(after, ensure_ascii=False)))
+         None if after is None else json.dumps(after, ensure_ascii=False), hold_hash))
 
 
 def _failed_row_id(conn: sqlite3.Connection, profile: str, pending_id: str) -> Optional[str]:
     row = conn.execute("SELECT decision_id FROM memory_review_log WHERE profile = ? AND pending_id = ? "
                        "AND verdict = 'failed' ORDER BY decided_at DESC LIMIT 1", (profile, pending_id)).fetchone()
+    return row[0] if row else None
+
+
+def _memory_fingerprint(entries: List[str], limit: Any) -> str:
+    """What an apply of one target depends on: its entries and its char limit (a raised limit can make room, too)."""
+    blob = json.dumps([limit, list(entries)], ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _hold_hash_of(profile: str, pending_id: str, dry_run: bool) -> Optional[str]:
+    """The ``hold_hash`` of the record's latest ``failed`` row, or None (no such row, or it was not a budget refusal).
+
+    A dry run reads the database read-only and only if it exists: it never creates, migrates, locks or leaves a file
+    behind, and a database it cannot read that way simply means no hold."""
+    sql = ("SELECT hold_hash FROM memory_review_log WHERE profile = ? AND pending_id = ? AND verdict = 'failed' "
+           "ORDER BY decided_at DESC LIMIT 1")
+    if not dry_run:
+        with _connection() as conn:
+            row = conn.execute(sql, (profile, pending_id)).fetchone()
+        return row[0] if row else None
+    try:
+        path = ticket_meta.db_path()
+        if not path.exists():
+            return None
+        # A WAL database opened read-only still creates its -wal/-shm files. When neither exists nobody has the database
+        # open (a closed connection removes them), so read it as an immutable file: nothing at all is created.
+        in_use = any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm"))
+        conn = sqlite3.connect(f"file:{path}?mode=ro" + ("" if in_use else "&immutable=1"), uri=True, timeout=5.0)
+        try:
+            row = conn.execute(sql, (profile, pending_id)).fetchone()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - no readable log (or a database older than v5): nothing is held, the judge runs as before
+        return None
     return row[0] if row else None
 
 
@@ -467,7 +511,9 @@ def sweep(profile: str, *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
     ``limit`` counts records that were applied or rejected. A record that stays pending (held for the judge, unreadable,
     or an apply Hermes refused) is listed in ``held`` but never uses up the limit, so it cannot keep the records behind
     it waiting, and ``remaining`` (the records not looked at) reaches 0 even while some stay pending. The judge is called
-    at most ``limit`` times per sweep; a record that would need it after that is held without a call.
+    at most ``limit`` times per sweep; a record that would need it after that is held without a call. A record whose
+    last apply Hermes refused for the memory budget is held without a call too (``memory full: waiting for room``)
+    until its target's memory or char limit changes.
     ``dry_run`` decides without applying, rejecting, logging or claiming anything.
     Raises BadProfile, Busy or Unavailable; returns ``{"enabled": False}`` when the kill switch is on.
     """
@@ -551,13 +597,17 @@ def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict
         return held("staged by a person's own session; left for them to review")
     if not _file_readable(hermes, target):  # Hermes's own apply refuses an unreadable file; an empty read must not look stale
         return held("memory file unreadable")
+    store = hermes.mt.load_on_disk_store()
+    limit = store.user_char_limit if target == "user" else store.memory_char_limit
     if dry_run and target in virtual:
         entries = virtual[target]
     else:
-        store = hermes.mt.load_on_disk_store()
         entries = list(store.memory_entries if target == "memory" else store.user_entries)
         if dry_run:
             virtual[target] = entries
+    fingerprint = _memory_fingerprint(entries, limit)
+    if _hold_hash_of(profile, pending_id, dry_run) == fingerprint:  # refused for the budget and nothing changed since
+        return held(HOLD_REASON)
     legacy_or_rule = _decide_by_rules(hermes, entries, ops)
     if legacy_or_rule is not None:
         verdict, rule, reason = legacy_or_rule
@@ -593,16 +643,30 @@ def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict
         _write_row(conn, decision_id, profile=profile, pending_id=pending_id, target=target, created_at=created_at,
                    verdict="failed", rule=rule, reason="apply started; no result recorded", payload=payload,
                    before=before, after=None)
+    hold_hash = None
+    failure_class = getattr(hermes.store, "FAILURE_CLASS", None)  # Hermes's own "why the last write was refused"
+    class_token = failure_class.set("other") if failure_class is not None else None  # a stale value must not leak in
     try:
-        result = hermes.mt.apply_memory_pending(payload, hermes.mt.load_on_disk_store())
+        apply_store = hermes.mt.load_on_disk_store()
+        result = hermes.mt.apply_memory_pending(payload, apply_store)
         error = None if isinstance(result, dict) and result.get("success") else (
             (result or {}).get("error") if isinstance(result, dict) else None) or "Hermes did not apply it"
+        if error is not None and failure_class is not None and failure_class.get() == _OVER_BUDGET:
+            # "the result would be over the char limit". The refused apply wrote nothing, and ``apply_store`` holds the
+            # entries it checked under its lock: that is what must change before a retry can succeed.
+            hold_hash = _memory_fingerprint(
+                apply_store.user_entries if target == "user" else apply_store.memory_entries,
+                apply_store.user_char_limit if target == "user" else apply_store.memory_char_limit)
     except Exception as exc:  # noqa: BLE001 - whatever Hermes raised, the record stays pending
         result, error = {}, f"{type(exc).__name__}: {exc}"
+    finally:
+        if failure_class is not None:
+            failure_class.reset(class_token)
     if error is not None:
         with _connection() as conn:
             _write_row(conn, decision_id, profile=profile, pending_id=pending_id, target=target, created_at=created_at,
-                       verdict="failed", rule=rule, reason=str(error), payload=payload, before=before, after=None)
+                       verdict="failed", rule=rule, reason=str(error), payload=payload, before=before, after=None,
+                       hold_hash=hold_hash)
         item.update(verdict="failed", reason=_short(error))
         return ("decided", item)
     with _connection() as conn:

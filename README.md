@@ -229,9 +229,9 @@ records and decides each by the first rule that matches:
   (`origin: background_review`); a person's own staged write is left for them. It never reads or touches
   `pending/skills`, another profile's files or `config.yaml`. A profile name must be a plain Hermes profile id (`default`
   is the root home).
-- **Log.** Every apply and every reject is a row of `memory_review_log` in the plugin database (schema v4) before anything
+- **Log.** Every apply and every reject is a row of `memory_review_log` in the plugin database (schema v4; v5 adds `hold_hash`) before anything
   changes: the whole payload, the text before and the text after. A reject keeps its payload, so nothing proposed is
-  lost. A failed apply (Hermes refused: over budget, entry changed) leaves the record pending and logs `failed`. A memory file
+  lost. A failed apply (Hermes refused: over budget, entry changed) leaves the record pending and logs `failed`. When Hermes refused for the **memory budget** (its own failure class `over_budget`, not the wording of the error), the `failed` row also keeps a fingerprint of that target's entries and char limit (`hold_hash`, schema v5): the next sweeps hold the record with `memory full: waiting for room` and make **no judge call** until the memory or the limit changes; then the rules and the judge run again from scratch (the earlier verdict is not reused: it was about the old entries) and the retry reuses the same row. Any other refusal is judged again on the next sweep, as before. A memory file
   that exists but cannot be read holds every record of that target (reason `memory file unreadable`), as Hermes's own
   apply refuses it too. Known gap: if the process dies between a successful apply and its `applied` row, the next sweep
   logs that record as a `stale` reject; memory is right and nothing is applied twice, but that change has no undo.

@@ -2,7 +2,7 @@
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
 ``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
-``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``), so either module can open a database the other created.
+``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``; v5 adds ``memory_review_log.hold_hash``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -33,9 +33,9 @@ from typing import Any, Dict, Iterable, List, Optional
 
 PLUGIN_NAME = "positronick"
 # One schema chain for the whole plugin database: v1 ticket_meta, v2 pins + pin_keep, v3 proxy
-# settings + runtime status, v4 memory-review log + claim. Every module opens through this one, so any of them can upgrade a
+# settings + runtime status, v4 memory-review log + claim, v5 a column on that log. Every module opens through this one, so any of them can upgrade a
 # database another created. Additive only: CREATE ... IF NOT EXISTS keeps existing rows.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -111,7 +111,9 @@ CREATE TABLE IF NOT EXISTS proxy_runtime (
 );
 -- v4: one row per decision of the memory-review sweep (applied / rejected / failed). before_json and after_json are JSON
 -- arrays with one entry text (or null) per operation of the staged record; payload_json is the whole staged payload, so
--- nothing a reject drops is lost. undone_at is set once, by an undo.
+-- nothing a reject drops is lost. undone_at is set once, by an undo. hold_hash (v5) is set only on a 'failed' row whose
+-- apply Hermes refused for the memory budget: a fingerprint of the target's memory then, so the next sweep holds the
+-- record without a judge call until the memory changes.
 CREATE TABLE IF NOT EXISTS memory_review_log (
     decision_id  TEXT PRIMARY KEY,
     profile      TEXT    NOT NULL,
@@ -125,7 +127,8 @@ CREATE TABLE IF NOT EXISTS memory_review_log (
     payload_json TEXT    NOT NULL,
     before_json  TEXT,
     after_json   TEXT,
-    undone_at    REAL
+    undone_at    REAL,
+    hold_hash    TEXT
 );
 CREATE INDEX IF NOT EXISTS memory_review_log_profile ON memory_review_log (profile, decided_at);
 -- v4: single-flight per profile: a sweep holds its row while it runs (a stale one stops blocking after 15 minutes).
@@ -205,6 +208,14 @@ def init_db(conn: Optional[sqlite3.Connection] = None) -> None:
             while current < SCHEMA_VERSION:
                 current += 1
                 # Future versions append their ALTER/CREATE statements here, one step at a time.
+                if current == 5:  # a fresh database already has the column from _SCHEMA
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(memory_review_log)")}
+                    if "hold_hash" not in columns:
+                        try:
+                            conn.execute("ALTER TABLE memory_review_log ADD COLUMN hold_hash TEXT")
+                        except sqlite3.OperationalError as exc:  # another process added it between our check and our ALTER
+                            if "duplicate column" not in str(exc).lower():
+                                raise
                 conn.execute("INSERT INTO schema_version (v) VALUES (?)", (current,))
     finally:
         if own:
