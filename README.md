@@ -209,8 +209,13 @@ records and decides each by the first rule that matches:
 | R0 `legacy` | a destructive op without `matched_entry` (staged before entry pinning) | **reject**: Hermes refuses to apply it |
 | R1 `stale` | a pinned `matched_entry` is no longer in the target | **reject** |
 | R2 `duplicate` | every destructive op is a `remove` of an entry that, after whitespace collapse and casefold, another entry that stays repeats | **apply** |
-| R3 `adds-only` | every op is a `patch` / `replace` whose old text is kept in the new text: its words in order and its characters in order (nothing deleted, symbols included, so `< 80` → `> 80` is not adds-only), and every added text passes Hermes's content scan | **apply** |
 | otherwise | | **the judge** (below) |
+
+There is no rule that applies a change because it only adds words: inserted words can flip a meaning (`do not push to main`
+→ `do not hesitate to push to main`, `likes tea` → `never likes tea`). Such a change goes to the judge like any other,
+with one extra line in the user message, `Plugin check: the change only adds words …`, a fact the judge weighs and
+not a verdict (the system prompt says added words can still reverse a meaning). Only an exact duplicate removal (R2) or a
+judge APPLY changes memory. (v0.5 first shipped this as rule R3 `adds-only`; the safety review found the flip.)
 
 - **The judge.** One auxiliary-LLM call per record the rules leave (`agent.auxiliary_client.call_llm`, `task="approval"`,
   `temperature=0`, `max_tokens=200`, the timeout of `auxiliary.approval`; the same route smart approval uses, so no new
@@ -245,7 +250,14 @@ records and decides each by the first rule that matches:
   `POST /memory-review/undo/{decision_id}`. Nothing runs by itself: the app calls the sweep. `dry_run=1` decides, and
   writes, rejects and logs nothing.
 - **Kill switch.** `POSITRONICK_MEMORY_REVIEW=off` (also `0`, `false`, `no`) in the dashboard's environment makes every
-  route answer `{"enabled": false}` and write nothing; it is read on each call, so removing it turns the review on again.
+  route answer `{"enabled": false}` and write nothing. The variable is read on every request, not once at import, but only
+  from the environment of the running dashboard process: to set or remove it from outside (a launchd plist, a shell), restart the dashboard.
+  A sweep already running finishes its batch.
+- **Hermes internals check.** The review calls private Hermes names: `tools.memory_tool.apply_memory_pending`,
+  `tools.memory_tool_store.FAILURE_CLASS`, `MemoryStore._read_raw_checked`, `hermes_constants.set_hermes_home_override`
+  and `hermes_cli.profiles.get_profile_dir`. When the plugin loads and one of them is missing, `/health` does not list
+  `memory_review` in `features` and every `/memory-review` route answers `{"enabled": false, "reason": "hermes internals changed"}`
+  and writes nothing; the log line names the missing names. There is no version pin, and a change in what a name *does* cannot be detected: run `tests/` after each Hermes update.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),

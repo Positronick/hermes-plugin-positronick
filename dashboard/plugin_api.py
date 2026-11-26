@@ -20,7 +20,10 @@ Routes:
   /memory-review/sweep    -> POST decide one profile's staged memory changes, at most 10 (?profile=&dry_run=; 409 busy, 400 bad profile) (v0.5)
   /memory-review/log      -> GET what the sweep decided for a profile since a time (?profile=&since=<epoch s>), without the payloads
   /memory-review/undo/{decision_id} -> POST put an applied change back ({ok, error?, before?})
-  (every /memory-review route answers {"enabled": false} and writes nothing when POSITRONICK_MEMORY_REVIEW=off)
+  (every /memory-review route answers {"enabled": false} and writes nothing when POSITRONICK_MEMORY_REVIEW=off, read on each
+  request from the dashboard's own environment, so to set it from outside, restart the dashboard; and
+  {"enabled": false, "reason": "hermes internals changed"}, with no "memory_review" in the health features, when this
+  Hermes lacks a private name the review needs)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -48,7 +51,7 @@ from fastapi.responses import JSONResponse
 PLUGIN_NAME = "positronick"
 PLUGIN_VERSION = "0.5.0"
 API_VERSION = 4
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review"]  # memory_review is dropped below if Hermes's internals changed
 
 
 def _load_ticket_meta():
@@ -107,6 +110,8 @@ ticket_meta = _load_ticket_meta()
 pins = _load_pins()
 proxy_settings = _load_proxy_settings()
 memory_review = _load_memory_review()
+if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
+    FEATURES.remove("memory_review")
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"
@@ -453,7 +458,10 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
 
 
 # -- memory review (v0.5) ----------------------------------------------------------------------------------------------
-_OFF_ANSWER = {"enabled": False}
+def _off_answer() -> Optional[JSONResponse]:
+    """The answer of a disabled review (kill switch, or Hermes's internals changed), or None when it may run."""
+    answer = memory_review.disabled_answer()
+    return None if answer is None else JSONResponse(answer)
 
 
 def _review_unavailable(exc: Exception) -> JSONResponse:
@@ -463,8 +471,9 @@ def _review_unavailable(exc: Exception) -> JSONResponse:
 
 @router.post("/memory-review/sweep")
 def memory_review_sweep(profile: Optional[str] = None, dry_run: Optional[str] = None) -> JSONResponse:
-    if not memory_review.enabled():
-        return JSONResponse(_OFF_ANSWER)
+    off = _off_answer()
+    if off is not None:
+        return off
     if dry_run is not None and dry_run.strip().lower() not in ("0", "1", "true", "false", ""):
         return _meta_error("dry_run must be 0, 1, true or false.")
     try:
@@ -480,8 +489,9 @@ def memory_review_sweep(profile: Optional[str] = None, dry_run: Optional[str] = 
 
 @router.get("/memory-review/log")
 def memory_review_log(profile: Optional[str] = None, since: Optional[float] = None) -> JSONResponse:
-    if not memory_review.enabled():
-        return JSONResponse(_OFF_ANSWER)
+    off = _off_answer()
+    if off is not None:
+        return off
     try:
         rows = memory_review.log(profile or "", since)
     except ValueError as exc:  # includes BadProfile
@@ -493,8 +503,9 @@ def memory_review_log(profile: Optional[str] = None, since: Optional[float] = No
 
 @router.post("/memory-review/undo/{decision_id}")
 def memory_review_undo(decision_id: str) -> JSONResponse:
-    if not memory_review.enabled():
-        return JSONResponse(_OFF_ANSWER)
+    off = _off_answer()
+    if off is not None:
+        return off
     try:
         result = memory_review.undo(decision_id)
     except ValueError as exc:

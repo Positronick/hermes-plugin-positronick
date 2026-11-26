@@ -88,13 +88,13 @@ class BudgetHoldTest(BudgetCase):
         self.assertEqual(self.held_reasons(third), ["memory full: waiting for room"])
         self.assertEqual(len(self.rows()), 1)
 
-    def test_4_an_r3_adds_only_record_over_budget_is_held_without_re_running_anything(self):
+    def test_4_an_adds_only_record_over_budget_is_judged_once_then_held_without_re_running_anything(self):
         self.seed(SMALL + [FILLER])
-        record = self.stage(self.patch_payload("Likes tea", "Likes strong black tea " + "w" * 200))  # R3: only adds
+        record = self.stage(self.patch_payload("Likes tea", "Likes strong black tea " + "w" * 200))  # only adds: the judge (I1)
         first = self.mr.sweep("bot")
         (decision,) = first["decided"]
-        self.assertEqual((decision["verdict"], decision["rule"]), ("failed", "adds-only"))
-        self.assertEqual(self.calls, [], "R3 never asks the judge")
+        self.assertEqual((decision["verdict"], decision["rule"]), ("failed", "judge"))
+        self.assertEqual(len(self.calls), 1, "only adds: it goes to the judge, there is no rule that applies it")
         (row,) = self.rows()
         self.assertTrue(row["hold_hash"])
         calls_to_rules = []
@@ -106,10 +106,11 @@ class BudgetHoldTest(BudgetCase):
             self.mr._decide_by_rules = original
         self.assertEqual(self.held_reasons(again), ["memory full: waiting for room"])
         self.assertEqual(calls_to_rules, [], "held before the rules, too")
+        self.assertEqual(len(self.calls), 1, "and before the judge")
         self.free_room()
         retried = self.mr.sweep("bot")
-        self.assertEqual([(d["verdict"], d["rule"]) for d in retried["decided"]], [("applied", "adds-only")])
-        self.assertEqual(self.calls, [])
+        self.assertEqual([(d["verdict"], d["rule"]) for d in retried["decided"]], [("applied", "judge")])
+        self.assertEqual(len(self.calls), 2, "memory changed: asked again")
 
     def test_5_the_hold_is_per_record_and_per_target(self):
         stuck = self.stage_over_budget()

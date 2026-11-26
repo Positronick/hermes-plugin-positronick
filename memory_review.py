@@ -7,11 +7,14 @@ module sweeps one profile's staged memory records and decides each one:
     R0 legacy      a destructive op without ``matched_entry``              -> reject (Hermes refuses to apply it)
     R1 stale       a pinned ``matched_entry`` is no longer in the target   -> reject
     R2 duplicate   every op removes an entry another entry still repeats   -> apply
-    R3 adds-only   every op only adds text: nothing deleted, symbols included (the old text is a character subsequence
-                   of the new text and its words an in-order subsequence of the new words); adds pass the store scan
-                                                                            -> apply
     otherwise      the judge (``judge(record, entries)``; by default ``llm_judge``, one auxiliary-LLM call that answers
                    APPLY, REJECT or UNSURE). APPLY -> apply; REJECT or UNSURE -> reject; no usable answer -> held
+
+There is no "adds-only" rule: inserted words can flip a meaning ("do not push" -> "do not hesitate to push", "likes tea"
+-> "never likes tea"), so a change that only adds text is never applied by rule. ``only_adds`` still detects it (nothing
+deleted, symbols included: the old text is a character subsequence of the new text and its words an in-order subsequence
+of the new words), and the judge's prompt carries that as a fact to weigh, never as a verdict. Only an exact duplicate
+removal (R2) or a judge APPLY changes memory.
 
 A decision to apply that Hermes refuses for the MEMORY BUDGET (its failure class ``over_budget``) is logged ``failed`` with a
 fingerprint of the target's memory (``hold_hash``: its entries and its char limit). Until that fingerprint changes the
@@ -25,13 +28,19 @@ Hermes cannot carry out leaves the record pending. Every apply and every reject 
 (``memory_review_log``, schema v4); an applied row can be undone once (``undo``) with one atomic Hermes batch.
 
 Pure stdlib; Hermes is imported lazily (it is only importable inside a Hermes process). Loaded by file path, like the
-other helpers. ``POSITRONICK_MEMORY_REVIEW=off`` makes ``sweep`` / ``undo`` do nothing and write nothing.
+other helpers. ``POSITRONICK_MEMORY_REVIEW=off`` makes ``sweep`` / ``undo`` do nothing and write nothing. It is read on every call, but
+only the environment of the running process is read: to set it from outside, restart the dashboard.
+
+Startup check: when Hermes is importable but one of the private names this module relies on is gone (``INTERNALS``),
+``sweep`` / ``undo`` and the routes answer ``{"enabled": false, "reason": "hermes internals changed"}`` and the plugin
+does not list the ``memory_review`` feature. There is no version pin: the names are what is checked.
 """
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -93,9 +102,57 @@ class Unavailable(Exception):
     """Hermes's memory modules or the plugin database cannot be used here. Nothing was written."""
 
 
+# The private Hermes names this module calls: (module, class holding the name or None, name).
+INTERNALS = (
+    ("tools.memory_tool", None, "apply_memory_pending"),
+    ("tools.memory_tool_store", None, "FAILURE_CLASS"),
+    ("tools.memory_tool_store", "MemoryStore", "_read_raw_checked"),
+    ("hermes_constants", None, "set_hermes_home_override"),
+    ("hermes_cli.profiles", None, "get_profile_dir"),
+)
+INTERNALS_REASON = "hermes internals changed"
+_logger = logging.getLogger("positronick.memory_review")
+
+
+def missing_internals() -> List[str]:
+    """The names of ``INTERNALS`` this Hermes no longer has, as ``module.name`` (empty: all there).
+
+    A module that cannot be imported at all is not counted: that is a process that is not Hermes (``_hermes()`` then
+    raises Unavailable when something is asked of it), not a Hermes whose names moved."""
+    missing: List[str] = []
+    for module_name, holder, name in INTERNALS:
+        try:
+            owner = importlib.import_module(module_name)
+        except Exception:  # noqa: BLE001 - cannot tell; never a crash at import
+            continue
+        if holder is not None:
+            owner = getattr(owner, holder, None)
+        if owner is None or not hasattr(owner, name):
+            missing.append(f"{module_name}.{holder + '.' if holder else ''}{name}")
+    return missing
+
+
+# Checked once, when this module loads (the plugin's startup): the plugin lists ``memory_review`` only if it is empty.
+INTERNALS_MISSING: List[str] = missing_internals()
+if INTERNALS_MISSING:
+    _logger.warning("positronick memory review is OFF: this Hermes lacks %s", ", ".join(INTERNALS_MISSING))
+
+
+def disabled_answer() -> Optional[Dict[str, Any]]:
+    """What every entry point answers instead of working, or None when the review may run.
+
+    The kill switch ``POSITRONICK_MEMORY_REVIEW=off|0|false|no`` is read from the environment on every call (no import-time
+    copy), so it applies to the next request of the process; setting it from outside means restarting the dashboard."""
+    if os.environ.get(ENV_OFF, "").strip().lower() in _OFF_VALUES:
+        return {"enabled": False}
+    if INTERNALS_MISSING:
+        return {"enabled": False, "reason": INTERNALS_REASON}
+    return None
+
+
 def enabled() -> bool:
-    """False when ``POSITRONICK_MEMORY_REVIEW`` is off/0/false/no (read at call time, so no restart is needed)."""
-    return os.environ.get(ENV_OFF, "").strip().lower() not in _OFF_VALUES
+    """False under the kill switch or when Hermes's internals changed (see ``disabled_answer``)."""
+    return disabled_answer() is None
 
 
 # -- profile and Hermes access ----------------------------------------------------------------------------------------
@@ -283,9 +340,24 @@ def _only_adds(old: str, new: str) -> bool:
     return bool(old_words) and _is_subsequence(old_words, _words(new)) and _is_subsequence(_chars(old), _chars(new))
 
 
-def _decide_by_rules(hermes: SimpleNamespace, entries: List[str],
-                     ops: List[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
-    """``(verdict, rule, reason)`` for the first rule that matches, else None (the judge decides)."""
+def only_adds(ops: List[Dict[str, Any]]) -> bool:
+    """True when the change deletes nothing: no ``remove``, and every patch / replace keeps its old text (words in order,
+    characters in order). A HINT for the judge, never a reason to apply: an inserted ``not`` flips a meaning."""
+    for op in ops:
+        if op["action"] == "remove":
+            return False
+        new_text = _content(op)
+        if not new_text.strip():
+            return False
+        if op["action"] != "add":
+            old = op["matched_entry"] if op["action"] == "replace" else (op.get("old_text") or "")
+            if not _only_adds(old, new_text):
+                return False
+    return True
+
+
+def _decide_by_rules(entries: List[str], ops: List[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
+    """``(verdict, rule, reason)`` for the first rule that matches (R0, R1, R2), else None: the judge decides."""
     if any(op["action"] in _DESTRUCTIVE and not op.get("matched_entry") for op in ops):  # R0
         return ("reject", "legacy", "staged before entry pinning; Hermes refuses to apply it")
     sim = _Simulation(entries, ops)
@@ -298,19 +370,6 @@ def _decide_by_rules(hermes: SimpleNamespace, entries: List[str],
         if all(_norm(before) in kept for before in removed):
             return ("apply", "duplicate", "removes an entry that another entry already repeats")
         return None
-    if all(op["action"] != "remove" for op in ops):  # R3: patch / replace / add only, and no word is lost
-        scan = getattr(hermes.store, "_scan_memory_content", None)
-        if scan is None:  # Hermes without the scan: fail closed, the judge decides
-            return None
-        for op in ops:
-            new_text = _content(op)
-            if not new_text.strip() or scan(new_text):
-                return None
-            if op["action"] != "add":
-                old = op["matched_entry"] if op["action"] == "replace" else (op.get("old_text") or "")
-                if not _only_adds(old, new_text):
-                    return None
-        return ("apply", "adds-only", "only adds text; nothing is removed")
     return None
 
 
@@ -324,6 +383,8 @@ Keep durable facts. Judge the change by these rules:
 - APPLY only if no fact in the before text is lost, unless that fact is plainly duplicated in another current entry or contradicted by a newer one.
 - REJECT if the change loses a fact, merges unrelated facts, or is mostly re-wording.
 - UNSURE if you cannot tell.
+
+After the blocks there may be one line starting "Plugin check:". Code wrote it, not the record, and it is a fact to weigh, never an answer. "the change only adds words" means no word of the before text was deleted. Added words can still flip a meaning ("not", "never", "no longer", "do not hesitate to"): a fact whose meaning an added word reverses is lost.
 
 Answer with exactly one line and nothing else, in this form, with a reason of at most 140 characters:
 APPLY: <reason>
@@ -351,6 +412,9 @@ def _block(tag: str, text: str) -> str:
     return f"<{tag}>\n{text}\n</{tag}>"
 
 
+ADDS_ONLY_HINT = "Plugin check: the change only adds words (nothing in the before text is deleted); check what the added words do to its meaning."
+
+
 def _judge_messages(record: Dict[str, Any], entries: List[str]) -> List[Dict[str, str]]:
     """The two chat messages for one record: the fixed system prompt and the untrusted blocks. Raises _Unreadable."""
     target, ops, _payload = _ops_of(record)
@@ -370,6 +434,8 @@ def _judge_messages(record: Dict[str, Any], entries: List[str]) -> List[Dict[str
         else:
             parts.append(_block("before", before or ""))
             parts.append(_block("after", after or ""))
+    if only_adds(ops):
+        parts.append(ADDS_ONLY_HINT)
     return [{"role": "system", "content": JUDGE_SYSTEM_PROMPT}, {"role": "user", "content": "\n\n".join(parts)}]
 
 
@@ -515,10 +581,11 @@ def sweep(profile: str, *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
     last apply Hermes refused for the memory budget is held without a call too (``memory full: waiting for room``)
     until its target's memory or char limit changes.
     ``dry_run`` decides without applying, rejecting, logging or claiming anything.
-    Raises BadProfile, Busy or Unavailable; returns ``{"enabled": False}`` when the kill switch is on.
+    Raises BadProfile, Busy or Unavailable; returns ``{"enabled": False}`` when the kill switch is on (``disabled_answer``).
     """
-    if not enabled():
-        return {"enabled": False}
+    off = disabled_answer()
+    if off is not None:
+        return off
     limit = _clean_limit(limit)
     name = normalize_profile(profile)
     hermes = _hermes()
@@ -608,7 +675,7 @@ def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict
     fingerprint = _memory_fingerprint(entries, limit)
     if _hold_hash_of(profile, pending_id, dry_run) == fingerprint:  # refused for the budget and nothing changed since
         return held(HOLD_REASON)
-    legacy_or_rule = _decide_by_rules(hermes, entries, ops)
+    legacy_or_rule = _decide_by_rules(entries, ops)
     if legacy_or_rule is not None:
         verdict, rule, reason = legacy_or_rule
     else:
@@ -698,11 +765,12 @@ def undo(decision_id: str) -> Dict[str, Any]:
     """Undo one applied decision with one atomic Hermes batch built in reverse op order.
 
     ``{"ok": True}`` or ``{"ok": False, "error": ..., "before": [old text]}``; ``{"enabled": False}`` under the kill
-    switch. Refuses (and changes nothing) when the row is not an applied one, was undone already, or when memory has
+    switch (with a ``reason`` when Hermes's internals changed). Refuses (and changes nothing) when the row is not an applied one, was undone already, or when memory has
     changed since: an entry the apply produced is gone. Raises Unavailable; a malformed id raises ValueError.
     """
-    if not enabled():
-        return {"enabled": False}
+    off = disabled_answer()
+    if off is not None:
+        return off
     if not isinstance(decision_id, str) or not _DECISION_ID_RE.fullmatch(decision_id):
         raise ValueError("decision_id must be 32 lowercase hex characters.")
     with _connection() as conn:

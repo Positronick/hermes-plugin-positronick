@@ -173,14 +173,14 @@ class JudgeRulesTest(JudgeCase):
         self.assertEqual(rules, {"legacy", "stale"}, "R2 and R3 records went stale with the file; the point is no call")
         self.assertEqual(self.pending_ids(), [])
 
-    def test_4b_the_rules_that_apply_are_still_rules_when_a_judge_is_set(self):
-        self.script = ["APPLY: should never be asked"]
+    def test_4b_only_an_exact_duplicate_is_still_a_rule_when_a_judge_is_set(self):
+        self.script = ["APPLY: only the adds-only record is asked"]
         self.seed(["Lives in Rome", "Likes tea", "likes   TEA"])
-        self.stage(self.remove_payload("likes   TEA"))  # R2
-        self.stage(self.patch_payload("Likes tea", "Likes strong black tea"))  # R3
+        self.stage(self.remove_payload("likes   TEA"))  # R2: applied by rule
+        self.stage(self.patch_payload("Likes tea", "Likes strong black tea"))  # only adds: no rule, the judge (I1)
         result = self.mr.sweep("bot")
-        self.assertEqual(self.calls, [])
-        self.assertEqual(sorted(d["rule"] for d in result["decided"]), ["adds-only", "duplicate"])
+        self.assertEqual(len(self.calls), 1, "one call, for the adds-only record")
+        self.assertEqual(sorted(d["rule"] for d in result["decided"]), ["duplicate", "judge"])
 
     def test_4c_records_that_are_held_before_the_judge_never_reach_it(self):
         self.script = ["APPLY: should never be asked"]
@@ -328,15 +328,15 @@ class FailClosedSweepTest(JudgeCase):
     def test_7_anything_that_raises_in_the_rules_leaves_the_record_pending_and_the_sweep_goes_on(self):
         self.script = ["APPLY: fine"]
         first = self.stage_hard("Prefers coffee")
-        second = self.stage(self.patch_payload("Likes tea in the morning", "Likes strong black tea in the morning"))  # R3
+        second = self.stage(self.remove_payload("Likes tea in the morning"))  # not a duplicate: the judge
         original = self.mr._decide_by_rules
         seen = []
 
-        def flaky(hermes, entries, ops):
+        def flaky(entries, ops):
             seen.append(ops)
             if len(seen) == 1:
                 raise RuntimeError("a rule blew up")
-            return original(hermes, entries, ops)
+            return original(entries, ops)
 
         self.mr._decide_by_rules = flaky
         try:
@@ -348,8 +348,8 @@ class FailClosedSweepTest(JudgeCase):
         self.assertIn("RuntimeError", result["held"][0]["reason"])
         self.assertEqual([d["pending_id"] for d in result["decided"]], [second["id"]])
         self.assertEqual(self.pending_ids(), [first["id"]], "the failed record is still on disk")
-        self.assertEqual(self.entries(), ["Lives in Rome", "Likes strong black tea in the morning"])
-        self.assertEqual(self.calls, [], "the rule that raised never reached the judge")
+        self.assertEqual(self.entries(), ["Lives in Rome"])
+        self.assertEqual(len(self.calls), 1, "the rule that raised never reached the judge; the second record did")
         self.assertEqual(self.mr._running, set(), "the claim was released")
 
     def test_7b_a_judge_that_raises_something_odd_leaves_the_record_pending_and_the_sweep_goes_on(self):

@@ -218,12 +218,12 @@ class RulesTest(ReviewCase):
         self.assertEqual(len(result["held"]), 1)
         self.assertEqual(self.entries(), ["Lives in Rome", "Likes tea"])
 
-    def test_04_r3_adds_only_patch_is_applied(self):
+    def test_04_an_adds_only_patch_is_applied_only_when_the_judge_says_apply(self):  # was R3 (applied by rule): I1
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         record = self.stage(self.patch_payload("Likes tea", "Likes strong black tea"))
-        result = self.mr.sweep("bot")
+        result = self.mr.sweep("bot", judge=self.apply_judge)
         (decision,) = result["decided"]
-        self.assertEqual((decision["pending_id"], decision["verdict"], decision["rule"]), (record["id"], "applied", "adds-only"))
+        self.assertEqual((decision["pending_id"], decision["verdict"], decision["rule"]), (record["id"], "applied", "judge"))
         self.assertEqual(self.entries(), ["Lives in Rome", "Likes strong black tea in the morning"])
         (row,) = self.rows()
         self.assertEqual(json.loads(row["before_json"]), ["Likes tea in the morning"])
@@ -262,11 +262,11 @@ class RulesTest(ReviewCase):
                 self.assertEqual(self.rows(), [])
                 (self.home() / "pending" / "memory" / f"{record['id']}.json").unlink()  # next case starts from an empty queue
 
-    def test_04d_r3_applies_a_patch_that_only_adds_punctuation_and_words(self):
+    def test_04d_a_patch_that_only_adds_punctuation_and_words_goes_to_the_judge(self):  # was R3 (applied by rule): I1
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         record = self.stage(self.patch_payload("Likes tea", "Likes strong tea, no sugar"))
-        (decision,) = self.mr.sweep("bot")["decided"]
-        self.assertEqual((decision["pending_id"], decision["verdict"], decision["rule"]), (record["id"], "applied", "adds-only"))
+        (decision,) = self.mr.sweep("bot", judge=self.apply_judge)["decided"]
+        self.assertEqual((decision["pending_id"], decision["verdict"], decision["rule"]), (record["id"], "applied", "judge"))
         self.assertEqual(self.entries(), ["Lives in Rome", "Likes strong tea, no sugar in the morning"])
 
     def test_04e_an_unreadable_memory_file_holds_its_records_and_rejects_nothing(self):
@@ -292,7 +292,7 @@ class RulesTest(ReviewCase):
         done = self.stage(self.patch_payload("Walks daily", "Walks daily in the park", target="user"))
         with open(self.memfile(), "ab") as handle:
             handle.write(b"\xa7\nCaf\xe9")
-        result = self.mr.sweep("bot")
+        result = self.mr.sweep("bot", judge=self.apply_judge)
         self.assertEqual([d["pending_id"] for d in result["decided"]], [done["id"]])
         self.assertEqual([h["pending_id"] for h in result["held"]], [held["id"]])
         self.assertEqual(self.pending_ids(), [held["id"]])
@@ -357,22 +357,22 @@ class SweepTest(ReviewCase):
     def test_06_dry_run_writes_nothing(self):
         self.seed(["Lives in Rome", "likes tea", "Likes tea", "Walks daily in the park"])
         self.stage(self.remove_payload("Likes tea"))  # R2
-        self.stage(self.patch_payload("Walks daily", "Walks daily every"))  # R3
+        self.stage(self.patch_payload("Walks daily", "Walks daily every"))  # adds only: the judge
         self.stage(self.remove_payload("Lives in Rome"), pin=False)  # R0
         self.meta.init_db()
         before = snapshot(self.root)
-        result = self.mr.sweep("bot", dry_run=True)
-        self.assertEqual(sorted(d["rule"] for d in result["decided"]), ["adds-only", "duplicate", "legacy"])
+        result = self.mr.sweep("bot", dry_run=True, judge=self.apply_judge)
+        self.assertEqual(sorted(d["rule"] for d in result["decided"]), ["duplicate", "judge", "legacy"])
         self.assertTrue(result["dry_run"])
         self.assertEqual(snapshot(self.root), before, "no file, directory or database byte changed")
         self.assertEqual(self.rows(), [])
         # the same sweep for real then does what the dry run said
-        real = self.mr.sweep("bot")
+        real = self.mr.sweep("bot", judge=self.apply_judge)
         self.assertEqual(sorted(d["rule"] for d in real["decided"]), sorted(d["rule"] for d in result["decided"]))
 
     def test_06b_a_dry_run_through_the_route_writes_nothing_and_needs_no_database(self):
-        self.seed(["Lives in Rome", "Likes tea in the morning"])
-        self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
+        self.seed(["Lives in Rome", "Likes tea", "likes tea"])
+        self.stage(self.remove_payload("likes tea"))  # R2: decided without a judge
         before = snapshot(self.root)
         response = self.http.post(f"{self.base}/sweep", params={"profile": "bot", "dry_run": "1"})
         self.assertEqual(response.status_code, 200)
@@ -384,7 +384,7 @@ class SweepTest(ReviewCase):
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         original = self.read_bytes()
         self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
-        (applied,) = self.mr.sweep("bot")["decided"]
+        (applied,) = self.mr.sweep("bot", judge=self.apply_judge)["decided"]
         self.assertNotEqual(self.read_bytes(), original)
         self.assertEqual(self.mr.undo(applied["decision_id"]), {"ok": True})
         self.assertEqual(self.read_bytes(), original)
@@ -403,8 +403,8 @@ class SweepTest(ReviewCase):
             {"action": "patch", "old_text": "Likes tea", "content": "Likes strong tea"},
             {"action": "patch", "old_text": "Walks daily", "content": "Walks daily in the park"},
             {"action": "add", "content": "Owns a bike"}]))
-        (applied,) = self.mr.sweep("bot")["decided"]
-        self.assertEqual(applied["rule"], "adds-only")
+        (applied,) = self.mr.sweep("bot", judge=self.apply_judge)["decided"]
+        self.assertEqual(applied["rule"], "judge")
         self.assertEqual(self.entries(), ["Lives in Rome", "Likes strong tea in the morning", "Walks daily in the park", "Owns a bike"])
         self.assertEqual(self.mr.undo(applied["decision_id"]), {"ok": True})
         self.assertEqual(self.read_bytes(), original)
@@ -421,7 +421,7 @@ class SweepTest(ReviewCase):
     def test_08_undo_after_a_later_edit_refuses_and_changes_nothing(self):
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
-        (applied,) = self.mr.sweep("bot")["decided"]
+        (applied,) = self.mr.sweep("bot", judge=self.apply_judge)["decided"]
         self.seed(["Lives in Rome", "Likes strong tea in the morning and at night"])  # a later edit of that entry
         edited = self.read_bytes()
         db_before = [dict(r) for r in self.rows()]
@@ -436,7 +436,7 @@ class SweepTest(ReviewCase):
     def test_09_a_second_undo_refuses(self):
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
-        (applied,) = self.mr.sweep("bot")["decided"]
+        (applied,) = self.mr.sweep("bot", judge=self.apply_judge)["decided"]
         self.assertEqual(self.mr.undo(applied["decision_id"]), {"ok": True})
         after_first = self.read_bytes()
         second = self.mr.undo(applied["decision_id"])
@@ -462,7 +462,7 @@ class SweepTest(ReviewCase):
         self.seed([long_entry])
         before = self.read_bytes()
         record = self.stage(self.patch_payload("Fact", "Fact, plus a long addition " + "y" * 100))
-        result = self.mr.sweep("bot")
+        result = self.mr.sweep("bot", judge=self.apply_judge)
         (decision,) = result["decided"]
         self.assertEqual((decision["verdict"], decision["pending_id"]), ("failed", record["id"]))
         self.assertTrue(decision["reason"])
@@ -478,7 +478,7 @@ class SweepTest(ReviewCase):
         held = self.mr.sweep("bot")
         self.assertEqual((held["decided"], [h["reason"] for h in held["held"]]), ([], ["memory full: waiting for room"]))
         self.seed([long_entry, "Plus a short one"])  # the pinned entry is still there and it is still over budget, but memory changed
-        again = self.mr.sweep("bot")
+        again = self.mr.sweep("bot", judge=self.apply_judge)
         self.assertEqual(again["decided"][0]["decision_id"], decision["decision_id"])
         self.assertEqual(len(self.rows()), 1)
 
@@ -492,7 +492,7 @@ class SweepTest(ReviewCase):
 
         mt.apply_memory_pending = boom
         try:
-            result = self.mr.sweep("bot")
+            result = self.mr.sweep("bot", judge=self.apply_judge)
         finally:
             mt.apply_memory_pending = original
         self.assertEqual(result["decided"][0]["verdict"], "failed")
@@ -657,7 +657,7 @@ class SweepTest(ReviewCase):
         other_before = snapshot(self.home("other"))
         default_pending_before = snapshot(self.home("default") / "pending")
         default_memory_before = snapshot(self.home("default") / "memories")
-        result = self.mr.sweep("bot")
+        result = self.mr.sweep("bot", judge=self.apply_judge)
         self.assertEqual(len(result["decided"]), 2)
         self.assertEqual(self.pending_ids("bot"), [])
         self.assertEqual(snapshot(self.home("other")), other_before)
@@ -667,7 +667,7 @@ class SweepTest(ReviewCase):
         self.assertEqual(self.entries("bot"), ["Lives in Rome", "Likes strong tea in the morning"])
         self.assertEqual({row["profile"] for row in self.rows()}, {"bot"})
         # the root home is its own profile, "default"
-        self.assertEqual(len(self.mr.sweep("default")["decided"]), 2)
+        self.assertEqual(len(self.mr.sweep("default", judge=self.apply_judge)["decided"]), 2)
         self.assertEqual(self.pending_ids("default"), [])
         self.assertEqual(snapshot(self.home("other")), other_before)
 
@@ -697,10 +697,10 @@ class LogAndRoutesTest(ReviewCase):
         self.stage(self.remove_payload("Lives in Rome"), pin=False)
         self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
         self.stage(self.remove_payload("Lives in Rome"), profile="other", pin=False)
-        self.mr.sweep("bot")
+        self.mr.sweep("bot", judge=self.apply_judge)
         self.mr.sweep("other")
         rows = self.http.get(f"{self.base}/log", params={"profile": "bot", "since": 0}).json()["rows"]
-        self.assertEqual(sorted(r["rule"] for r in rows), ["adds-only", "legacy"])
+        self.assertEqual(sorted(r["rule"] for r in rows), ["judge", "legacy"])
         self.assertTrue(all("payload_json" not in r and "payload" not in r for r in rows))
         self.assertTrue(all(r["profile"] == "bot" for r in rows))
         applied = next(r for r in rows if r["verdict"] == "applied")
@@ -717,7 +717,7 @@ class LogAndRoutesTest(ReviewCase):
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         original = self.read_bytes()
         self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
-        swept = self.http.post(f"{self.base}/sweep", params={"profile": "bot"}).json()
+        swept = self.mr.sweep("bot", judge=self.apply_judge)
         decision_id = swept["decided"][0]["decision_id"]
         self.assertEqual(self.http.post(f"{self.base}/undo/{decision_id}").json(), {"ok": True})
         self.assertEqual(self.read_bytes(), original)
