@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from contextlib import closing
 
@@ -82,6 +83,19 @@ class ReviewCase(unittest.TestCase):
         self.base = "/api/plugins/positronick/memory-review"
         self.homes = {}
         self.addCleanup(self._cleanup)
+        # The sweep's default judge is the auxiliary-LLM judge. No test here may reach a real model: a sweep that
+        # needs the judge meets a client that fails, so the record is held (test_memory_review_judge.py scripts answers).
+        saved_aux = sys.modules.get("agent.auxiliary_client", "absent")
+        blocked = types.ModuleType("agent.auxiliary_client")
+
+        def no_model(**kwargs):
+            raise RuntimeError("no model in these tests")
+
+        blocked.call_llm = no_model  # type: ignore[attr-defined]
+        blocked._get_task_timeout = lambda task, default=30.0: default  # type: ignore[attr-defined]
+        sys.modules["agent.auxiliary_client"] = blocked
+        self.addCleanup(lambda: sys.modules.pop("agent.auxiliary_client", None) if saved_aux == "absent"
+                        else sys.modules.__setitem__("agent.auxiliary_client", saved_aux))
 
     def _cleanup(self):
         for key, value in self._saved.items():
@@ -199,7 +213,7 @@ class RulesTest(ReviewCase):
     def test_03b_r2_does_not_apply_when_no_other_entry_repeats_it(self):
         self.seed(["Lives in Rome", "Likes tea"])
         self.stage(self.remove_payload("Likes tea"))
-        result = self.mr.sweep("bot")  # the default judge holds it
+        result = self.mr.sweep("bot")  # the default judge cannot reach a model here, so it holds it
         self.assertEqual(result["decided"], [])
         self.assertEqual(len(result["held"]), 1)
         self.assertEqual(self.entries(), ["Lives in Rome", "Likes tea"])
@@ -289,7 +303,7 @@ class RulesTest(ReviewCase):
         record = self.stage(self.patch_payload("Likes tea in the morning", "Prefers coffee"))
         result = self.mr.sweep("bot")
         self.assertEqual(result["decided"], [])
-        self.assertEqual([(h["pending_id"], h["reason"]) for h in result["held"]], [(record["id"], "no judge yet")])
+        self.assertEqual([(h["pending_id"], h["reason"]) for h in result["held"]], [(record["id"], "judge failed: RuntimeError")])
         self.assertEqual(self.pending_ids(), [record["id"]])
         self.assertEqual(self.read_bytes(), before)
         self.assertEqual(self.rows(), [], "a held record is not logged")
@@ -530,7 +544,7 @@ class SweepTest(ReviewCase):
     def test_11c_held_records_do_not_starve_the_ones_behind_them(self):
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         for _ in range(3):
-            self.stage(self.patch_payload("Likes tea in the morning", "Prefers coffee"))  # held: no judge yet
+            self.stage(self.patch_payload("Likes tea in the morning", "Prefers coffee"))  # held: the judge fails
         self.stage(self.remove_payload("Lives in Rome"), pin=False)  # legacy, staged last
         result = self.mr.sweep("bot", limit=1)
         self.assertEqual([d["rule"] for d in result["decided"]], ["legacy"])

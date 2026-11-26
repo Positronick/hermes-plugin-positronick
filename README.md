@@ -210,8 +210,19 @@ records and decides each by the first rule that matches:
 | R1 `stale` | a pinned `matched_entry` is no longer in the target | **reject** |
 | R2 `duplicate` | every destructive op is a `remove` of an entry that, after whitespace collapse and casefold, another entry that stays repeats | **apply** |
 | R3 `adds-only` | every op is a `patch` / `replace` whose old text is kept in the new text: its words in order and its characters in order (nothing deleted, symbols included, so `< 80` → `> 80` is not adds-only), and every added text passes Hermes's content scan | **apply** |
-| otherwise | | **held**: the record stays pending (the judge, a later version, decides; this version has none) |
+| otherwise | | **the judge** (below) |
 
+- **The judge.** One auxiliary-LLM call per record the rules leave (`agent.auxiliary_client.call_llm`, `task="approval"`,
+  `temperature=0`, `max_tokens=200`, the timeout of `auxiliary.approval`; the same route smart approval uses, so no new
+  setting). The system prompt is a fixed constant (`JUDGE_SYSTEM_PROMPT`); the record's text goes only into the user
+  message, in `<current_entries>`, `<before>` / `<after>`, `<removed>` and `<added>` blocks with every delimiter tag
+  removed from the text. The answer must be one line, `APPLY: <reason>`, `REJECT: <reason>` or `UNSURE: <reason>` (reason
+  1-140 characters), on the first non-empty line. **APPLY** applies the change; **REJECT** and **UNSURE** reject it (the
+  log keeps the payload); the reason is saved with `rule = judge`. An empty, garbled or late answer, an error, or a
+  process without the auxiliary client **holds** the record: it stays pending and the next sweep asks again. The judge
+  is called at most `limit` times per sweep, and never for a record held earlier (a person's own write, an unreadable
+  record, an unreadable memory file). If anything raises while one record is handled, that record stays pending and the
+  sweep goes on to the next.
 - **What it may write.** Only `<profile home>/memories/MEMORY.md` / `USER.md`, and only through Hermes's own
   `apply_memory_pending` (the entry is pinned, scanned, budget-checked and written under Hermes's file lock). It discards
   a staged record only after an apply or a reject it logged. It decides records that a background review staged
