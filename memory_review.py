@@ -7,8 +7,9 @@ module sweeps one profile's staged memory records and decides each one:
     R0 legacy      a destructive op without ``matched_entry``              -> reject (Hermes refuses to apply it)
     R1 stale       a pinned ``matched_entry`` is no longer in the target   -> reject
     R2 duplicate   every op removes an entry another entry still repeats   -> apply
-    R3 adds-only   every op only adds words (old words are an in-order
-                   subsequence of the new words), adds pass the store scan -> apply
+    R3 adds-only   every op only adds text: nothing deleted, symbols included (the old text is a character subsequence
+                   of the new text and its words an in-order subsequence of the new words); adds pass the store scan
+                                                                            -> apply
     otherwise      the judge (``judge(record, entries)``); the default judge says "held" (the real one is a later card)
 
 Everything that writes memory goes through Hermes's own ``apply_memory_pending`` (pinned entries, threat scan, budget,
@@ -256,9 +257,20 @@ def _words(text: str) -> List[str]:
     return re.findall(r"\w+", text.casefold())
 
 
-def _is_subsequence(small: List[str], big: List[str]) -> bool:
+def _is_subsequence(small: List[Any], big: List[Any]) -> bool:
     it = iter(big)
-    return all(word in it for word in small)
+    return all(item in it for item in small)
+
+
+def _chars(text: str) -> List[str]:
+    """Every character but whitespace, casefolded: a deleted or flipped symbol (``<``, ``!``, ``-``, ``$``, ``~``) counts."""
+    return [char for char in text.casefold() if not char.isspace()]
+
+
+def _only_adds(old: str, new: str) -> bool:
+    """Nothing in ``old`` is lost in ``new``: its words in order AND its characters in order, symbols included."""
+    old_words = _words(old)
+    return bool(old_words) and _is_subsequence(old_words, _words(new)) and _is_subsequence(_chars(old), _chars(new))
 
 
 def _decide_by_rules(hermes: SimpleNamespace, entries: List[str],
@@ -286,10 +298,9 @@ def _decide_by_rules(hermes: SimpleNamespace, entries: List[str],
                 return None
             if op["action"] != "add":
                 old = op["matched_entry"] if op["action"] == "replace" else (op.get("old_text") or "")
-                old_words = _words(old)
-                if not old_words or not _is_subsequence(old_words, _words(new_text)):
+                if not _only_adds(old, new_text):
                     return None
-        return ("apply", "adds-only", "only adds words; nothing is removed")
+        return ("apply", "adds-only", "only adds text; nothing is removed")
     return None
 
 
@@ -424,6 +435,15 @@ def _sweep_profile(hermes: SimpleNamespace, profile: str, limit: int, dry_run: b
             "remaining": max(0, len(records) - examined)}
 
 
+def _file_readable(hermes: SimpleNamespace, target: str) -> bool:
+    """False when the target's memory file exists but cannot be read (bad UTF-8, an OS error), or when this Hermes
+    cannot tell: the entries then read as [], which would make every pinned record look stale. Fails closed."""
+    try:
+        return bool(hermes.store.MemoryStore._read_raw_checked(hermes.store.MemoryStore._path_for(target))[1])
+    except Exception:  # noqa: BLE001 - an unknown Hermes layout holds the records, it never rejects them
+        return False
+
+
 def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict[str, Any], dry_run: bool,
             judge: Judge, virtual: Dict[str, List[str]],
             judge_budget: List[int]) -> Optional[Tuple[str, Dict[str, Any]]]:
@@ -434,6 +454,8 @@ def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict
         return held(_short(f"unreadable record: {exc}"))
     if record.get("origin") != _ORIGIN:
         return held("staged by a person's own session; left for them to review")
+    if not _file_readable(hermes, target):  # Hermes's own apply refuses an unreadable file; an empty read must not look stale
+        return held("memory file unreadable")
     if dry_run and target in virtual:
         entries = virtual[target]
     else:

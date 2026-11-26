@@ -209,7 +209,7 @@ records and decides each by the first rule that matches:
 | R0 `legacy` | a destructive op without `matched_entry` (staged before entry pinning) | **reject**: Hermes refuses to apply it |
 | R1 `stale` | a pinned `matched_entry` is no longer in the target | **reject** |
 | R2 `duplicate` | every destructive op is a `remove` of an entry that, after whitespace collapse and casefold, another entry that stays repeats | **apply** |
-| R3 `adds-only` | every op is a `patch` / `replace` whose old words are an in-order subsequence of the new words (nothing deleted), and every added text passes Hermes's content scan | **apply** |
+| R3 `adds-only` | every op is a `patch` / `replace` whose old text is kept in the new text: its words in order and its characters in order (nothing deleted, symbols included, so `< 80` → `> 80` is not adds-only), and every added text passes Hermes's content scan | **apply** |
 | otherwise | | **held**: the record stays pending (the judge, a later version, decides; this version has none) |
 
 - **What it may write.** Only `<profile home>/memories/MEMORY.md` / `USER.md`, and only through Hermes's own
@@ -220,7 +220,10 @@ records and decides each by the first rule that matches:
   is the root home).
 - **Log.** Every apply and every reject is a row of `memory_review_log` in the plugin database (schema v4) before anything
   changes: the whole payload, the text before and the text after. A reject keeps its payload, so nothing proposed is
-  lost. A failed apply (Hermes refused: over budget, entry changed) leaves the record pending and logs `failed`.
+  lost. A failed apply (Hermes refused: over budget, entry changed) leaves the record pending and logs `failed`. A memory file
+  that exists but cannot be read holds every record of that target (reason `memory file unreadable`), as Hermes's own
+  apply refuses it too. Known gap: if the process dies between a successful apply and its `applied` row, the next sweep
+  logs that record as a `stale` reject; memory is right and nothing is applied twice, but that change has no undo.
 - **Undo.** `POST /memory-review/undo/{decision_id}` puts an applied change back with one atomic Hermes batch, built in
   reverse order. It works once, for applied rows only. It refuses, and changes nothing, when an entry the apply produced
   is gone (`memory changed since; nothing was undone`) or Hermes refuses (over budget); the refusal returns the old text.

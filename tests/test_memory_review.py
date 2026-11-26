@@ -224,6 +224,65 @@ class RulesTest(ReviewCase):
         self.assertEqual(len(result["held"]), 2)
         self.assertEqual(len(self.pending_ids()), 2)
 
+    def test_04c_r3_counts_symbols_as_lost_text(self):
+        cases = [  # (entry, old span, new text, action)
+            ("Alert when load < 80 percent", "< 80", "> 80", "patch"),
+            ("Check a != b first", "a != b", "a == b", "patch"),
+            ("Night low is -5 C", "-5 C", "5 C", "patch"),
+            ("Price is $100 flat", "$100", "\u20ac100", "patch"),
+            ("Config lives in ~/.hermes now", "~/.hermes", "~/hermes", "patch"),
+            ("port >= 8000", "port >= 8000", "port <= 8000", "replace"),  # a legacy replace: the whole entry is the old text
+        ]
+        for entry, old, new, action in cases:
+            with self.subTest(old=old, new=new, action=action):
+                self.seed(["Lives in Rome", entry])
+                before = self.read_bytes()
+                payload = self.patch_payload(old, new)
+                payload["action"] = action
+                record = self.stage(payload)
+                result = self.mr.sweep("bot")
+                self.assertEqual(result["decided"], [], "R3 must not apply it")
+                self.assertEqual([h["pending_id"] for h in result["held"]], [record["id"]])
+                self.assertEqual(self.pending_ids(), [record["id"]])
+                self.assertEqual(self.read_bytes(), before)
+                self.assertEqual(self.rows(), [])
+                (self.home() / "pending" / "memory" / f"{record['id']}.json").unlink()  # next case starts from an empty queue
+
+    def test_04d_r3_applies_a_patch_that_only_adds_punctuation_and_words(self):
+        self.seed(["Lives in Rome", "Likes tea in the morning"])
+        record = self.stage(self.patch_payload("Likes tea", "Likes strong tea, no sugar"))
+        (decision,) = self.mr.sweep("bot")["decided"]
+        self.assertEqual((decision["pending_id"], decision["verdict"], decision["rule"]), (record["id"], "applied", "adds-only"))
+        self.assertEqual(self.entries(), ["Lives in Rome", "Likes strong tea, no sugar in the morning"])
+
+    def test_04e_an_unreadable_memory_file_holds_its_records_and_rejects_nothing(self):
+        self.seed(["Lives in Rome", "Likes tea in the morning"])
+        first = self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
+        second = self.stage(self.remove_payload("Lives in Rome"))
+        with open(self.memfile(), "ab") as handle:
+            handle.write(b"\xa7\nCaf\xe9")  # not UTF-8: Hermes reads it as unreadable, and its entries as []
+        before = snapshot(self.home())
+        result = self.mr.sweep("bot")
+        self.assertEqual(result["decided"], [])
+        self.assertEqual(sorted((h["pending_id"], h["reason"]) for h in result["held"]),
+                         sorted([(first["id"], "memory file unreadable"), (second["id"], "memory file unreadable")]))
+        self.assertEqual(self.pending_ids(), sorted([first["id"], second["id"]]))
+        self.assertEqual(self.rows(), [], "nothing is logged as rejected")
+        self.assertEqual(snapshot(self.home()), before, "no memory or pending file changed")
+        self.assertEqual(result["remaining"], 0)
+
+    def test_04f_an_unreadable_file_of_one_target_does_not_hold_the_other(self):
+        self.seed(["Lives in Rome", "Likes tea in the morning"])
+        self.seed(["Speaks Italian", "Walks daily"], target="user")
+        held = self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
+        done = self.stage(self.patch_payload("Walks daily", "Walks daily in the park", target="user"))
+        with open(self.memfile(), "ab") as handle:
+            handle.write(b"\xa7\nCaf\xe9")
+        result = self.mr.sweep("bot")
+        self.assertEqual([d["pending_id"] for d in result["decided"]], [done["id"]])
+        self.assertEqual([h["pending_id"] for h in result["held"]], [held["id"]])
+        self.assertEqual(self.pending_ids(), [held["id"]])
+
     def test_05_a_record_no_rule_matches_stays_pending_held(self):
         self.seed(["Lives in Rome", "Likes tea in the morning"])
         before = self.read_bytes()
