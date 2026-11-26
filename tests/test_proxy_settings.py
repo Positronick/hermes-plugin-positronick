@@ -523,7 +523,7 @@ class MigrationTest(TempHome):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("proxy_settings", tables)
             self.assertIn("proxy_runtime", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 4)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
         self.assertEqual(self.meta.get_items("scout")["t1"]["size"], "M")
@@ -635,8 +635,8 @@ class RoutesTest(TempHome):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
         self.assertEqual(body["api"], 4)
-        self.assertEqual(body["version"], "0.4.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy"])
+        self.assertEqual(body["version"], "0.5.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review"])
 
     def test_get_proxy_is_empty_before_anything_is_set(self):
         body = self.http.get(f"{self.base}/proxy").json()

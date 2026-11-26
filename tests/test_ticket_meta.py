@@ -235,8 +235,8 @@ class RoutesTest(TempHome):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
         self.assertEqual(body["api"], 4)
-        self.assertEqual(body["version"], "0.4.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy"])
+        self.assertEqual(body["version"], "0.5.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review"])
 
     def test_get_is_empty_before_anything_is_set(self):
         response = self.http.get(f"{self.base}/ticket-meta", params={"board": "scout"})
@@ -490,10 +490,10 @@ class MigrationTest(TempHome):
             self.assertIn("proxy_settings", tables)
             self.assertIn("proxy_runtime", tables)
             self.assertIn("schema_version", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 4)
         self.meta.init_db()  # idempotent
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 4)
 
 
 if __name__ == "__main__":

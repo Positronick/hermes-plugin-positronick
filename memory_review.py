@@ -1,0 +1,609 @@
+"""v0.5 "memory review": staged memory changes are kept or dropped automatically, with a log and an undo.
+
+Hermes's unattended background review may add a memory entry freely, but every ``patch`` / ``remove`` it proposes is
+STAGED as a record under ``<profile home>/pending/memory/<id>.json`` and waits for ``/memory approve|reject``. This
+module sweeps one profile's staged memory records and decides each one:
+
+    R0 legacy      a destructive op without ``matched_entry``              -> reject (Hermes refuses to apply it)
+    R1 stale       a pinned ``matched_entry`` is no longer in the target   -> reject
+    R2 duplicate   every op removes an entry another entry still repeats   -> apply
+    R3 adds-only   every op only adds words (old words are an in-order
+                   subsequence of the new words), adds pass the store scan -> apply
+    otherwise      the judge (``judge(record, entries)``); the default judge says "held" (the real one is a later card)
+
+Everything that writes memory goes through Hermes's own ``apply_memory_pending`` (pinned entries, threat scan, budget,
+file lock). This module never edits a memory file, never edits config and never reads ``pending/skills``. A decision
+Hermes cannot carry out leaves the record pending. Every apply and every reject is logged first, in the plugin database
+(``memory_review_log``, schema v4); an applied row can be undone once (``undo``) with one atomic Hermes batch.
+
+Pure stdlib; Hermes is imported lazily (it is only importable inside a Hermes process). Loaded by file path, like the
+other helpers. ``POSITRONICK_MEMORY_REVIEW=off`` makes ``sweep`` / ``undo`` do nothing and write nothing.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+ENV_OFF = "POSITRONICK_MEMORY_REVIEW"
+DEFAULT_LIMIT = 10
+MAX_LIMIT = 100
+CLAIM_STALE_SECONDS = 15 * 60  # a sweep that died without releasing its claim stops blocking after this long
+MAX_REASON = 300
+
+_REQUIRED_SCHEMA = 4  # memory_review_log and memory_review_claim arrived in schema v4
+_OFF_VALUES = {"off", "0", "false", "no"}
+_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # the same rule Hermes applies to a profile id
+_PENDING_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # the id becomes a file name: nothing path-like gets through
+_DECISION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_DESTRUCTIVE = ("replace", "remove", "patch")  # Hermes's _BG_DELETE_ACTIONS
+_ACTIONS = ("add",) + _DESTRUCTIVE
+_TARGETS = ("memory", "user")
+_ORIGIN = "background_review"  # the only origin this sweep decides: a person's own staged write is theirs to review
+
+
+def _load_ticket_meta():
+    """Load ticket_meta.py by path (same module name and path as the dashboard and the other helpers)."""
+    name = "positronick_ticket_meta"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent / "ticket_meta.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ticket_meta = _load_ticket_meta()
+
+
+class BadProfile(ValueError):
+    """The profile name is not one Hermes accepts, or has no home directory. The route answers 400."""
+
+
+class Busy(Exception):
+    """Another sweep of this profile is running. The route answers 409."""
+
+
+class Unavailable(Exception):
+    """Hermes's memory modules or the plugin database cannot be used here. Nothing was written."""
+
+
+def enabled() -> bool:
+    """False when ``POSITRONICK_MEMORY_REVIEW`` is off/0/false/no (read at call time, so no restart is needed)."""
+    return os.environ.get(ENV_OFF, "").strip().lower() not in _OFF_VALUES
+
+
+# -- profile and Hermes access ----------------------------------------------------------------------------------------
+def normalize_profile(profile: Any) -> str:
+    """The canonical profile id, or BadProfile. ``default`` is the root home; anything else must be a plain id."""
+    if not isinstance(profile, str) or not profile.strip():
+        raise BadProfile("profile is required.")
+    name = profile.strip()
+    name = "default" if name.casefold() == "default" else name.lower()
+    if name != "default" and not _PROFILE_RE.fullmatch(name):
+        raise BadProfile("profile must be a Hermes profile name: lowercase letters, digits, '-' or '_', "
+                         "1-64 characters, starting with a letter or digit.")
+    return name
+
+
+def _hermes() -> SimpleNamespace:
+    """Hermes's own pieces, imported lazily; Unavailable when this process is not a Hermes process."""
+    try:
+        from hermes_cli.profiles import get_profile_dir
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools import memory_tool, memory_tool_store, write_approval
+    except Exception as exc:  # noqa: BLE001 - any import failure means "cannot review here", never a crash
+        raise Unavailable(f"Hermes's memory tools could not be loaded: {type(exc).__name__}: {exc}") from exc
+    return SimpleNamespace(get_profile_dir=get_profile_dir, set_override=set_hermes_home_override,
+                           reset_override=reset_hermes_home_override, mt=memory_tool, store=memory_tool_store,
+                           wa=write_approval)
+
+
+def _profile_home(hermes: SimpleNamespace, profile: str) -> Path:
+    try:
+        home = Path(hermes.get_profile_dir(profile))
+    except ValueError as exc:
+        raise BadProfile(str(exc)) from None
+    if not home.is_dir():
+        raise BadProfile(f"profile {profile!r} has no home directory.")
+    return home
+
+
+# -- storage ----------------------------------------------------------------------------------------------------------
+@contextmanager
+def _connection() -> Iterator[sqlite3.Connection]:
+    if int(getattr(ticket_meta, "SCHEMA_VERSION", 0) or 0) < _REQUIRED_SCHEMA:
+        raise Unavailable(f"the loaded schema module is v{getattr(ticket_meta, 'SCHEMA_VERSION', 0)}, "
+                          f"v{_REQUIRED_SCHEMA} is needed (restart Hermes to load the new plugin version)")
+    conn = ticket_meta.connect()
+    try:
+        with conn:  # commit on success, roll back on error
+            yield conn
+    finally:
+        conn.close()
+
+
+_guard = threading.Lock()
+_running: set = set()  # profiles being swept by this process; the claim row covers other processes
+
+
+def _claim(profile: str) -> float:
+    """Single-flight per profile: the in-process set, then a ``memory_review_claim`` row. Busy when either is taken."""
+    with _guard:
+        if profile in _running:
+            raise Busy(f"a sweep of {profile!r} is already running")
+        _running.add(profile)
+    now = time.time()
+    try:
+        with _connection() as conn:
+            taken = conn.execute(
+                "INSERT INTO memory_review_claim (profile, claimed_at) VALUES (?, ?) "
+                "ON CONFLICT(profile) DO UPDATE SET claimed_at = excluded.claimed_at WHERE memory_review_claim.claimed_at < ?",
+                (profile, now, now - CLAIM_STALE_SECONDS)).rowcount
+    except BaseException:
+        _unclaim(profile, None)
+        raise
+    if not taken:
+        _unclaim(profile, None)
+        raise Busy(f"a sweep of {profile!r} is already running")
+    return now
+
+
+def _unclaim(profile: str, claimed_at: Optional[float]) -> None:
+    with _guard:
+        _running.discard(profile)
+    if claimed_at is not None:
+        try:
+            with _connection() as conn:  # only our own claim: a newer sweep that took over a stale claim keeps its row
+                conn.execute("DELETE FROM memory_review_claim WHERE profile = ? AND claimed_at = ?", (profile, claimed_at))
+        except Exception:  # noqa: BLE001 - a stale claim expires by itself; releasing must not mask the sweep's result
+            pass
+
+
+def _short(text: Any, limit: int = MAX_REASON) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+# -- reading a staged record --------------------------------------------------------------------------------------------
+class _Unreadable(Exception):
+    """A staged record this module does not understand. It is left pending, never discarded."""
+
+
+def _ops_of(record: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
+    """``(target, ops, payload)`` of a staged memory record, or _Unreadable."""
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        raise _Unreadable("the record has no payload object")
+    target = payload.get("target")
+    if target not in _TARGETS:
+        raise _Unreadable(f"unknown target {target!r}")
+    action = payload.get("action")
+    if action == "batch":
+        ops = payload.get("operations")
+        if not isinstance(ops, list) or not ops:
+            raise _Unreadable("a batch without operations")
+    elif action in _ACTIONS:
+        ops = [payload]
+    else:
+        raise _Unreadable(f"unknown action {action!r}")
+    for op in ops:
+        if not isinstance(op, dict) or op.get("action") not in _ACTIONS:
+            raise _Unreadable("an operation that is not add, patch, replace or remove")
+        for key in ("content", "new_text", "old_text", "matched_entry"):
+            if op.get(key) is not None and not isinstance(op.get(key), str):
+                raise _Unreadable(f"{key} is not text")
+    return target, ops, payload
+
+
+def _content(op: Dict[str, Any]) -> str:
+    return op.get("content") or op.get("new_text") or ""
+
+
+class _Simulation:
+    """What a list of ops would do to a list of entries (our model of Hermes's batch walk; Hermes still decides)."""
+
+    def __init__(self, entries: List[str], ops: List[Dict[str, Any]]):
+        self.stale: Optional[str] = None
+        self.working = list(entries)
+        self.per_op: List[Tuple[Optional[str], Optional[str]]] = []  # (entry before, entry after) per op
+        for op in ops:
+            act = op["action"]
+            if act == "add":
+                text = _content(op).strip()
+                if text and text not in self.working:
+                    self.working.append(text)
+                    self.per_op.append((None, text))
+                else:
+                    self.per_op.append((None, None))  # empty, or already there: Hermes skips it, so undo must too
+                continue
+            pinned = op.get("matched_entry")
+            if pinned not in self.working:
+                self.stale = pinned
+                return
+            index = self.working.index(pinned)
+            if act == "remove":
+                del self.working[index]
+                self.per_op.append((pinned, None))
+            elif act == "replace":
+                self.working[index] = _content(op).strip()
+                self.per_op.append((pinned, self.working[index]))
+            else:  # patch: the first occurrence of the span, as Hermes does
+                old = op.get("old_text") or ""
+                self.working[index] = pinned.replace(old, _content(op), 1) if old else pinned
+                self.per_op.append((pinned, self.working[index]))
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _words(text: str) -> List[str]:
+    return re.findall(r"\w+", text.casefold())
+
+
+def _is_subsequence(small: List[str], big: List[str]) -> bool:
+    it = iter(big)
+    return all(word in it for word in small)
+
+
+def _decide_by_rules(hermes: SimpleNamespace, entries: List[str],
+                     ops: List[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
+    """``(verdict, rule, reason)`` for the first rule that matches, else None (the judge decides)."""
+    if any(op["action"] in _DESTRUCTIVE and not op.get("matched_entry") for op in ops):  # R0
+        return ("reject", "legacy", "staged before entry pinning; Hermes refuses to apply it")
+    sim = _Simulation(entries, ops)
+    if sim.stale is not None:  # R1
+        return ("reject", "stale", "memory changed since it was proposed")
+    destructive = [op for op in ops if op["action"] in _DESTRUCTIVE]
+    if destructive and all(op["action"] == "remove" for op in destructive):  # R2: nothing is lost if another entry says it too
+        kept = {_norm(entry) for entry in sim.working}  # the entries that stay, adds of the same record included
+        removed = [before for before, _after in sim.per_op if before is not None]
+        if all(_norm(before) in kept for before in removed):
+            return ("apply", "duplicate", "removes an entry that another entry already repeats")
+        return None
+    if all(op["action"] != "remove" for op in ops):  # R3: patch / replace / add only, and no word is lost
+        scan = getattr(hermes.store, "_scan_memory_content", None)
+        if scan is None:  # Hermes without the scan: fail closed, the judge decides
+            return None
+        for op in ops:
+            new_text = _content(op)
+            if not new_text.strip() or scan(new_text):
+                return None
+            if op["action"] != "add":
+                old = op["matched_entry"] if op["action"] == "replace" else (op.get("old_text") or "")
+                old_words = _words(old)
+                if not old_words or not _is_subsequence(old_words, _words(new_text)):
+                    return None
+        return ("apply", "adds-only", "only adds words; nothing is removed")
+    return None
+
+
+def default_judge(record: Dict[str, Any], entries: List[str]) -> Tuple[str, str]:
+    """No judge in this version: whatever the rules leave stays pending (the real judge is a later card)."""
+    return ("held", "no judge yet")
+
+
+Judge = Callable[[Dict[str, Any], List[str]], Tuple[str, str]]
+
+
+def _judge_verdict(judge: Judge, record: Dict[str, Any], entries: List[str]) -> Tuple[str, str]:
+    """The judge's ``("apply" | "reject" | "held", reason)``. A failure, or anything unrecognised, is "held"."""
+    try:
+        answer = judge(record, list(entries))
+        verdict, reason = answer
+    except Exception as exc:  # noqa: BLE001 - a judge that fails leaves the record pending and the sweep goes on
+        return ("held", f"judge failed: {type(exc).__name__}")
+    if verdict not in ("apply", "reject"):
+        return ("held", _short(reason) if isinstance(reason, str) and reason else "judge gave no verdict")
+    return (verdict, _short(reason) if isinstance(reason, str) and reason.strip() else "no reason given")
+
+
+# -- the log ----------------------------------------------------------------------------------------------------------
+def _write_row(conn: sqlite3.Connection, decision_id: str, *, profile: str, pending_id: str, target: str,
+               created_at: Any, verdict: str, rule: str, reason: str, payload: Dict[str, Any],
+               before: Optional[List[Optional[str]]], after: Optional[List[Optional[str]]]) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO memory_review_log (decision_id, profile, pending_id, target, created_at, decided_at, "
+        "verdict, rule, reason, payload_json, before_json, after_json, undone_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        (decision_id, profile, pending_id, target, created_at if isinstance(created_at, (int, float)) else None,
+         time.time(), verdict, rule, _short(reason), json.dumps(payload, ensure_ascii=False),
+         None if before is None else json.dumps(before, ensure_ascii=False),
+         None if after is None else json.dumps(after, ensure_ascii=False)))
+
+
+def _failed_row_id(conn: sqlite3.Connection, profile: str, pending_id: str) -> Optional[str]:
+    row = conn.execute("SELECT decision_id FROM memory_review_log WHERE profile = ? AND pending_id = ? "
+                       "AND verdict = 'failed' ORDER BY decided_at DESC LIMIT 1", (profile, pending_id)).fetchone()
+    return row[0] if row else None
+
+
+def _after_of(ops: List[Dict[str, Any]], sim: _Simulation, result: Dict[str, Any]) -> List[Optional[str]]:
+    """The entry each op produced, preferring what Hermes reports for a patch (it is what was written)."""
+    produced = result.get("patched_entries_after")
+    produced = produced if isinstance(produced, dict) else {}
+    after: List[Optional[str]] = []
+    for index, (op, (_before, modelled)) in enumerate(zip(ops, sim.per_op), 1):
+        text = modelled
+        if op["action"] == "patch":
+            reported = produced.get(index, produced.get(str(index)))
+            if reported is None and len(ops) == 1:
+                reported = result.get("patched_entry_after")
+            if isinstance(reported, str):
+                text = reported
+        after.append(text)
+    return after
+
+
+# -- sweep ------------------------------------------------------------------------------------------------------------
+def _clean_limit(limit: Any) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
+        raise ValueError(f"limit must be a whole number from 1 to {MAX_LIMIT}.")
+    return limit
+
+
+def sweep(profile: str, *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
+          judge: Optional[Judge] = None) -> Dict[str, Any]:
+    """Decide up to ``limit`` staged memory records of one profile, oldest first.
+
+    ``limit`` counts records that were applied or rejected. A record that stays pending (held for the judge, unreadable,
+    or an apply Hermes refused) is listed in ``held`` but never uses up the limit, so it cannot keep the records behind
+    it waiting, and ``remaining`` (the records not looked at) reaches 0 even while some stay pending. The judge is called
+    at most ``limit`` times per sweep; a record that would need it after that is held without a call.
+    ``dry_run`` decides without applying, rejecting, logging or claiming anything.
+    Raises BadProfile, Busy or Unavailable; returns ``{"enabled": False}`` when the kill switch is on.
+    """
+    if not enabled():
+        return {"enabled": False}
+    limit = _clean_limit(limit)
+    name = normalize_profile(profile)
+    hermes = _hermes()
+    home = _profile_home(hermes, name)
+    claimed_at = None if dry_run else _claim(name)
+    try:
+        token = hermes.set_override(home)  # pending/ and memories/ now mean this profile's, for this call only
+        try:
+            return _sweep_profile(hermes, name, limit, bool(dry_run), judge if judge is not None else default_judge)
+        finally:
+            hermes.reset_override(token)
+    finally:
+        if not dry_run:
+            _unclaim(name, claimed_at)
+
+
+def _sweep_profile(hermes: SimpleNamespace, profile: str, limit: int, dry_run: bool, judge: Judge) -> Dict[str, Any]:
+    wa = hermes.wa
+    records = wa.list_pending(wa.MEMORY)
+    decided: List[Dict[str, Any]] = []
+    held: List[Dict[str, Any]] = []
+    virtual: Dict[str, List[str]] = {}  # dry run only: what each target would hold after the verdicts so far
+    judge_budget = [limit]
+    progress = 0
+    examined = 0
+    for record in records:
+        if progress >= limit:
+            break
+        examined += 1
+        pending_id = record.get("id")
+        if not isinstance(pending_id, str) or not _PENDING_ID_RE.fullmatch(pending_id):
+            held.append({"pending_id": str(pending_id)[:64], "reason": "unusable record id"})
+            continue
+        fresh = wa.get_pending(wa.MEMORY, pending_id)  # a person may have approved or rejected it meanwhile
+        if fresh is None:
+            continue
+        try:
+            outcome = _handle(hermes, profile, pending_id, fresh, dry_run, judge, virtual, judge_budget)
+        except sqlite3.Error as exc:
+            held.append({"pending_id": pending_id, "reason": _short(f"the review log could not be written: {exc}")})
+            break  # the log is the safety net: with no log, nothing more is applied or dropped
+        if outcome is None:
+            continue
+        kind, item = outcome
+        if kind == "held":
+            held.append(item)
+        else:
+            decided.append(item)
+            if item["verdict"] in ("applied", "rejected"):
+                progress += 1
+    return {"enabled": True, "profile": profile, "dry_run": dry_run, "decided": decided, "held": held,
+            "remaining": max(0, len(records) - examined)}
+
+
+def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict[str, Any], dry_run: bool,
+            judge: Judge, virtual: Dict[str, List[str]],
+            judge_budget: List[int]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    held = lambda reason: ("held", {"pending_id": pending_id, "reason": reason})  # noqa: E731
+    try:
+        target, ops, payload = _ops_of(record)
+    except _Unreadable as exc:
+        return held(_short(f"unreadable record: {exc}"))
+    if record.get("origin") != _ORIGIN:
+        return held("staged by a person's own session; left for them to review")
+    if dry_run and target in virtual:
+        entries = virtual[target]
+    else:
+        store = hermes.mt.load_on_disk_store()
+        entries = list(store.memory_entries if target == "memory" else store.user_entries)
+        if dry_run:
+            virtual[target] = entries
+    legacy_or_rule = _decide_by_rules(hermes, entries, ops)
+    if legacy_or_rule is not None:
+        verdict, rule, reason = legacy_or_rule
+    else:
+        if judge_budget[0] <= 0:
+            return held("judge call budget of this sweep used; retried on the next sweep")
+        judge_budget[0] -= 1
+        verdict, reason = _judge_verdict(judge, record, entries)
+        rule = "judge"
+        if verdict == "held":
+            return held(reason)
+    created_at = record.get("created_at")
+    item = {"decision_id": None, "pending_id": pending_id, "verdict": "applied" if verdict == "apply" else "rejected",
+            "rule": rule, "reason": reason}
+    if dry_run:
+        if verdict == "apply":
+            virtual[target] = _Simulation(entries, ops).working
+        return ("decided", item)
+
+    decision_id = uuid.uuid4().hex
+    item["decision_id"] = decision_id
+    if verdict == "reject":
+        with _connection() as conn:  # logged first: a drop is never silent and keeps the full payload
+            _write_row(conn, decision_id, profile=profile, pending_id=pending_id, target=target, created_at=created_at,
+                       verdict="rejected", rule=rule, reason=reason, payload=payload, before=None, after=None)
+        return _discard(hermes, pending_id, item)
+
+    sim = _Simulation(entries, ops)
+    before = [before_text for before_text, _after in sim.per_op]
+    with _connection() as conn:
+        decision_id = _failed_row_id(conn, profile, pending_id) or decision_id  # a retried failure reuses its row
+        item["decision_id"] = decision_id
+        _write_row(conn, decision_id, profile=profile, pending_id=pending_id, target=target, created_at=created_at,
+                   verdict="failed", rule=rule, reason="apply started; no result recorded", payload=payload,
+                   before=before, after=None)
+    try:
+        result = hermes.mt.apply_memory_pending(payload, hermes.mt.load_on_disk_store())
+        error = None if isinstance(result, dict) and result.get("success") else (
+            (result or {}).get("error") if isinstance(result, dict) else None) or "Hermes did not apply it"
+    except Exception as exc:  # noqa: BLE001 - whatever Hermes raised, the record stays pending
+        result, error = {}, f"{type(exc).__name__}: {exc}"
+    if error is not None:
+        with _connection() as conn:
+            _write_row(conn, decision_id, profile=profile, pending_id=pending_id, target=target, created_at=created_at,
+                       verdict="failed", rule=rule, reason=str(error), payload=payload, before=before, after=None)
+        item.update(verdict="failed", reason=_short(error))
+        return ("decided", item)
+    with _connection() as conn:
+        _write_row(conn, decision_id, profile=profile, pending_id=pending_id, target=target, created_at=created_at,
+                   verdict="applied", rule=rule, reason=reason, payload=payload, before=before,
+                   after=_after_of(ops, sim, result))
+    return _discard(hermes, pending_id, item)
+
+
+def _discard(hermes: SimpleNamespace, pending_id: str, item: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """Drop the staged record. One that cannot be removed is reported as held: the next sweep meets it again (an applied
+    one then reads as stale and is rejected, never applied twice)."""
+    wa = hermes.wa
+    wa.discard_pending(wa.MEMORY, pending_id)
+    if wa.get_pending(wa.MEMORY, pending_id) is not None:
+        return ("held", {"pending_id": pending_id, "reason": f"{item['verdict']}, but the staged record could not be removed"})
+    return ("decided", item)
+
+
+# -- undo -------------------------------------------------------------------------------------------------------------
+def _refusal(message: str, before: Optional[List[Optional[str]]] = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"ok": False, "error": message}
+    if before is not None:
+        out["before"] = [text for text in before if text]  # the old text, so a person can still use it by hand
+    return out
+
+
+def undo(decision_id: str) -> Dict[str, Any]:
+    """Undo one applied decision with one atomic Hermes batch built in reverse op order.
+
+    ``{"ok": True}`` or ``{"ok": False, "error": ..., "before": [old text]}``; ``{"enabled": False}`` under the kill
+    switch. Refuses (and changes nothing) when the row is not an applied one, was undone already, or when memory has
+    changed since: an entry the apply produced is gone. Raises Unavailable; a malformed id raises ValueError.
+    """
+    if not enabled():
+        return {"enabled": False}
+    if not isinstance(decision_id, str) or not _DECISION_ID_RE.fullmatch(decision_id):
+        raise ValueError("decision_id must be 32 lowercase hex characters.")
+    with _connection() as conn:
+        row = conn.execute("SELECT * FROM memory_review_log WHERE decision_id = ?", (decision_id,)).fetchone()
+    if row is None:
+        return _refusal("unknown decision")
+    try:
+        before = json.loads(row["before_json"]) if row["before_json"] else []
+        after = json.loads(row["after_json"]) if row["after_json"] else []
+        target, ops, _payload = _ops_of({"payload": json.loads(row["payload_json"])})
+    except (ValueError, _Unreadable):
+        return _refusal("the log row is damaged; nothing was undone")
+    if row["verdict"] != "applied":
+        return _refusal(f"only an applied change can be undone; this one was {row['verdict']}")
+    if row["undone_at"] is not None:
+        return _refusal("already undone", before)
+    if len(before) != len(ops) or len(after) != len(ops):
+        return _refusal("the log row is incomplete; nothing was undone", before)
+    undo_ops: List[Dict[str, Any]] = []
+    for index in reversed(range(len(ops))):
+        act, old, new = ops[index]["action"], before[index], after[index]
+        if act in ("patch", "replace"):
+            if not isinstance(old, str) or not isinstance(new, str):
+                return _refusal("the log row is incomplete; nothing was undone", before)
+            undo_ops.append({"action": "replace", "old_text": new, "content": old, "matched_entry": new})
+        elif act == "remove":
+            if not isinstance(old, str):
+                return _refusal("the log row is incomplete; nothing was undone", before)
+            undo_ops.append({"action": "add", "content": old})
+        elif isinstance(new, str):  # an add that really added an entry; one Hermes skipped has nothing to take back
+            undo_ops.append({"action": "remove", "old_text": new, "matched_entry": new})
+    if not undo_ops:
+        return _refusal("this change added nothing, so there is nothing to undo", before)
+    name = row["profile"]
+    hermes = _hermes()
+    try:
+        home = _profile_home(hermes, normalize_profile(name))
+    except BadProfile:
+        return _refusal("the profile no longer exists; nothing was undone", before)
+    token = hermes.set_override(home)
+    try:
+        store = hermes.mt.load_on_disk_store()
+        entries = list(store.memory_entries if target == "memory" else store.user_entries)
+        if _Simulation(entries, undo_ops).stale is not None:
+            return _refusal("memory changed since; nothing was undone", before)
+        try:
+            result = hermes.mt.apply_memory_pending({"action": "batch", "target": target, "operations": undo_ops}, store)
+        except Exception as exc:  # noqa: BLE001
+            return _refusal(f"{type(exc).__name__}: {exc}", before)
+    finally:
+        hermes.reset_override(token)
+    if not isinstance(result, dict) or not result.get("success"):
+        return _refusal(str((result or {}).get("error") if isinstance(result, dict) else None) or "Hermes did not undo it",
+                        before)
+    with _connection() as conn:
+        conn.execute("UPDATE memory_review_log SET undone_at = ? WHERE decision_id = ? AND undone_at IS NULL",
+                     (time.time(), decision_id))
+    return {"ok": True}
+
+
+# -- reading the log --------------------------------------------------------------------------------------------------
+def log(profile: str, since: Any = None) -> List[Dict[str, Any]]:
+    """Decisions of one profile made at or after ``since`` (epoch seconds), oldest first, without the payload."""
+    name = normalize_profile(profile)
+    if since is None:
+        since = 0
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or since < 0:
+        raise ValueError("since must be a number of seconds since the epoch.")
+    with _connection() as conn:
+        rows = conn.execute("SELECT * FROM memory_review_log WHERE profile = ? AND decided_at >= ? "
+                            "ORDER BY decided_at ASC, rowid ASC", (name, float(since))).fetchall()
+    out = []
+    for row in rows:
+        out.append({
+            "decision_id": row["decision_id"], "profile": row["profile"], "pending_id": row["pending_id"],
+            "target": row["target"], "created_at": row["created_at"], "decided_at": row["decided_at"],
+            "verdict": row["verdict"], "rule": row["rule"], "reason": row["reason"],
+            "before": json.loads(row["before_json"]) if row["before_json"] else None,
+            "after": json.loads(row["after_json"]) if row["after_json"] else None,
+            "undone_at": row["undone_at"], "undoable": row["verdict"] == "applied" and row["undone_at"] is None})
+    return out
+
+
+# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+_positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)

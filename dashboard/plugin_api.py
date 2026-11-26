@@ -17,6 +17,10 @@ Routes:
   /proxy/effective        -> GET the settings one bot would use, with their source
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
+  /memory-review/sweep    -> POST decide one profile's staged memory changes, at most 10 (?profile=&dry_run=; 409 busy, 400 bad profile) (v0.5)
+  /memory-review/log      -> GET what the sweep decided for a profile since a time (?profile=&since=<epoch s>), without the payloads
+  /memory-review/undo/{decision_id} -> POST put an applied change back ({ok, error?, before?})
+  (every /memory-review route answers {"enabled": false} and writes nothing when POSITRONICK_MEMORY_REVIEW=off)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -42,9 +46,9 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.5.0"
 API_VERSION = 4
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review"]
 
 
 def _load_ticket_meta():
@@ -86,9 +90,23 @@ def _load_proxy_settings():
     return module
 
 
+def _load_memory_review():
+    """Load memory_review.py by path, reusing sys.modules (it reuses ticket_meta too)."""
+    name = "positronick_memory_review"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "memory_review.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
 pins = _load_pins()
 proxy_settings = _load_proxy_settings()
+memory_review = _load_memory_review()
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"
@@ -432,3 +450,55 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
     except ValueError as exc:
         return _meta_error(str(exc))
     return JSONResponse({"ok": True, "settings": settings})
+
+
+# -- memory review (v0.5) ----------------------------------------------------------------------------------------------
+_OFF_ANSWER = {"enabled": False}
+
+
+def _review_unavailable(exc: Exception) -> JSONResponse:
+    message = f"Memory review is not available here: {exc}"
+    return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=503)
+
+
+@router.post("/memory-review/sweep")
+def memory_review_sweep(profile: Optional[str] = None, dry_run: Optional[str] = None) -> JSONResponse:
+    if not memory_review.enabled():
+        return JSONResponse(_OFF_ANSWER)
+    if dry_run is not None and dry_run.strip().lower() not in ("0", "1", "true", "false", ""):
+        return _meta_error("dry_run must be 0, 1, true or false.")
+    try:
+        result = memory_review.sweep(profile or "", dry_run=(dry_run or "").strip().lower() in ("1", "true"))
+    except memory_review.BadProfile as exc:
+        return _meta_error(str(exc))
+    except memory_review.Busy:
+        return JSONResponse({"error": "busy", "detail": "A sweep of this profile is already running."}, status_code=409)
+    except memory_review.Unavailable as exc:
+        return _review_unavailable(exc)
+    return JSONResponse(result)
+
+
+@router.get("/memory-review/log")
+def memory_review_log(profile: Optional[str] = None, since: Optional[float] = None) -> JSONResponse:
+    if not memory_review.enabled():
+        return JSONResponse(_OFF_ANSWER)
+    try:
+        rows = memory_review.log(profile or "", since)
+    except ValueError as exc:  # includes BadProfile
+        return _meta_error(str(exc))
+    except memory_review.Unavailable as exc:
+        return _review_unavailable(exc)
+    return JSONResponse({"rows": rows})
+
+
+@router.post("/memory-review/undo/{decision_id}")
+def memory_review_undo(decision_id: str) -> JSONResponse:
+    if not memory_review.enabled():
+        return JSONResponse(_OFF_ANSWER)
+    try:
+        result = memory_review.undo(decision_id)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    except memory_review.Unavailable as exc:
+        return _review_unavailable(exc)
+    return JSONResponse(result)

@@ -2,7 +2,7 @@
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
 ``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
-``proxy_settings.py``), so either module can open a database the other created.
+``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -33,9 +33,9 @@ from typing import Any, Dict, Iterable, List, Optional
 
 PLUGIN_NAME = "positronick"
 # One schema chain for the whole plugin database: v1 ticket_meta, v2 pins + pin_keep, v3 proxy
-# settings + runtime status. Every module opens through this one, so any of them can upgrade a
+# settings + runtime status, v4 memory-review log + claim. Every module opens through this one, so any of them can upgrade a
 # database another created. Additive only: CREATE ... IF NOT EXISTS keeps existing rows.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -108,6 +108,30 @@ CREATE TABLE IF NOT EXISTS proxy_runtime (
     started_at INTEGER NOT NULL,
     applied    TEXT    NOT NULL,
     skipped    TEXT    NOT NULL
+);
+-- v4: one row per decision of the memory-review sweep (applied / rejected / failed). before_json and after_json are JSON
+-- arrays with one entry text (or null) per operation of the staged record; payload_json is the whole staged payload, so
+-- nothing a reject drops is lost. undone_at is set once, by an undo.
+CREATE TABLE IF NOT EXISTS memory_review_log (
+    decision_id  TEXT PRIMARY KEY,
+    profile      TEXT    NOT NULL,
+    pending_id   TEXT    NOT NULL,
+    target       TEXT    NOT NULL,
+    created_at   REAL,
+    decided_at   REAL    NOT NULL,
+    verdict      TEXT    NOT NULL CHECK (verdict IN ('applied', 'rejected', 'failed')),
+    rule         TEXT,
+    reason       TEXT,
+    payload_json TEXT    NOT NULL,
+    before_json  TEXT,
+    after_json   TEXT,
+    undone_at    REAL
+);
+CREATE INDEX IF NOT EXISTS memory_review_log_profile ON memory_review_log (profile, decided_at);
+-- v4: single-flight per profile: a sweep holds its row while it runs (a stale one stops blocking after 15 minutes).
+CREATE TABLE IF NOT EXISTS memory_review_claim (
+    profile    TEXT PRIMARY KEY,
+    claimed_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """
