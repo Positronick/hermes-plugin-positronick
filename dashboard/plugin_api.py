@@ -17,9 +17,12 @@ Routes:
   /proxy/effective        -> GET the settings one bot would use, with their source
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
-  /memory-review/sweep    -> POST decide one profile's staged memory changes, at most 10 (?profile=&dry_run=; 409 busy, 400 bad profile) (v0.5)
-  /memory-review/log      -> GET what the sweep decided for a profile since a time (?profile=&since=<epoch s>), without the payloads
-  /memory-review/undo/{decision_id} -> POST put an applied change back ({ok, error?, before?})
+  /memory-review/sweep    -> POST decide the staged memory changes of the profile this route runs for, at most 10, and stop calling
+                             the judge after 40 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
+  /memory-review/log      -> GET what the sweep decided for that profile since a time (?profile=&since=<epoch s>), without the payloads
+  /memory-review/undo/{decision_id} -> POST put an applied change back ({ok, error?, before?}); a row of another profile is refused
+  (these routes serve only the profile they run in: ``profile`` defaults to the one this route runs for, and an explicit
+  profile that differs answers 400 {"error": "wrong_profile"}; Hermes forwards a bot's request to that bot's own plugin host)
   (every /memory-review route answers {"enabled": false} and writes nothing when POSITRONICK_MEMORY_REVIEW=off, read on each
   request from the dashboard's own environment, so to set it from outside, restart the dashboard; and
   {"enabled": false, "reason": "hermes internals changed"}, with no "memory_review" in the health features, when this
@@ -464,6 +467,11 @@ def _off_answer() -> Optional[JSONResponse]:
     return None if answer is None else JSONResponse(answer)
 
 
+def _wrong_profile(exc: Exception) -> JSONResponse:
+    # `ok: false` and `error` follow every other refusal; `error` is the code the app reads, `detail` the sentence.
+    return JSONResponse({"ok": False, "error": "wrong_profile", "detail": str(exc)}, status_code=400)
+
+
 def _review_unavailable(exc: Exception) -> JSONResponse:
     message = f"Memory review is not available here: {exc}"
     return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=503)
@@ -478,6 +486,8 @@ def memory_review_sweep(profile: Optional[str] = None, dry_run: Optional[str] = 
         return _meta_error("dry_run must be 0, 1, true or false.")
     try:
         result = memory_review.sweep(profile or "", dry_run=(dry_run or "").strip().lower() in ("1", "true"))
+    except memory_review.WrongProfile as exc:
+        return _wrong_profile(exc)
     except memory_review.BadProfile as exc:
         return _meta_error(str(exc))
     except memory_review.Busy:
@@ -494,6 +504,8 @@ def memory_review_log(profile: Optional[str] = None, since: Optional[float] = No
         return off
     try:
         rows = memory_review.log(profile or "", since)
+    except memory_review.WrongProfile as exc:
+        return _wrong_profile(exc)
     except ValueError as exc:  # includes BadProfile
         return _meta_error(str(exc))
     except memory_review.Unavailable as exc:

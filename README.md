@@ -249,6 +249,20 @@ judge APPLY changes memory. (v0.5 first shipped this as rule R3 `adds-only`; the
   for a bad profile), `GET /memory-review/log?profile=&since=<epoch s>` (rows without the payload),
   `POST /memory-review/undo/{decision_id}`. Nothing runs by itself: the app calls the sweep. `dry_run=1` decides, and
   writes, rejects and logs nothing.
+- **Each route serves only the profile it runs in.** Hermes runs a bot's plugin code in that bot's own plugin host
+  (a child process with that bot's home and secrets) and strips `?profile=` on the way. So `profile` is optional: empty
+  means the profile this process serves (`active_profile()`: `default` for the root home, `<name>` under `profiles/`),
+  and the sweep and the log answer **`400 {"ok": false, "error": "wrong_profile", "detail": …}`** for any other valid
+  name; `memory_review.sweep()` and `log()` raise `WrongProfile` for it, so the function itself never acts for another
+  bot with this process's secrets. An undo of a row that belongs to another profile answers
+  `200 {"ok": false, "error": "this change belongs to another bot; open it there", "before": […]}` and writes nothing.
+  A home that is not a named profile (Hermes calls it `custom`) cannot be reviewed (`503`). To review a bot, call the
+  routes through the dashboard with `?profile=<bot>`: Hermes forwards the request to that bot's host if the bot has
+  enabled the plugin, and answers `404` if it has not (see "Installing for your bots").
+- **Time budget.** One call stops asking the judge `CALL_TIME_BUDGET_SECS` (40 s) after it started, because Hermes's
+  plugin host answers `504` after 60 s. The records it did not get to stay pending with the reason `time budget of this
+  call used; retried on the next call`, and `remaining` counts them, so a caller that loops on `remaining` asks again.
+  Rules (R0-R2) cost no judge call and are still decided after the budget.
 - **Kill switch.** `POSITRONICK_MEMORY_REVIEW=off` (also `0`, `false`, `no`) in the dashboard's environment makes every
   route answer `{"enabled": false}` and write nothing. The variable is read on every request, not once at import, but only
   from the environment of the running dashboard process: to set or remove it from outside (a launchd plist, a shell), restart the dashboard.
@@ -264,6 +278,54 @@ judge APPLY changes memory. (v0.5 first shipped this as rule R3 `adds-only`; the
   GET only, anonymous (no cookies, no credentials, `trust_env=False`), no redirects, 8 s timeout, size cap, 5-minute cache,
   last good copy (up to 24 h) served as `stale` when positronick.com is down.
 - Never reads your config, `.env`, sessions or any other plugin's data. Runs in-process like every Hermes plugin (not sandboxed).
+
+## Installing for your bots
+Hermes loads a user plugin for a bot (a profile other than the one the dashboard was launched with) only when **that
+bot** has enabled it (`plugins.enabled` in the bot's `config.yaml`), and runs the plugin's routes in that bot's own
+plugin host. So the memory review needs the plugin installed, and then enabled for each bot:
+
+```sh
+hermes plugins install <git-url-or-owner/repo> --ref <40-hex commit> --force   # once, into the root home
+hermes -p <bot> plugins enable positronick                                     # per bot: see the note below
+```
+(Use the dev home for a rehearsal: start each command with `HERMES_HOME=$HOME/hermes-dev-data`. Then restart the
+dashboard, which mounts the routes at start.)
+
+**Check before you rely on the second command.** Seen on the dev Hermes (fork `906ba1fd3f`; the same lines are in stock
+`70ec8a411cc`, read, not run): with the plugin installed at root only, `hermes -p <bot> plugins enable positronick`
+answers `No plugin named 'positronick'`, because `plugins enable` looks only in that bot's own `plugins/` folder
+(`hermes_cli/plugins_cmd.py`, `_plugins_dir`). The dashboard does find the root copy for a bot (`web_server_plugin_profiles.py`,
+`_scan_profile_plugins`), so there are two ways to give a bot its consent:
+- **A copy in the bot's own home, enabled by Hermes:**
+  `hermes -p <bot> plugins install <git-url-or-owner/repo> --ref <40-hex commit> --force --enable`. This is the form tried on
+  a dev profile: it wrote `positronick` to that bot's `plugins.enabled`, and its route answered 200. It is one copy per bot
+  (the bot's copy wins over the root one), and every update has to be repeated for each copy.
+- **No copy, only the consent:** `positronick` under `plugins.enabled` in the bot's `config.yaml`, written by hand or by
+  whatever tool Hermes provides for config. Tried on a dev profile with the root install only: its route answered 200. This
+  skips the other thing `plugins enable` does (add the `positronick` toolset to the bot's saved `platform_toolsets`), and
+  whether the bot's own gateway then loads the tools and the prompt section from the root copy was not checked.
+
+- **A bot that has not enabled it is not reviewed.** `/api/plugins/positronick/…?profile=<bot>` answers `404` for it,
+  the same as "plugin not installed". The root profile (`default`) does not need this step.
+- **Enabling the plugin in a bot turns on all of it there, not only the review:**
+  - the three agent tools `ticket_meta_get`, `ticket_meta_set` and `pins_list` (`__init__.py`, `register`);
+  - the plugin's short system-prompt section, for sessions started afterwards;
+  - the proxy runtime (v0.4): the four wrappers of Hermes functions that honour a loopback Anthropic proxy, applied in
+    that bot's Hermes processes (`POSITRONICK_PROXY=off` in the environment skips them).
+  - `plugins enable` (and `plugins install --enable`) also adds the `positronick` toolset to that bot's saved
+    `platform_toolsets` (Hermes does this, `hermes_cli/plugins_cmd.py`, `_toggle_plugin_toolset`).
+- **Turn it off for a bot:** `hermes -p <bot> plugins disable positronick`. It removes the name from that bot's
+  `plugins.enabled` and the toolset from its `platform_toolsets`; a running gateway keeps the plugin's handlers until it
+  is restarted, so restart that bot's gateway for it to take full effect. Stored data (`plugin-data/positronick/data.db`)
+  stays.
+- **Kill switch for the review alone:** `POSITRONICK_MEMORY_REVIEW=off` (also `0`, `false`, `no`) in the dashboard's
+  environment makes every `/memory-review` route answer `{"enabled": false}`. It is read on every request but only
+  from the environment of the running process, so to set it from outside (a launchd plist, a shell) **restart the
+  dashboard**. Not checked: whether a bot's plugin host (a child process Hermes starts with its own environment for that
+  bot) sees the dashboard's variable; the surest way to stop one bot's review is `plugins disable` for that bot. The
+  switch leaves the tools, the prompt section and the proxy runtime on.
+- Whether to enable it per bot is a decision for whoever runs the installation; this plugin does not enable anything by
+  itself, and the app never writes a bot's config.
 
 ## Install / undo (dev home shown; use the real one only with explicit OK)
 ```sh

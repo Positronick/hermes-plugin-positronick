@@ -18,7 +18,8 @@ import tempfile
 import threading
 import types
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
+from unittest import mock
 
 # register() applies the proxy runtime to the real Hermes modules of this process: these tests are about the review only.
 os.environ.setdefault("POSITRONICK_PROXY", "off")
@@ -47,6 +48,8 @@ def load_api():
     return load_module("positronick_plugin_api", ROOT / "dashboard" / "plugin_api.py")
 
 
+import hermes_cli.profiles as hermes_profiles  # noqa: E402
+
 # Imported at module load, not skipped: a missing Hermes must show as an error, never as a quiet pass.
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override  # noqa: E402
 from tools import memory_tool as mt  # noqa: E402
@@ -74,6 +77,12 @@ class ReviewCase(unittest.TestCase):
         os.environ["HERMES_HOME"] = self.root
         for key in self.ENV_KEYS[1:]:
             os.environ.pop(key, None)
+        # R1: the review serves only the profile its process runs in. Hermes names that profile from HERMES_HOME; the
+        # fixtures keep every home under one temp root, so the name is set here (``serving`` changes it for a block).
+        self.active = "bot"
+        patcher = mock.patch.object(hermes_profiles, "get_active_profile_name", lambda: self.active)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.mr = load_review()
         self.meta = sys.modules["positronick_ticket_meta"]
         self.api = load_api()
@@ -96,6 +105,15 @@ class ReviewCase(unittest.TestCase):
         sys.modules["agent.auxiliary_client"] = blocked
         self.addCleanup(lambda: sys.modules.pop("agent.auxiliary_client", None) if saved_aux == "absent"
                         else sys.modules.__setitem__("agent.auxiliary_client", saved_aux))
+
+    @contextmanager
+    def serving(self, profile):
+        """Act as the plugin host of ``profile`` for a block."""
+        before, self.active = self.active, profile
+        try:
+            yield
+        finally:
+            self.active = before
 
     def _cleanup(self):
         for key, value in self._saved.items():
@@ -577,7 +595,8 @@ class SweepTest(ReviewCase):
             self.assertEqual(response.json()["error"], "busy")
             # another profile is not blocked
             self.home("other")
-            self.assertEqual(self.mr.sweep("other")["decided"], [])
+            with self.serving("other"):
+                self.assertEqual(self.mr.sweep("other")["decided"], [])
         finally:
             release.set()
             worker.join(10)
@@ -601,16 +620,20 @@ class SweepTest(ReviewCase):
 
     def test_13_a_bad_profile_gives_400(self):
         self.home("x")
-        for bad in ("../x", "..", "a/b", "x/../x", "BAD NAME", "-x", "", "x" * 65, "nosuchprofile"):
-            response = self.http.post(f"{self.base}/sweep", params={"profile": bad})
-            self.assertEqual(response.status_code, 400, bad)
-            self.assertFalse(response.json()["ok"])
-            with self.assertRaises(self.mr.BadProfile):
-                self.mr.sweep(bad)
-        self.assertEqual(self.http.post(f"{self.base}/sweep").status_code, 400, "profile is required")
-        self.assertEqual(self.http.get(f"{self.base}/log", params={"profile": "../x"}).status_code, 400)
-        self.assertEqual(self.http.post(f"{self.base}/sweep", params={"profile": "x", "dry_run": "maybe"}).status_code, 400)
-        self.assertEqual(self.http.post(f"{self.base}/sweep", params={"profile": "x"}).status_code, 200)
+        with self.serving("x"):
+            for bad in ("../x", "..", "a/b", "x/../x", "BAD NAME", "-x", "x" * 65):
+                response = self.http.post(f"{self.base}/sweep", params={"profile": bad})
+                self.assertEqual(response.status_code, 400, bad)
+                self.assertFalse(response.json()["ok"])
+                self.assertNotEqual(response.json()["error"], "wrong_profile", "a malformed name is not a valid other bot")
+                with self.assertRaises(self.mr.BadProfile):
+                    self.mr.sweep(bad)
+            self.assertEqual(self.http.get(f"{self.base}/log", params={"profile": "../x"}).status_code, 400)
+            self.assertEqual(self.http.post(f"{self.base}/sweep", params={"profile": "x", "dry_run": "maybe"}).status_code, 400)
+            self.assertEqual(self.http.post(f"{self.base}/sweep", params={"profile": "x"}).status_code, 200)
+            self.assertEqual(self.http.post(f"{self.base}/sweep").status_code, 200, "an empty profile is the active one (R1)")
+        with self.serving("nosuchprofile"):  # the active profile has no home directory: nothing can be reviewed
+            self.assertEqual(self.http.post(f"{self.base}/sweep", params={"profile": "nosuchprofile"}).status_code, 400)
         self.assertFalse((pathlib.Path(self.root) / "profiles" / "nosuchprofile").exists(), "a bad name creates nothing")
 
     def test_14_the_kill_switch(self):
@@ -667,7 +690,8 @@ class SweepTest(ReviewCase):
         self.assertEqual(self.entries("bot"), ["Lives in Rome", "Likes strong tea in the morning"])
         self.assertEqual({row["profile"] for row in self.rows()}, {"bot"})
         # the root home is its own profile, "default"
-        self.assertEqual(len(self.mr.sweep("default", judge=self.apply_judge)["decided"]), 2)
+        with self.serving("default"):
+            self.assertEqual(len(self.mr.sweep("default", judge=self.apply_judge)["decided"]), 2)
         self.assertEqual(self.pending_ids("default"), [])
         self.assertEqual(snapshot(self.home("other")), other_before)
 
@@ -698,7 +722,8 @@ class LogAndRoutesTest(ReviewCase):
         self.stage(self.patch_payload("Likes tea", "Likes strong tea"))
         self.stage(self.remove_payload("Lives in Rome"), profile="other", pin=False)
         self.mr.sweep("bot", judge=self.apply_judge)
-        self.mr.sweep("other")
+        with self.serving("other"):
+            self.mr.sweep("other")
         rows = self.http.get(f"{self.base}/log", params={"profile": "bot", "since": 0}).json()["rows"]
         self.assertEqual(sorted(r["rule"] for r in rows), ["judge", "legacy"])
         self.assertTrue(all("payload_json" not in r and "payload" not in r for r in rows))

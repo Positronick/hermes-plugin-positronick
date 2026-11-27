@@ -27,6 +27,11 @@ file lock). This module never edits a memory file, never edits config and never 
 Hermes cannot carry out leaves the record pending. Every apply and every reject is logged first, in the plugin database
 (``memory_review_log``, schema v4); an applied row can be undone once (``undo``) with one atomic Hermes batch.
 
+A process reviews the profile it serves and no other (R1). Hermes runs a bot's plugin code in that bot's own plugin host and
+strips ``?profile=``, so an empty ``profile`` means ``active_profile()``; ``sweep`` and ``log`` raise ``WrongProfile`` for any
+other name, and ``undo`` refuses a row of another profile: this process's secrets are never used for another bot. One call
+stops calling the judge ``CALL_TIME_BUDGET_SECS`` after it started (the plugin host answers 504 at 60 s) and holds the rest.
+
 Pure stdlib; Hermes is imported lazily (it is only importable inside a Hermes process). Loaded by file path, like the
 other helpers. ``POSITRONICK_MEMORY_REVIEW=off`` makes ``sweep`` / ``undo`` do nothing and write nothing. It is read on every call, but
 only the environment of the running process is read: to set it from outside, restart the dashboard.
@@ -59,6 +64,8 @@ MAX_LIMIT = 100
 CLAIM_STALE_SECONDS = 15 * 60  # a sweep that died without releasing its claim stops blocking after this long
 MAX_REASON = 300
 HOLD_REASON = "memory full: waiting for room"
+CALL_TIME_BUDGET_SECS = 40  # a sweep stops calling the judge this long after it started: Hermes's plugin host answers 504 at 60 s
+TIME_BUDGET_REASON = "time budget of this call used; retried on the next call"
 _OVER_BUDGET = "over_budget"  # Hermes's tools.memory_tool_store.FAILURE_CLASS value for a result over the char limit
 
 _REQUIRED_SCHEMA = 5  # memory_review_log and memory_review_claim arrived in schema v4, memory_review_log.hold_hash in v5
@@ -92,6 +99,11 @@ ticket_meta = _load_ticket_meta()
 
 class BadProfile(ValueError):
     """The profile name is not one Hermes accepts, or has no home directory. The route answers 400."""
+
+
+class WrongProfile(BadProfile):
+    """A valid profile that is not the one this process serves. A route answers 400 ``wrong_profile``: a bot's own plugin
+    host may act for that bot only, never for another one (Hermes's per-profile plugin host, PLG-3)."""
 
 
 class Busy(Exception):
@@ -165,6 +177,33 @@ def normalize_profile(profile: Any) -> str:
     if name != "default" and not _PROFILE_RE.fullmatch(name):
         raise BadProfile("profile must be a Hermes profile name: lowercase letters, digits, '-' or '_', "
                          "1-64 characters, starting with a letter or digit.")
+    return name
+
+
+def active_profile() -> str:
+    """The profile this process serves: ``default`` for the root home, ``<name>`` for ``profiles/<name>``.
+
+    Hermes's own answer (``get_active_profile_name``, from ``HERMES_HOME``). In a bot's plugin host that is the bot. A home
+    that is not a named profile (Hermes says ``custom``) is Unavailable: nothing can be reviewed there."""
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        name = get_active_profile_name()
+    except Exception as exc:  # noqa: BLE001 - not a Hermes process, or this Hermes lacks it: cannot tell, so cannot review
+        raise Unavailable(f"the active profile could not be read: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(name, str) or name == "custom" or not (name == "default" or _PROFILE_RE.fullmatch(name)):
+        raise Unavailable("this Hermes home is not a named profile")
+    return name
+
+
+def _own_profile(profile: Any) -> str:
+    """The profile a call is for. Empty means the active one; any other valid name raises WrongProfile (BadProfile if the
+    name itself is not valid)."""
+    active = active_profile()
+    if profile is None or (isinstance(profile, str) and not profile.strip()):
+        return active
+    name = normalize_profile(profile)
+    if name != active:
+        raise WrongProfile(f"this process serves profile {active!r} only; {name!r} is another bot's.")
     return name
 
 
@@ -570,7 +609,7 @@ def _clean_limit(limit: Any) -> int:
     return limit
 
 
-def sweep(profile: str, *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
+def sweep(profile: str = "", *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
           judge: Optional[Judge] = None) -> Dict[str, Any]:
     """Decide up to ``limit`` staged memory records of one profile, oldest first.
 
@@ -581,20 +620,24 @@ def sweep(profile: str, *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
     last apply Hermes refused for the memory budget is held without a call too (``memory full: waiting for room``)
     until its target's memory or char limit changes.
     ``dry_run`` decides without applying, rejecting, logging or claiming anything.
-    Raises BadProfile, Busy or Unavailable; returns ``{"enabled": False}`` when the kill switch is on (``disabled_answer``).
+    ``profile`` is empty (the profile this process serves, ``active_profile()``) or that profile's name: any other raises
+    WrongProfile. The judge is not called once ``CALL_TIME_BUDGET_SECS`` have passed since the sweep started: those records
+    are held (``TIME_BUDGET_REASON``) and ``remaining`` counts them, so the caller asks again.
+    Raises BadProfile (WrongProfile too), Busy or Unavailable; returns ``{"enabled": False}`` when the kill switch is on (``disabled_answer``).
     """
     off = disabled_answer()
     if off is not None:
         return off
     limit = _clean_limit(limit)
-    name = normalize_profile(profile)
+    name = _own_profile(profile)
     hermes = _hermes()
     home = _profile_home(hermes, name)
     claimed_at = None if dry_run else _claim(name)
     try:
         token = hermes.set_override(home)  # pending/ and memories/ now mean this profile's, for this call only
         try:
-            return _sweep_profile(hermes, name, limit, bool(dry_run), judge if judge is not None else llm_judge)
+            return _sweep_profile(hermes, name, limit, bool(dry_run), judge if judge is not None else llm_judge,
+                                  _clock() + CALL_TIME_BUDGET_SECS)
         finally:
             hermes.reset_override(token)
     finally:
@@ -602,13 +645,19 @@ def sweep(profile: str, *, limit: int = DEFAULT_LIMIT, dry_run: bool = False,
             _unclaim(name, claimed_at)
 
 
-def _sweep_profile(hermes: SimpleNamespace, profile: str, limit: int, dry_run: bool, judge: Judge) -> Dict[str, Any]:
+def _clock() -> float:
+    return time.monotonic()
+
+
+def _sweep_profile(hermes: SimpleNamespace, profile: str, limit: int, dry_run: bool, judge: Judge,
+                   deadline: float) -> Dict[str, Any]:
     wa = hermes.wa
     records = wa.list_pending(wa.MEMORY)
     decided: List[Dict[str, Any]] = []
     held: List[Dict[str, Any]] = []
     virtual: Dict[str, List[str]] = {}  # dry run only: what each target would hold after the verdicts so far
     judge_budget = [limit]
+    time_held = 0  # held because the time budget ran out: they count as "remaining" so the caller asks again
     progress = 0
     examined = 0
     for record in records:
@@ -623,7 +672,7 @@ def _sweep_profile(hermes: SimpleNamespace, profile: str, limit: int, dry_run: b
         if fresh is None:
             continue
         try:
-            outcome = _handle(hermes, profile, pending_id, fresh, dry_run, judge, virtual, judge_budget)
+            outcome = _handle(hermes, profile, pending_id, fresh, dry_run, judge, virtual, judge_budget, deadline)
         except sqlite3.Error as exc:
             held.append({"pending_id": pending_id, "reason": _short(f"the review log could not be written: {exc}")})
             break  # the log is the safety net: with no log, nothing more is applied or dropped
@@ -635,12 +684,14 @@ def _sweep_profile(hermes: SimpleNamespace, profile: str, limit: int, dry_run: b
         kind, item = outcome
         if kind == "held":
             held.append(item)
+            if item["reason"] == TIME_BUDGET_REASON:
+                time_held += 1
         else:
             decided.append(item)
             if item["verdict"] in ("applied", "rejected"):
                 progress += 1
     return {"enabled": True, "profile": profile, "dry_run": dry_run, "decided": decided, "held": held,
-            "remaining": max(0, len(records) - examined)}
+            "remaining": max(0, len(records) - examined) + time_held}
 
 
 def _file_readable(hermes: SimpleNamespace, target: str) -> bool:
@@ -654,7 +705,7 @@ def _file_readable(hermes: SimpleNamespace, target: str) -> bool:
 
 def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict[str, Any], dry_run: bool,
             judge: Judge, virtual: Dict[str, List[str]],
-            judge_budget: List[int]) -> Optional[Tuple[str, Dict[str, Any]]]:
+            judge_budget: List[int], deadline: float) -> Optional[Tuple[str, Dict[str, Any]]]:
     held = lambda reason: ("held", {"pending_id": pending_id, "reason": reason})  # noqa: E731
     try:
         target, ops, payload = _ops_of(record)
@@ -679,6 +730,8 @@ def _handle(hermes: SimpleNamespace, profile: str, pending_id: str, record: Dict
     if legacy_or_rule is not None:
         verdict, rule, reason = legacy_or_rule
     else:
+        if _clock() >= deadline:
+            return held(TIME_BUDGET_REASON)
         if judge_budget[0] <= 0:
             return held("judge call budget of this sweep used; retried on the next sweep")
         judge_budget[0] -= 1
@@ -766,7 +819,8 @@ def undo(decision_id: str) -> Dict[str, Any]:
 
     ``{"ok": True}`` or ``{"ok": False, "error": ..., "before": [old text]}``; ``{"enabled": False}`` under the kill
     switch (with a ``reason`` when Hermes's internals changed). Refuses (and changes nothing) when the row is not an applied one, was undone already, or when memory has
-    changed since: an entry the apply produced is gone. Raises Unavailable; a malformed id raises ValueError.
+    changed since: an entry the apply produced is gone, or when the row belongs to another profile than the one this
+    process serves (``active_profile()``). Raises Unavailable; a malformed id raises ValueError.
     """
     off = disabled_answer()
     if off is not None:
@@ -783,6 +837,8 @@ def undo(decision_id: str) -> Dict[str, Any]:
         target, ops, _payload = _ops_of({"payload": json.loads(row["payload_json"])})
     except (ValueError, _Unreadable):
         return _refusal("the log row is damaged; nothing was undone")
+    if row["profile"] != active_profile():  # this process acts for its own profile only; nothing is written
+        return _refusal("this change belongs to another bot; open it there", before)
     if row["verdict"] != "applied":
         return _refusal(f"only an applied change can be undone; this one was {row['verdict']}")
     if row["undone_at"] is not None:
@@ -832,9 +888,11 @@ def undo(decision_id: str) -> Dict[str, Any]:
 
 
 # -- reading the log --------------------------------------------------------------------------------------------------
-def log(profile: str, since: Any = None) -> List[Dict[str, Any]]:
-    """Decisions of one profile made at or after ``since`` (epoch seconds), oldest first, without the payload."""
-    name = normalize_profile(profile)
+def log(profile: str = "", since: Any = None) -> List[Dict[str, Any]]:
+    """Decisions of one profile made at or after ``since`` (epoch seconds), oldest first, without the payload.
+
+    ``profile`` is empty (the profile this process serves) or that profile's name; any other raises WrongProfile."""
+    name = _own_profile(profile)
     if since is None:
         since = 0
     if isinstance(since, bool) or not isinstance(since, (int, float)) or since < 0:
