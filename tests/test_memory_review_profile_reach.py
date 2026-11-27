@@ -1,4 +1,4 @@
-"""R1: the memory-review routes serve only the profile they run in, and a call stops calling the judge after 40 s.
+"""R1: the memory-review routes serve only the profile they run in, and a call stops calling the judge after 25 s.
 
 Hermes runs a bot's plugin code in that bot's own plugin host (PLG-3) and strips ``?profile=`` on the way, so the plugin
 must name its profile itself: an empty ``profile`` is the active one, any other valid name is ``WrongProfile`` (the route
@@ -194,8 +194,8 @@ class TimeBudgetTest(ProfileReachCase):
             return (verdict, "stub")
         return judge
 
-    def test_5_the_budget_is_40_seconds(self):
-        self.assertEqual(self.mr.CALL_TIME_BUDGET_SECS, 40)
+    def test_5_the_budget_is_25_seconds(self):
+        self.assertEqual(self.mr.CALL_TIME_BUDGET_SECS, 25)
 
     def test_6_past_the_budget_the_records_are_held_and_counted_in_remaining(self):
         ids = [self.stage_tea("bot")["id"] for _ in range(4)]
@@ -218,8 +218,27 @@ class TimeBudgetTest(ProfileReachCase):
     def test_6b_inside_the_budget_nothing_is_held(self):
         for _ in range(3):
             self.stage_tea("bot")
-        result = self.mr.sweep("", judge=self.slow_judge(13))  # 3 x 13 s: the third call starts at 26 s
+        result = self.mr.sweep("", judge=self.slow_judge(8))  # 3 x 8 s: the third call starts at 16 s
         self.assertEqual((len(result["decided"]), result["held"], result["remaining"]), (3, [], 0))
+
+    def test_6g_a_judge_call_that_would_start_after_25_seconds_is_not_made(self):
+        for _ in range(3):
+            self.stage_tea("bot")
+        calls = []
+
+        def judge(record, entries):
+            calls.append(record["id"])
+            self.now += 26  # the first call ends at 26 s: past the budget
+            return ("reject", "stub")
+        result = self.mr.sweep("", judge=judge)
+        self.assertEqual(len(calls), 1, "no second judge call after the budget")
+        self.assertEqual((len(result["decided"]), len(result["held"]), result["remaining"]), (1, 2, 2))
+
+    def test_6h_a_judge_call_that_starts_just_inside_the_budget_is_made(self):
+        for _ in range(2):
+            self.stage_tea("bot")
+        result = self.mr.sweep("", judge=self.slow_judge(24))  # the second call starts at 24 s
+        self.assertEqual((len(result["decided"]), result["held"]), (2, []))
 
     def test_6c_the_budget_runs_from_the_start_of_the_call_not_from_module_load(self):
         self.now = 5_000_000.0

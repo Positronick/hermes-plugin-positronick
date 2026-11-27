@@ -64,7 +64,9 @@ MAX_LIMIT = 100
 CLAIM_STALE_SECONDS = 15 * 60  # a sweep that died without releasing its claim stops blocking after this long
 MAX_REASON = 300
 HOLD_REASON = "memory full: waiting for room"
-CALL_TIME_BUDGET_SECS = 40  # a sweep stops calling the judge this long after it started: Hermes's plugin host answers 504 at 60 s
+# A sweep stops calling the judge this long after it started. 25 = 60 (the plugin host answers 504 at 60 s) - 30 (the longest a
+# judge call can run: Hermes's aux `approval` timeout) - 5 (margin), so a call that starts at the deadline still ends in time.
+CALL_TIME_BUDGET_SECS = 25
 TIME_BUDGET_REASON = "time budget of this call used; retried on the next call"
 _OVER_BUDGET = "over_budget"  # Hermes's tools.memory_tool_store.FAILURE_CLASS value for a result over the char limit
 

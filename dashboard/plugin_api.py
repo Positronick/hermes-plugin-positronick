@@ -18,7 +18,7 @@ Routes:
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
   /memory-review/sweep    -> POST decide the staged memory changes of the profile this route runs for, at most 10, and stop calling
-                             the judge after 40 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
+                             the judge after 25 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
   /memory-review/log      -> GET what the sweep decided for that profile since a time (?profile=&since=<epoch s>), without the payloads
   /memory-review/undo/{decision_id} -> POST put an applied change back ({ok, error?, before?}); a row of another profile is refused
   (these routes serve only the profile they run in: ``profile`` defaults to the one this route runs for, and an explicit
