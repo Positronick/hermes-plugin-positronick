@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.4)
+# hermes-plugin-positronick (v0.5)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -11,10 +11,12 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.4** adds the **proxy** setting: whether a bot's Anthropic API calls go through a loopback proxy (such as
   TeamClaude on `127.0.0.1:3456`). Storage, validation and REST routes live here; `proxy_runtime.py` applies it inside
   Hermes processes. The setting only ever accepts a loopback URL, and the plugin does no client impersonation.
+- **v0.5** adds **bot delivery receipts**: a `message_agent` send is followed to its end and reported as one event and one
+  read endpoint (see "Bot delivery receipts (v0.5)"). It adds one observer hook, `post_tool_call`. Everything else is unchanged.
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `dashboard/…`).
+  `proxy_settings.py`, `proxy_runtime.py`, `delivery_watch.py`, `dashboard/…`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins and proxy
   settings. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
@@ -23,7 +25,7 @@ Positronick Agent's companion plugin for Hermes.
 - REST routes under `/api/plugins/positronick/` (behind Hermes's normal dashboard auth):
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
-  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`.
+  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/deliveries/{delivery_id}?bot=<name>`.
 - Three agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`) and one system-prompt
   section. One `post_tool_call` observer hook (the delivery watcher, below); no slash commands, CLI commands or dashboard tab.
 
@@ -203,11 +205,20 @@ is O(1), reads no file and never raises. One daemon thread, `positronick-deliver
 `broadcast_plugin_event` on the first status and on every change: `{delivery_id, status, from, to, updated_at, session_id,
 tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`; a final state ends the watch.
 
-- Never sent: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
+- What is watched: only local `message_agent` sends that were queued and have a receipt file under a Hermes home on this machine.
+- The endpoint: `GET /api/plugins/positronick/deliveries/{delivery_id}?bot=<name>` (`bot` required, `^[a-z0-9_-]{1,64}$`) answers
+  `{delivery_id, status, from, to, updated_at}` to the bot that sent the delivery (the receipt's `author.id` is exactly `bot:<name>`).
+  A bad id, an unknown id, another bot's delivery, a bad `bot` and an unreadable receipt all answer `200 {delivery_id, status: null}`,
+  so they cannot be told apart. It is read-only and has no auth code of its own: it sits behind the dashboard's normal auth like
+  every plugin route. `GET /health` shows `version` 0.5.0, `api` 5 and `bot_delivery` in `features`.
+- Never sent, by the event or the endpoint: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
 - Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
+- Needs Hermes `>=0.23`: the event uses only `broadcast_plugin_event` (in v0.23.0). v0.23.1 has no session-scoped event, so the event goes to every client of the process.
 - The thread stops on unload, when the plugin's tool handle goes inactive, and on a hot refresh of the helper.
 - Local sends only: a send to another machine has no receipt file here. Events go to the clients connected to this process and are
-  dropped when there are none. After `plugins remove` Hermes keeps the hook until the process restarts; the hook then does nothing.
+  dropped when there are none. A client that connects later reads the endpoint instead; there is no receipt across machines.
+- After `plugins remove` Hermes keeps the hook until the process restarts; the hook then does nothing. **Restart Hermes after an
+  install, an update or a removal**: the routes are mounted once per process and the new hook is only taken at start.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),
