@@ -25,7 +25,7 @@ Positronick Agent's companion plugin for Hermes.
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
   `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`.
 - Three agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`) and one system-prompt
-  section. No hooks, slash commands, CLI commands or dashboard tab.
+  section. One `post_tool_call` observer hook (the delivery watcher, below); no slash commands, CLI commands or dashboard tab.
 
 ## Ticket meta (v0.2)
 ### What it stores
@@ -194,6 +194,20 @@ A session that remembered `api.anthropic.com` has its client rebuilt for the pro
 - `GET /proxy/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`.
 - `GET /proxy/status` → what each Hermes process did with the runtime patches (`pid`, `role`, `hermes`, `started_at`,
   `applied`, `skipped`, `alive`).
+
+## Bot delivery receipts (v0.5)
+`delivery_watch.py` follows a `message_agent` send. A `post_tool_call` hook acts only on a `message_agent` result whose top-level
+`status` is `queued` and whose `delivery_id` is 32-64 lowercase hex characters (a fan-out ack has none and is ignored). The hook
+is O(1), reads no file and never raises. One daemon thread, `positronick-delivery-watch`, then reads the receipt file with Hermes's
+`read_delivery_result` (0.5 s for 10 s, 2 s to 2 min, then 10 s) and sends `plugin.positronick.bot_delivery` through
+`broadcast_plugin_event` on the first status and on every change: `{delivery_id, status, from, to, updated_at, session_id,
+tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`; a final state ends the watch.
+
+- Never sent: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
+- Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
+- The thread stops on unload, when the plugin's tool handle goes inactive, and on a hot refresh of the helper.
+- Local sends only: a send to another machine has no receipt file here. Events go to the clients connected to this process and are
+  dropped when there are none. After `plugins remove` Hermes keeps the hook until the process restarts; the hook then does nothing.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),

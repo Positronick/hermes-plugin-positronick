@@ -11,7 +11,10 @@ loopback proxy (``127.0.0.1``) by wrapping four small Hermes functions, probe-th
 fail-closed. ``register()`` applies it after the tools are registered and ties its liveness to the
 tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappers pass through.
 
-Documented surfaces only: no hooks, no core edits. The helper modules are loaded by file path
+v0.5 adds the delivery watcher (``delivery_watch.py``): a ``post_tool_call`` hook that follows a ``message_agent`` send and broadcasts
+``plugin.positronick.bot_delivery`` when its status changes. Its one thread ends on unload, on a false liveness probe and when idle.
+
+Documented surfaces only: one observer hook, no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
 leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
 changed (see ``_refresh_helpers``).
@@ -35,6 +38,7 @@ HELPER_MODULES = (
     ("positronick_pins", "pins.py"),
     ("positronick_proxy_settings", "proxy_settings.py"),
     ("positronick_proxy_runtime", "proxy_runtime.py"),
+    ("positronick_delivery_watch", "delivery_watch.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -90,6 +94,12 @@ def _refresh_helpers() -> None:
             revert()
         except Exception:  # noqa: BLE001 - an old copy that cannot revert must not stop the new one
             pass
+    old_stop = getattr(sys.modules.get("positronick_delivery_watch"), "stop", None)  # its thread must not outlive its module
+    if callable(old_stop):
+        try:
+            old_stop()
+        except Exception:  # noqa: BLE001
+            pass
     for name, _filename in HELPER_MODULES:
         sys.modules.pop(name, None)
     for name, filename in HELPER_MODULES:
@@ -121,6 +131,14 @@ def _load_proxy_runtime():
 
 
 proxy_runtime = _load_proxy_runtime()
+
+
+def _load_delivery_watch():
+    """Load delivery_watch.py by path (same reason as the other modules)."""
+    return _load_helper("positronick_delivery_watch", "delivery_watch.py")
+
+
+delivery_watch = _load_delivery_watch()
 
 
 def _env(name: str) -> str:
@@ -339,6 +357,20 @@ def register(ctx) -> None:
         try:
             # One probe per registration: only the last registration to unload puts Hermes's functions back.
             ctx.on_unload(lambda: proxy_runtime.release(probe))
+        except Exception:  # noqa: BLE001
+            pass
+
+    # The delivery watcher (v0.5): one observer hook. It follows `message_agent` queued acks and never raises into the tool call. Its
+    # thread ends on unload (the last registration to unload, like the proxy), on a false probe and when idle.
+    try:
+        delivery_watch.set_sender(_updated_by)
+        delivery_watch.set_alive(probe)
+        ctx.register_hook("post_tool_call", delivery_watch.on_post_tool_call)
+    except Exception:  # noqa: BLE001 - no hook on this Hermes: the tools still load, no receipts are sent
+        pass
+    if callable(on_unload):
+        try:
+            ctx.on_unload(lambda: delivery_watch.release(probe))
         except Exception:  # noqa: BLE001
             pass
 
