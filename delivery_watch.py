@@ -5,6 +5,8 @@ A ``post_tool_call`` hook sees every tool result in the sending bot's process. F
 ``tools.bot_live_delivery.read_delivery_result``, imported lazily) with a backoff, and every status change goes out as
 ``plugin.positronick.bot_delivery`` through ``hermes_cli.plugin_events.broadcast_plugin_event`` (also imported lazily).
 
+``locate``, ``public``, ``record_mtime`` and ``owned_receipt`` also serve the read endpoint (``dashboard/plugin_api.py``).
+
 The payload holds ``delivery_id, status, from, to, updated_at, session_id, tool_call_id`` and nothing else: never the message, the
 reply, the target's session id, a principal or a profile home. The hook is O(1), reads no file and never raises. Fan-out acks
 (``fan_out: [...]``) carry no top-level ``delivery_id`` and are ignored.
@@ -41,6 +43,7 @@ STATUSES = frozenset({"queued", "claimed", "settled", "failed", "cancelled", "am
 _TERMINAL = frozenset({"settled", "failed", "cancelled", "ambiguous"})  # tools/bot_live_delivery.py:_TERMINAL
 _ID_RE = re.compile(r"[0-9a-f]{32,64}")  # tools/bot_live_delivery.py:_delivery_id
 _PROFILE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_BOT_RE = re.compile(r"[a-z0-9_-]{1,64}")  # the endpoint's ``bot`` query
 THREAD_NAME = "positronick-delivery-watch"
 
 # Seams for the tests (and nothing else): the receipt reader, the broadcast, the clocks and the profile of the sender.
@@ -152,6 +155,40 @@ def public(record: Dict[str, Any], home: Path, delivery_id: str, sender: str = "
         "to": _profile_name(home),
         "updated_at": updated_at,
     }
+
+
+def record_mtime(home: Path, delivery_id: str) -> Optional[int]:
+    """Epoch seconds of the receipt file's last write (``<home>/runtime/bot_live_delivery/<id>.json``), else None. Never raises."""
+    if not isinstance(delivery_id, str) or not _ID_RE.fullmatch(delivery_id):
+        return None
+    try:
+        return int((Path(home) / "runtime" / "bot_live_delivery" / f"{delivery_id}.json").stat().st_mtime)
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def owned_receipt(delivery_id: str, bot: str) -> Optional[Dict[str, Any]]:
+    """What ``bot`` may read of one delivery: ``{delivery_id, status, from, to, updated_at}``, or None.
+
+    None for a bad id or bot, an unknown delivery, a record whose ``author.id`` is not exactly ``bot:<bot>`` (the owner rule of
+    ``tools/bot_mode_dm_coordination.py``) and a status that is not one of ``STATUSES``: the caller cannot tell these apart.
+    Never raises; nothing but the five keys of ``public()`` is copied out of the record.
+    """
+    try:
+        if not isinstance(bot, str) or not _BOT_RE.fullmatch(bot):
+            return None
+        found = locate(delivery_id)
+        if found is None:
+            return None
+        home, record = found
+        author = record.get("author")
+        if not isinstance(author, dict) or author.get("id") != f"bot:{bot}":
+            return None
+        shown = public(record, home, delivery_id, sender=bot, updated_at=record_mtime(home, delivery_id))
+        return shown if shown["status"] is not None else None
+    except Exception:  # noqa: BLE001 - a read endpoint answers "no status", never a 500
+        log.debug("delivery %s: owned_receipt failed", delivery_id, exc_info=True)
+        return None
 
 
 # ---- liveness ---------------------------------------------------------------------------------------------------------------

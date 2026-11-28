@@ -17,6 +17,7 @@ Routes:
   /proxy/effective        -> GET the settings one bot would use, with their source
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
+  /deliveries/{id}?bot=   -> GET how one message_agent send is getting on, for the bot that sent it (v0.5)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -38,13 +39,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.4.0"
-API_VERSION = 4
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy"]
+PLUGIN_VERSION = "0.5.0"
+API_VERSION = 5
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "bot_delivery"]
 
 
 def _load_ticket_meta():
@@ -86,9 +87,23 @@ def _load_proxy_settings():
     return module
 
 
+def _load_delivery_watch():
+    """Load delivery_watch.py by path, reusing sys.modules (the plugin's register() loads the same copy; it needs no other helper)."""
+    name = "positronick_delivery_watch"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "delivery_watch.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
 pins = _load_pins()
 proxy_settings = _load_proxy_settings()
+delivery_watch = _load_delivery_watch()
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"
@@ -168,6 +183,18 @@ def _hermes_version() -> str:
 def health() -> Dict[str, Any]:
     return {"plugin": PLUGIN_NAME, "version": PLUGIN_VERSION, "api": API_VERSION,
             "hermes": _hermes_version(), "features": list(FEATURES)}
+
+
+@router.get("/deliveries/{delivery_id}")
+def get_delivery(delivery_id: str, bot: str = Query(...)) -> Dict[str, Any]:
+    """How one ``message_agent`` send is getting on, for the bot that sent it (v0.5, D9').
+
+    The owner gets ``{delivery_id, status, from, to, updated_at}``. A bad id, an unknown id, a bad bot name, a delivery of another
+    bot and an unreadable receipt all get ``{delivery_id, status: null}``, so they cannot be told apart. Never the message, the
+    reply, a principal or a home. Read-only; the dashboard's own auth sits in front of every plugin route.
+    """
+    shown = delivery_watch.owned_receipt(delivery_id, bot)
+    return shown if shown is not None else {"delivery_id": delivery_id, "status": None}
 
 
 class _Refused(Exception):
