@@ -85,7 +85,10 @@ def _refresh_helpers() -> None:
 
     The old runtime's wrappers are reverted first, then every helper is dropped and reloaded in dependency order.
     """
-    stale = [name for name, filename in HELPER_MODULES if not _is_current(sys.modules.get(name), PLUGIN_DIR / filename)]
+    # A helper that is not loaded at all (a plugin that never had it, e.g. v0.4 -> v0.5 adds delivery_watch) is not stale: the loaders
+    # below load it, and the modules already in use stay as they are.
+    stale = [name for name, filename in HELPER_MODULES
+             if name in sys.modules and not _is_current(sys.modules[name], PLUGIN_DIR / filename)]
     if not stale:
         return
     revert = getattr(sys.modules.get("positronick_proxy_runtime"), "revert", None)
@@ -353,10 +356,17 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001
         pass
     on_unload = inspect.getattr_static(ctx, "on_unload", None)  # a real attribute: a catch-all __getattr__ must not count as a hook
+
+    def unload() -> None:
+        # One probe per registration: only the last registration to unload puts Hermes's functions back and stops the watcher.
+        try:
+            proxy_runtime.release(probe)
+        finally:
+            delivery_watch.release(probe)
+
     if callable(on_unload):
         try:
-            # One probe per registration: only the last registration to unload puts Hermes's functions back.
-            ctx.on_unload(lambda: proxy_runtime.release(probe))
+            ctx.on_unload(unload)
         except Exception:  # noqa: BLE001
             pass
 
@@ -368,9 +378,4 @@ def register(ctx) -> None:
         ctx.register_hook("post_tool_call", delivery_watch.on_post_tool_call)
     except Exception:  # noqa: BLE001 - no hook on this Hermes: the tools still load, no receipts are sent
         pass
-    if callable(on_unload):
-        try:
-            ctx.on_unload(lambda: delivery_watch.release(probe))
-        except Exception:  # noqa: BLE001
-            pass
 

@@ -400,6 +400,9 @@ class HotRefreshTest(unittest.TestCase):
         self._env = {k: os.environ.get(k) for k in ("HERMES_HOME", "POSITRONICK_PROXY")}
         os.environ["HERMES_HOME"] = self.home
         os.environ["POSITRONICK_PROXY"] = "off"
+        # Load the helpers first so tearDown puts back the very objects other test files (and dashboard/plugin_api.py) already hold:
+        # popping a helper that was never loaded would leave them with a copy that is no longer in sys.modules.
+        import_plugin_init()
         self._saved = {name: sys.modules.get(name) for name in HELPERS}
 
     def tearDown(self):
@@ -423,6 +426,8 @@ class HotRefreshTest(unittest.TestCase):
         import_plugin_init()
         stopped = []
         old = sys.modules["positronick_delivery_watch"]
+        real_stop, real_fingerprint = old.stop, old._positronick_fingerprint
+        self.addCleanup(lambda: (setattr(old, "stop", real_stop), setattr(old, "_positronick_fingerprint", real_fingerprint)))
         old.stop = lambda: stopped.append("old")
         old._positronick_fingerprint = ("changed on disk", 0)
         import_plugin_init()
@@ -433,6 +438,8 @@ class HotRefreshTest(unittest.TestCase):
         import_plugin_init()
         stopped = []
         old = sys.modules["positronick_delivery_watch"]
+        real_stop = old.stop
+        self.addCleanup(lambda: setattr(old, "stop", real_stop))
         old.stop = lambda: stopped.append("old")
         import_plugin_init()
         self.assertEqual(stopped, [])
@@ -440,11 +447,12 @@ class HotRefreshTest(unittest.TestCase):
 
     def test_register_hooks_post_tool_call_and_unload_releases_the_watcher(self):
         plugin = import_plugin_init()
+        plugin.delivery_watch.set_alive(None)  # other test files leave probes of their own registrations in the shared module
         ctx = FakeCtx()
         plugin.register(ctx)
         self.assertEqual([name for name, _ in ctx.hooks], ["post_tool_call"])
-        self.assertIs(ctx.hooks[0][1], sys.modules["positronick_delivery_watch"].on_post_tool_call)
-        watch = sys.modules["positronick_delivery_watch"]
+        self.assertIs(ctx.hooks[0][1], plugin.delivery_watch.on_post_tool_call)
+        watch = plugin.delivery_watch
         watch._ensure_thread = lambda: None
         watch.set_sender(None)
         ctx.hooks[0][1](tool_name="message_agent", result=ack(), session_id="s", tool_call_id="c")
