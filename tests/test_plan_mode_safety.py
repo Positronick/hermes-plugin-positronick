@@ -62,9 +62,15 @@ class SafetyTest(TempHome):
         directory = pathlib.Path(self.plan.marker_dir())
         return sorted(p.name for p in directory.glob("*.on")) if directory.exists() else []
 
-    def llm(self, session_id="sess-1"):
+    def llm(self, session_id="sess-1", **extra):
         return self.hook("pre_llm_call")(session_id=session_id, task_id="t", turn_id="u", user_message="hi", conversation_history=[],
-                                         is_first_turn=True, model="m", platform="tui")
+                                         is_first_turn=True, model="m", platform="tui", **extra)
+
+    def set_stored(self, value=None, error=None):
+        """What ``stored_runtime`` answers: the runtime route stored on the chat's session row."""
+        self.stored.stop()
+        self.stored = mock.patch.object(self.plan, "stored_runtime", create=True, return_value=value, side_effect=error)
+        self.stored.start()
 
 
 class CodexRuntimeTest(SafetyTest):
@@ -162,6 +168,142 @@ class CodexRuntimeTest(SafetyTest):
         with fake_config(Failed()):
             with self.assertRaises(RuntimeError):
                 self.plan.configured_runtime()
+
+
+class StoredRouteTest(SafetyTest):
+    """🟡1 of round 2 (QA on e2d345a). A chat that ran on Codex keeps ``api_mode=codex_app_server`` on its session row; after ``/codex-runtime auto``
+    the live config says auto, but a resumed chat applies the stored route (tui_gateway/agent_factory.py:146,181,603; a gateway /model override is
+    written to the same row, gateway/slash_commands_model.py:229-233). The stored route counts as well as the config. 🟢2: the turn veto asks the
+    conversation id (and the parent session id, the lineage id stock's pre_llm_call carries) like the tool hook."""
+
+    def codex_row(self):
+        self.set_runtime("auto")
+        self.set_stored("codex_app_server")
+
+    def test_on_is_refused_with_409_when_the_stored_route_is_codex_and_the_config_is_auto(self):
+        self.codex_row()
+        response = self.http.put(f"{self.base}/sess-1", json={"on": True})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"], "plan_mode_unsupported_runtime")
+        self.assertIn("stored route", response.json()["detail"])
+        self.assertEqual(self.http.get(f"{self.base}/sess-1").json(), {"on": False, "since": None})
+        self.assertEqual(self.marker_files(), [])
+
+    def test_the_409_reads_the_stored_route_of_the_chat_that_is_put_on(self):
+        self.set_runtime("auto")
+        self.set_stored("auto")
+        with mock.patch.object(self.plan, "stored_runtime", create=True, return_value="auto") as read:
+            self.assertEqual(self.http.put(f"{self.base}/sess-1", json={"on": True}).status_code, 200)
+        read.assert_called_once_with("sess-1")
+
+    def test_a_chat_in_plan_mode_whose_stored_route_is_codex_gets_its_turn_vetoed_with_no_planning_line(self):
+        self.plan.set_mode("sess-1", True)  # switched on, then the chat was resumed on its Codex route
+        self.codex_row()
+        answer = self.llm()
+        self.assertEqual(answer["action"], "block")
+        self.assertIn("stored route", answer["message"])
+        self.assertNotIn("context", answer, "never tell the model 'PLAN MODE is on' when nothing blocks")
+
+    def test_a_stored_route_read_failure_in_a_plan_mode_chat_vetoes(self):
+        self.plan.set_mode("sess-1", True)
+        self.set_runtime("auto")
+        self.set_stored(error=sqlite3.OperationalError("database is locked"))
+        answer = self.llm()
+        self.assertEqual(answer["action"], "block")
+        self.assertIn("could not be read", answer["message"])
+        self.assertNotIn("context", answer)
+
+    def test_a_chat_that_is_not_in_plan_mode_reads_no_stored_route(self):
+        self.set_runtime("auto")
+        self.set_stored(error=AssertionError("stored route read"))
+        self.assertIsNone(self.llm(session_id="never-on"))
+        self.assertIsNone(self.llm(session_id="never-on", conversation_id="also-never-on", parent_session_id="nor-this"))
+        self.assertIsNone(self.llm(session_id=""))
+
+    def test_the_veto_reads_the_stored_route_of_every_id_it_was_given(self):
+        self.plan.set_mode("sess-1", True)
+        self.set_runtime("auto")
+        with mock.patch.object(self.plan, "stored_runtime", create=True, return_value="auto") as read:
+            self.assertEqual(self.llm(), {"context": self.plan.PLAN_CONTEXT})
+        read.assert_called_once_with("sess-1", "", "")
+
+    def test_a_stored_codex_route_on_the_lineage_id_vetoes_the_compacted_chat(self):
+        self.plan.set_mode("old", True)
+        self.plugin.on_post_compaction(session_id="new", old_session_id="old")
+        self.set_runtime("auto")
+        self.stored.stop()
+        self.stored = mock.patch.object(self.plan, "stored_runtime", create=True, side_effect=lambda *ids: "codex_app_server" if "old" in ids else "auto")
+        self.stored.start()
+        self.assertEqual(self.llm(session_id="new", parent_session_id="old")["action"], "block")
+
+    def test_the_default_route_keeps_the_planning_line(self):
+        self.plan.set_mode("sess-1", True)
+        self.set_runtime("auto")
+        self.set_stored("auto")
+        self.assertEqual(self.llm(), {"context": self.plan.PLAN_CONTEXT})
+
+    # -- 🟢2: the conversation id -------------------------------------------------------------------------------------
+    def test_the_turn_veto_matches_the_conversation_id_like_the_tool_hook(self):
+        self.plan.set_mode("root", True)
+        self.set_runtime("codex_app_server")
+        answer = self.llm(session_id="child-after-compaction", conversation_id="root")
+        self.assertEqual(answer["action"], "block", "only the conversation id is on")
+
+    def test_the_turn_veto_matches_the_parent_session_id_stock_sends(self):
+        self.plan.set_mode("old", True)
+        self.set_runtime("codex_app_server")
+        self.assertEqual(self.llm(session_id="new", parent_session_id="old")["action"], "block")
+
+    def test_with_a_failed_compaction_marker_and_a_broken_database_the_new_id_is_still_vetoed_through_its_marked_parent(self):
+        self.plan.set_mode("old", True)
+        with mock.patch.object(self.plan, "_write_marker", side_effect=OSError("disk full")):
+            self.plugin.on_post_compaction(session_id="new", old_session_id="old")
+        self.corrupt_database()
+        self.set_runtime("codex_app_server")
+        self.assertEqual(self.llm(session_id="new", parent_session_id="old")["action"], "block")
+        self.assertEqual(self.llm(session_id="new", conversation_id="old")["action"], "block")
+
+    # -- the reader itself, against stock's real SessionDB ------------------------------------------------------------
+    def real_session_db(self):
+        stock = pathlib.Path(os.environ.get("HERMES_AGENT_DIR", os.path.expanduser("~/.hermes/hermes-agent")))
+        if not (stock / "hermes_state.py").exists():
+            self.skipTest("stock Hermes is not on this machine")
+        sys.path.insert(0, str(stock))
+        self.addCleanup(sys.path.remove, str(stock))
+        from hermes_state import SessionDB  # noqa: PLC0415 - stock's own writer, used here only to build a fixture in the TEMP home
+
+        self.assertTrue(os.path.realpath(os.environ["HERMES_HOME"]).startswith(os.path.realpath(self.home)))
+        return SessionDB
+
+    def test_stored_runtime_reads_both_stored_shapes_with_stock_session_db_and_never_writes(self):
+        self.stored.stop()
+        self.stored = mock.patch.object(self.plan, "stored_runtime", self.plan.stored_runtime)  # the real one
+        self.stored.start()
+        SessionDB = self.real_session_db()
+        db = SessionDB(db_path=pathlib.Path(self.home) / "state.db")
+        db.create_session("tui", "cli", model="m", model_config={"api_mode": "codex_app_server"})
+        db.create_session("gw", "cli", model="m", model_config={"gateway_runtime": {"provider": "openai", "api_mode": "codex_app_server"}})
+        db.create_session("plain", "cli", model="m", model_config={"provider": "openai", "api_mode": "chat_completions"})
+        db.create_session("bare", "cli", model="m")
+        db.close()
+        home = pathlib.Path(self.home)
+        snapshot = lambda: (home / "state.db").read_bytes()  # noqa: E731  (a -shm/-wal sidecar may appear: that is SQLite's own reader housekeeping)
+        before = snapshot()
+        for ids, expected in ((("tui",), "codex_app_server"), (("gw",), "codex_app_server"), (("plain",), "auto"), (("bare",), "auto"),
+                              (("no-such-row",), "auto"), (("plain", "tui"), "codex_app_server"), (("", None), "auto"), ((), "auto")):
+            with self.subTest(ids=ids):
+                self.assertEqual(self.plan.stored_runtime(*ids), expected)
+        self.assertEqual(snapshot(), before, "reading a stored route writes nothing: state.db has the same bytes")
+
+    def test_stored_runtime_raises_when_the_database_cannot_be_opened(self):
+        self.stored.stop()
+        self.stored = mock.patch.object(self.plan, "stored_runtime", self.plan.stored_runtime)
+        self.stored.start()
+        self.real_session_db()
+        (pathlib.Path(self.home) / "state.db").unlink(missing_ok=True)
+        with self.assertRaises(Exception):
+            self.plan.stored_runtime("sess-1")
+        self.assertFalse((pathlib.Path(self.home) / "state.db").exists(), "a read-only open creates nothing")
 
 
 class IdLessCallTest(SafetyTest):

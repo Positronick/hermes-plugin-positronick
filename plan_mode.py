@@ -12,7 +12,8 @@ for the session or conversation id means "not in plan mode" (a broken database m
 and a marker that cannot be read either means blocked. The allowlisted tools never touch the database or the markers.
 
 Codex runtime: Codex's own shell and apply_patch never reach ``pre_tool_call``, so plan mode cannot be enforced there. ``turn_block_message``
-(used by ``pre_llm_call``) refuses the turn of a plan-mode chat when ``model.openai_runtime`` is ``codex_app_server`` or cannot be read.
+(used by ``pre_llm_call``) refuses the turn of a plan-mode chat when ``model.openai_runtime`` is ``codex_app_server``, when the route stored on the
+chat's session row says so (a resumed chat keeps it after ``/codex-runtime auto``), or when either cannot be read.
 """
 from __future__ import annotations
 
@@ -310,23 +311,61 @@ def configured_runtime() -> str:
     return "auto"
 
 
-def turn_block_message(session_id: Any) -> Optional[str]:
+def stored_runtime(*ids: Any) -> str:
+    """``codex_app_server`` when the stored route of any given chat says so, else ``auto``. Raises when a route cannot be read.
+
+    Stock keeps a chat's runtime on its session row, and a resumed chat applies the stored route over the live config: ``/codex-runtime`` only
+    sets ``requires_new_session`` (hermes_cli/codex_runtime_switch.py:203), the TUI row stores ``api_mode`` (tui_gateway/agent_factory.py:212),
+    resume reads it back (agent_factory.py:146,181) and applies it over the live resolution (agent_factory.py:603), and a gateway ``/model``
+    override is written to the same row (gateway/slash_commands_model.py:229-233 ``update_session_model(..., api_mode=)``) and read by
+    ``SessionDB.session_gateway_runtime`` (hermes_state_gateway.py:912-958: nested ``gateway_runtime`` first, then top-level ``api_mode``).
+    This reads the row with stock's own API, opened read-only (``SessionDB(read_only=True)``, hermes_state.py:584,731: ``mode=ro``, no
+    schema init, no write lock) and closed again. Only non-empty string ids are read; a chat with no row has no stored route (``auto``)."""
+    wanted = [i for i in ids if isinstance(i, str) and i]
+    if not wanted:
+        return "auto"
+    from hermes_state import SessionDB
+
+    db = SessionDB(read_only=True)
+    try:
+        for session_id in wanted:
+            route = SessionDB.session_gateway_runtime(db.get_session(session_id))
+            if str(route.get("api_mode") or "").strip().lower() == "codex_app_server":
+                return "codex_app_server"
+    finally:
+        db.close()
+    return "auto"
+
+
+def codex_reason(*ids: Any) -> Optional[str]:
+    """Why these chats run (or may run) on the Codex runtime, or None when neither the live config nor a stored route says so. Raises when the
+    config or a stored route cannot be read: the caller decides what unknown means. The stored routes are read only for a chat the caller
+    already knows may be in plan mode (or is about to put there)."""
+    if configured_runtime() == "codex_app_server":
+        return "the config selects codex_app_server"
+    if stored_runtime(*ids) == "codex_app_server":
+        return "the chat's stored route is codex_app_server"
+    return None
+
+
+def turn_block_message(session_id: Any, conversation_id: Any = "", parent_session_id: Any = "") -> Optional[str]:
     """A message that ends this turn before any model call (pre_llm_call's veto), or None. Plan mode cannot be enforced on the Codex runtime
     (Codex's own shell and apply_patch skip pre_tool_call: stock agent/transports/codex_app_server_session.py:724-770; its MCP-bridged
-    Hermes tools arrive with no ids: hermes_tools_mcp_server.py:105), so a chat in plan mode on that runtime, or on a config that cannot be
-    read, gets this message instead of a turn. Never raises."""
+    Hermes tools arrive with no ids: hermes_tools_mcp_server.py:105), so a chat in plan mode on that runtime (the live config, or the route stored on
+    the chat's row), or one whose runtime cannot be read, gets this message instead of a turn. The session id AND the conversation id count, like in
+    the tool hook; so does ``parent_session_id``, the one lineage id stock's pre_llm_call kwargs carry (agent/turn_context.py:919-931). A chat that is
+    not in plan mode reads nothing. Never raises."""
+    ids = (session_id, conversation_id, parent_session_id)
     try:
-        if not may_be_on(session_id):
+        if not may_be_on(*ids):
             return None
     except Exception:  # noqa: BLE001
         return None
     try:
-        runtime = configured_runtime()
+        reason = codex_reason(*ids)
     except Exception as exc:  # noqa: BLE001 - cannot tell the runtime: not provably enforced, so not run
         return CODEX_MESSAGE.format(reason=f"the runtime could not be read: {type(exc).__name__}")
-    if runtime == "codex_app_server":
-        return CODEX_MESSAGE.format(reason="the config selects codex_app_server")
-    return None
+    return CODEX_MESSAGE.format(reason=reason) if reason else None
 
 
 # -- propose_plan (D-C3) ----------------------------------------------------------------------------------------------

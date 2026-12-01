@@ -203,13 +203,15 @@ def on_pre_tool_call(tool_name: Any = "", session_id: Any = "", conversation_id:
     return {"action": "block", "message": message} if message else None
 
 
-def on_pre_llm_call(session_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
+def on_pre_llm_call(session_id: Any = "", conversation_id: Any = "", parent_session_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
     """While plan mode is on for this session, tell the model it is planning. Adds nothing otherwise, and on any error.
 
-    On the Codex runtime (``model.openai_runtime: codex_app_server``, or a config that cannot be read) plan mode cannot be enforced, so the turn
-    is vetoed with a message instead (stock: agent/turn_context.py:906-914 collects the veto, agent/conversation_loop.py:1621-1623 ends the turn).
+    On the Codex runtime (``model.openai_runtime: codex_app_server``, a stored route of ``codex_app_server`` on the chat's row, or a config or
+    route that cannot be read) plan mode cannot be enforced, so the turn is vetoed with a message instead (stock: agent/turn_context.py:906-914 collects the veto, agent/conversation_loop.py:1621-1623 ends the turn).
     """
-    message = plan_mode.turn_block_message(session_id)
+    # Stock's pre_llm_call kwargs carry no conversation_id (agent/turn_context.py:919-931) but do carry parent_session_id: the chat this one
+    # was compacted from (or a delegating parent), so the lineage's marker and row are asked too. A conversation_id, if a Hermes sends one, counts.
+    message = plan_mode.turn_block_message(session_id, conversation_id, parent_session_id)
     if message:
         return {"action": "block", "message": message}
     context = plan_mode.context_for(session_id)

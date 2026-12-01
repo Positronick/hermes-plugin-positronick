@@ -517,12 +517,14 @@ def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSO
         return _app_chat_error("bad_on", str(exc), 400)
     try:
         if on:
-            # Codex's own shell and apply_patch skip pre_tool_call, so plan mode cannot hold there: refuse rather than show "on" (the same
-            # check vetoes the turn in pre_llm_call, which also covers a bot of another profile than this dashboard's).
-            if _codex_runtime():
+            # Codex's own shell and apply_patch skip pre_tool_call, so plan mode cannot hold there: refuse rather than show "on". The live
+            # config AND the route stored on the chat's row count (a resumed chat keeps its Codex route after /codex-runtime auto). This sees
+            # only this dashboard's own config and state.db: a bot of another profile is covered by the pre_llm_call veto, not by this 409.
+            reason = _codex_reason(session_id)
+            if reason:
                 return _app_chat_error("plan_mode_unsupported_runtime",
-                                       "Plan mode cannot be enforced on the Codex runtime (model.openai_runtime is codex_app_server). "
-                                       "Switch with /codex-runtime auto.", 409)
+                                       f"Plan mode cannot be enforced on the Codex runtime ({reason}). Switch with /codex-runtime auto and open a new chat; "
+                                       "a chat that already ran on Codex keeps its Codex route, and its turns are refused while plan mode is on.", 409)
             return JSONResponse(plan_mode.set_mode(session_id, True))
         if not plan_mode.turn_off(session_id):
             return _app_chat_error("not_in_plan_mode", "No chat of this id's lineage is in plan mode, so nothing was switched off.", 404)
@@ -533,12 +535,13 @@ def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSO
         return _app_chat_error("store_unavailable", f"The plan-mode marker could not be written or removed: {exc}", 503)
 
 
-def _codex_runtime() -> bool:
-    """True when this process's Hermes config selects the Codex runtime. An unreadable config is not a refusal here (the turn is vetoed later)."""
+def _codex_reason(session_id: str) -> Optional[str]:
+    """Why this chat runs on the Codex runtime (live config or stored route), or None. A config or route that cannot be read is not a refusal
+    here: the chat's turns are vetoed in pre_llm_call (which treats unknown as Codex), so "on" never reaches a model unguarded."""
     try:
-        return plan_mode.configured_runtime() == "codex_app_server"
+        return plan_mode.codex_reason(session_id)
     except Exception:  # noqa: BLE001
-        return False
+        return None
 
 
 @router.get("/plan-mode/{session_id}")

@@ -73,8 +73,12 @@ class TempHome(unittest.TestCase):
         # The tests do not run inside Hermes (hermes_cli.config is not importable from here), so the runtime reads "auto" unless a test says otherwise.
         self.runtime = mock.patch.object(self.plan, "configured_runtime", create=True, return_value="auto")
         self.runtime.start()
+        # Same for the stored route: hermes_state is not importable here, and a test without a state.db has no stored route.
+        self.stored = mock.patch.object(self.plan, "stored_runtime", create=True, return_value="auto")
+        self.stored.start()
 
     def tearDown(self):
+        self.stored.stop()
         self.runtime.stop()
         if self._home is None:
             os.environ.pop("HERMES_HOME", None)
