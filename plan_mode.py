@@ -6,14 +6,21 @@ as every other plugin table (``ticket_meta.py`` owns the connection and creates 
 plugin host and the gateway all see one answer. There is NO in-memory cache: a route may run in another process than the hook that asks,
 so every check is one indexed SELECT. No row means off.
 
-Fail closed: the hook cannot tell "off" from "unknown" when the database is unreadable, so an unreadable database blocks every tool that
-is not on the allowlist (the allowlisted tools never touch the database).
+Fail closed, but only where plan mode may be on. Every ``on`` also writes a marker file (one per stored id, ``plan-on/<sha256 of the id>.on`` next
+to ``data.db``) and every ``off`` removes the markers of the whole lineage. When the database cannot be read, the hook asks the marker: no marker
+for the session or conversation id means "not in plan mode" (a broken database must not stop every bot on a Hermes), a marker means blocked,
+and a marker that cannot be read either means blocked. The allowlisted tools never touch the database or the markers.
+
+Codex runtime: Codex's own shell and apply_patch never reach ``pre_tool_call``, so plan mode cannot be enforced there. ``turn_block_message``
+(used by ``pre_llm_call``) refuses the turn of a plan-mode chat when ``model.openai_runtime`` is ``codex_app_server`` or cannot be read.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,6 +44,8 @@ ALLOWED_TOOLS = D_C5_TOOLS | BRIDGE_READ_TOOLS
 BLOCKED_MESSAGE = "Plan mode is on: {tool} can change things, so it is not run. Read and plan only, then call propose_plan."
 UNKNOWN_MESSAGE = ("Plan mode could not be checked ({reason}), so {tool} is not run. Read and plan only, then call propose_plan.")
 PLAN_CONTEXT = "PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop."
+CODEX_MESSAGE = ("Plan mode is on, but this chat runs on the Codex runtime ({reason}), where Codex's own shell and file edits cannot be stopped, "
+                 "so this turn is not run. Turn plan mode off, or switch with /codex-runtime auto.")
 PROPOSE_PLAN_RESULT = "Plan shown to the person. Stop here and wait for their reply; do not start the work."
 
 # D-C3 caps. The spec gives no cap for a step id or a question's length: 64 and 400 are this module's choice.
@@ -93,25 +102,103 @@ _LINEAGE_CTE = (
 )
 
 
+# -- the marker ---------------------------------------------------------------------------------------------------------
+# One small file per stored id that is (or may be) in plan mode, written BEFORE the row on ``on`` and removed AFTER the rows on ``off``, so a
+# crash leaves a stray marker (harmless: it is read only when the database fails) and never a row without a marker. The file name is the sha256
+# of the id: any id the route accepts is a safe name ("." and ".." included), and two ids never share a file on a case-insensitive disk.
+def marker_dir() -> Path:
+    return ticket_meta.db_path().parent / "plan-on"
+
+
+def _marker_path(session_id: str) -> Path:
+    return marker_dir() / (hashlib.sha256(session_id.encode("utf-8")).hexdigest() + ".on")
+
+
+def _write_marker(session_id: str) -> None:
+    """Create the marker (atomic: temp file, then rename). Raises OSError."""
+    directory = marker_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(session_id)
+        os.replace(tmp, _marker_path(session_id))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_marker(session_id: str) -> None:
+    try:
+        os.unlink(_marker_path(session_id))
+    except FileNotFoundError:
+        pass
+
+
+def marker_exists(session_id: Any) -> bool:
+    """True when the id has a marker. An empty or non-string id has none. Raises OSError when the marker cannot be told (not 'absent')."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        os.stat(_marker_path(session_id))
+    except FileNotFoundError:
+        return False
+    return True
+
+
 # -- the flag ---------------------------------------------------------------------------------------------------------
 def set_mode(session_id: Any, on: Any) -> Dict[str, Any]:
     """Switch plan mode on or off for one chat. Idempotent: a second ``on`` keeps the first ``since``; ``off`` removes the row of this id AND of
-    every id in its compaction lineage (see ``copy_state``), whichever id the caller holds."""
+    every id in its compaction lineage (see ``copy_state``), whichever id the caller holds. Raises sqlite3.Error or OSError (marker)."""
     session_id = validate_session_id(session_id)
-    on = validate_on(on)
-    with _connection() as conn:
-        if on:
+    if validate_on(on):
+        _switch_on(session_id)
+    else:
+        turn_off(session_id)
+    return get_mode(session_id)
+
+
+def _switch_on(session_id: str) -> None:
+    existed = marker_exists(session_id)
+    _write_marker(session_id)  # first: a failure here leaves the database untouched, so "on" is never shown without its marker
+    try:
+        with _connection() as conn:
             conn.execute(
                 'INSERT INTO plan_mode (session_id, "on", since) VALUES (?, 1, ?) '
                 'ON CONFLICT(session_id) DO UPDATE SET "on" = 1, '
                 'since = CASE WHEN plan_mode."on" = 1 AND plan_mode.since IS NOT NULL THEN plan_mode.since ELSE excluded.since END',
                 (session_id, time.time()),
             )
-        else:
-            # Off clears the whole lineage in ONE statement (atomic against a compaction writing a link at the same moment): the id given,
-            # and every id connected to it through plan_mode_links in either direction, transitively (UNION, so a cycle ends).
-            conn.execute(_LINEAGE_CTE + "DELETE FROM plan_mode WHERE session_id IN (SELECT id FROM lineage)", (session_id,))
-    return get_mode(session_id)
+    except BaseException:
+        if not existed:  # put the marker back to how it was: the database said no, so this chat is not on
+            try:
+                _remove_marker(session_id)
+            except OSError:
+                pass
+        raise
+
+
+def turn_off(session_id: Any) -> bool:
+    """Switch plan mode off for this id and its whole lineage. True when something was on (a row or a marker of any lineage id), False when
+    there was nothing to clear: the caller holds an id that is in no plan-mode lineage (the route answers 404 ``not_in_plan_mode``).
+    Raises sqlite3.Error or OSError; the rows go first, so a failure never leaves plan mode off with its marker missing."""
+    session_id = validate_session_id(session_id)
+    with _connection() as conn:
+        # Off clears the whole lineage in ONE statement (atomic against a compaction writing a link at the same moment): the id given,
+        # and every id connected to it through plan_mode_links in either direction, transitively (UNION, so a cycle ends).
+        conn.execute("BEGIN IMMEDIATE")
+        ids = [row[0] for row in conn.execute(_LINEAGE_CTE + "SELECT id FROM lineage", (session_id,))]
+        had_row = conn.execute(_LINEAGE_CTE + "SELECT 1 FROM plan_mode WHERE session_id IN (SELECT id FROM lineage) LIMIT 1", (session_id,)).fetchone()
+        conn.execute(_LINEAGE_CTE + "DELETE FROM plan_mode WHERE session_id IN (SELECT id FROM lineage)", (session_id,))
+    found = had_row is not None
+    for lineage_id in ids:
+        if marker_exists(lineage_id):
+            found = True
+        _remove_marker(lineage_id)
+    return found
 
 
 def get_mode(session_id: Any) -> Dict[str, Any]:
@@ -145,11 +232,14 @@ def copy_state(old: Any, new: Any) -> bool:
         return False
     validate_session_id(new)
     with _connection() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO plan_mode_links (old_id, new_id) SELECT ?, ? WHERE EXISTS "
-            '(SELECT 1 FROM plan_mode WHERE session_id = ? AND "on" = 1)',
-            (old, new, old),
-        )
+        conn.execute("BEGIN IMMEDIATE")  # the check and the writes are one step: an off that lands between them cannot be undone by this copy
+        if conn.execute('SELECT 1 FROM plan_mode WHERE session_id = ? AND "on" = 1', (old,)).fetchone() is None:
+            return False
+        try:  # before the row, like ``on``. Best effort here: a row without a marker is still enforced while the database reads; losing the row would not be
+            _write_marker(new)
+        except OSError:
+            pass
+        conn.execute("INSERT OR IGNORE INTO plan_mode_links (old_id, new_id) VALUES (?, ?)", (old, new))
         cur = conn.execute(
             'INSERT OR IGNORE INTO plan_mode (session_id, "on", since) SELECT ?, "on", since FROM plan_mode WHERE session_id = ? AND "on" = 1',
             (new, old),
@@ -158,16 +248,34 @@ def copy_state(old: Any, new: Any) -> bool:
 
 
 # -- the hooks' decisions (pure, so a test can drive them without Hermes) ----------------------------------------------
+def may_be_on(*ids: Any) -> bool:
+    """True when plan mode is on for any id, or may be: the database cannot be read and an id has a marker, or the marker cannot be read
+    either. Never raises. A database that fails for a chat with no marker answers False (it was never put in plan mode)."""
+    try:
+        return is_on(*ids)
+    except Exception:  # noqa: BLE001 - unknown: ask the marker
+        pass
+    try:
+        return any(marker_exists(i) for i in ids)
+    except Exception:  # noqa: BLE001 - both reads failed: unknown is unknown
+        return True
+
+
 def block_message(tool_name: Any, session_id: Any = "", conversation_id: Any = "") -> Optional[str]:
-    """The message that blocks this tool call, or None to let it run. Fails closed: a database error blocks."""
+    """The message that blocks this tool call, or None to let it run. Fails closed for chats that may be in plan mode: a database error
+    blocks only when the marker of the session or conversation id says so (or cannot be read); a chat without a marker runs."""
     if isinstance(tool_name, str) and tool_name in ALLOWED_TOOLS:
         return None  # read-only by D-C5: no lookup, so a broken database never stops reading
     shown = tool_name if isinstance(tool_name, str) and tool_name else "this tool"
     try:
         if not is_on(session_id, conversation_id):
             return None
-    except Exception as exc:  # noqa: BLE001 - unknown is not off
-        return UNKNOWN_MESSAGE.format(tool=shown, reason=type(exc).__name__)
+    except Exception as exc:  # noqa: BLE001 - unknown is not off, but only a marked chat (or an unreadable marker) is blocked
+        try:
+            marked = any(marker_exists(i) for i in (session_id, conversation_id))
+        except Exception:  # noqa: BLE001
+            marked = True
+        return UNKNOWN_MESSAGE.format(tool=shown, reason=type(exc).__name__) if marked else None
     return BLOCKED_MESSAGE.format(tool=shown)
 
 
@@ -177,6 +285,46 @@ def context_for(session_id: Any) -> Optional[str]:
         return PLAN_CONTEXT if is_on(session_id) else None
     except Exception:  # noqa: BLE001
         return None
+
+
+# -- the Codex runtime ---------------------------------------------------------------------------------------------------
+def configured_runtime() -> str:
+    """``codex_app_server`` when this process's Hermes config selects the Codex runtime, else ``auto``. Two keys select it: ``model.openai_runtime``
+    (hermes_cli/codex_runtime_switch.py:55-63, applied at hermes_cli/runtime_provider.py:357-361) and an explicit ``model.api_mode``
+    (agent/agent_init.py:271-282 accepts ``codex_app_server`` there). Raises when the config cannot be read (Hermes not importable, or stock served
+    its fail-open fallback ``FailedConfigRead``): the caller treats that as unknown."""
+    import hermes_cli.config as config_module
+
+    read = getattr(config_module, "load_config_readonly", None) or config_module.load_config
+    cfg = read()
+    error = getattr(cfg, "read_error", None)
+    if error is not None:
+        raise RuntimeError(f"config unreadable: {error}")
+    model = cfg.get("model") if isinstance(cfg, dict) else None
+    if isinstance(model, dict):
+        for key in ("openai_runtime", "api_mode"):
+            if str(model.get(key) or "").strip().lower() == "codex_app_server":
+                return "codex_app_server"
+    return "auto"
+
+
+def turn_block_message(session_id: Any) -> Optional[str]:
+    """A message that ends this turn before any model call (pre_llm_call's veto), or None. Plan mode cannot be enforced on the Codex runtime
+    (Codex's own shell and apply_patch skip pre_tool_call: stock agent/transports/codex_app_server_session.py:724-770; its MCP-bridged
+    Hermes tools arrive with no ids: hermes_tools_mcp_server.py:105), so a chat in plan mode on that runtime, or on a config that cannot be
+    read, gets this message instead of a turn. Never raises."""
+    try:
+        if not may_be_on(session_id):
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        runtime = configured_runtime()
+    except Exception as exc:  # noqa: BLE001 - cannot tell the runtime: not provably enforced, so not run
+        return CODEX_MESSAGE.format(reason=f"the runtime could not be read: {type(exc).__name__}")
+    if runtime == "codex_app_server":
+        return CODEX_MESSAGE.format(reason="the config selects codex_app_server")
+    return None
 
 
 # -- propose_plan (D-C3) ----------------------------------------------------------------------------------------------

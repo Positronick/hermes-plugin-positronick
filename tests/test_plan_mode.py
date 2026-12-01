@@ -70,8 +70,12 @@ class TempHome(unittest.TestCase):
         self.meta = load_module("positronick_ticket_meta", ROOT / "ticket_meta.py")
         self.plan = load_module("positronick_plan_mode", ROOT / "plan_mode.py")
         self.plugin = load_module("positronick_plugin", ROOT / "__init__.py")
+        # The tests do not run inside Hermes (hermes_cli.config is not importable from here), so the runtime reads "auto" unless a test says otherwise.
+        self.runtime = mock.patch.object(self.plan, "configured_runtime", return_value="auto")
+        self.runtime.start()
 
     def tearDown(self):
+        self.runtime.stop()
         if self._home is None:
             os.environ.pop("HERMES_HOME", None)
         else:
@@ -343,7 +347,7 @@ class PreToolCallTest(TempHome):
             self.assertIsNotNone(message, "an unreadable store is not 'off'")
             self.assertIn("terminal", message)
             self.assertIn("not run", message)
-            self.assertIsNotNone(self.pre_tool("write_file", session_id="sess-2"), "even a session that was never on: unknown is unknown")
+            self.assertIsNone(self.pre_tool("write_file", session_id="sess-2"), "a chat that was never in plan mode has no marker: it runs (SafetyTest has the rest)")
             for tool in D_C5 + BRIDGE_READ:
                 self.assertIsNone(self.pre_tool(tool, session_id="sess-1"), f"{tool} is read-only and needs no lookup")
 

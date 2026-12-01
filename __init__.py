@@ -15,7 +15,8 @@ The render hint (``app_chats.py``, section ``positronick-render``) is text for c
 ``client: positronick-app``) and nothing for any other chat; a ``post_compaction`` observer carries the mark to the compressed chat's new id.
 
 Plan mode (``plan_mode.py``, ships with 0.5.0; the version number is not bumped yet): the app switches it per chat over REST; ``pre_tool_call`` blocks every tool outside a read-only allowlist while it
-is on (fail closed), ``pre_llm_call`` says so, ``propose_plan`` ends it.
+is on (fail closed for chats that may be in plan mode: a database error blocks only a chat with a marker file), ``pre_llm_call`` says so (and vetoes the turn on the Codex runtime, where nothing
+could block), ``propose_plan`` ends it.
 
 Documented surfaces only: three hooks (``post_compaction``, ``pre_llm_call``, ``pre_tool_call``), no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
@@ -195,14 +196,22 @@ def on_pre_tool_call(tool_name: Any = "", session_id: Any = "", conversation_id:
 
     Stock Hermes passes ``session_id`` and ``conversation_id`` (hermes_cli/plugins.py:1133-1136); a delegated child reports its parent's
     ``conversation_id``, so a subagent cannot step out of plan mode. A hook that raises is blocked by Hermes (fail closed,
-    hermes_cli/plugins_dispatch.py:322-324); a database error is also a block, decided in ``plan_mode.block_message``.
+    hermes_cli/plugins_dispatch.py:322-324); a database error is also a block, decided in ``plan_mode.block_message``
+    and only for a chat that has a plan-mode marker (or when the marker cannot be read either).
     """
     message = plan_mode.block_message(tool_name, session_id, conversation_id)
     return {"action": "block", "message": message} if message else None
 
 
 def on_pre_llm_call(session_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
-    """While plan mode is on for this session, tell the model it is planning. Adds nothing otherwise, and on any error."""
+    """While plan mode is on for this session, tell the model it is planning. Adds nothing otherwise, and on any error.
+
+    On the Codex runtime (``model.openai_runtime: codex_app_server``, or a config that cannot be read) plan mode cannot be enforced, so the turn
+    is vetoed with a message instead (stock: agent/turn_context.py:906-914 collects the veto, agent/conversation_loop.py:1621-1623 ends the turn).
+    """
+    message = plan_mode.turn_block_message(session_id)
+    if message:
+        return {"action": "block", "message": message}
     context = plan_mode.context_for(session_id)
     return {"context": context} if context else None
 

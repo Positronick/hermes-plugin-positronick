@@ -502,8 +502,9 @@ def app_chat_get(session_id: str) -> JSONResponse:
 
 # -- plan mode (D-C2) --------------------------------------------------------------------------------------------------
 # The app switches plan mode for a chat's stored session id (before it sends a prompt, and off again on Approve). The flag is read by the
-# plugin's pre_tool_call hook in whichever process runs the chat. A bad id is 400 {"error": "bad_session_id"}; a store that cannot be read or
-# written is 503, never "off": the app must not show plan mode as off when the answer is unknown.
+# plugin's pre_tool_call hook in whichever process runs the chat. A bad id is 400 {"error": "bad_session_id"}; a store (database or marker) that
+# cannot be read or written is 503, never "off": the app must not show plan mode as off when the answer is unknown. ON on the Codex runtime is
+# 409 {"error": "plan_mode_unsupported_runtime"}; OFF for an id that is in no plan-mode lineage is 404 {"error": "not_in_plan_mode"}.
 @router.put("/plan-mode/{session_id}")
 def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSONResponse:
     try:
@@ -515,9 +516,29 @@ def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSO
     except ValueError as exc:
         return _app_chat_error("bad_on", str(exc), 400)
     try:
-        return JSONResponse(plan_mode.set_mode(session_id, on))
+        if on:
+            # Codex's own shell and apply_patch skip pre_tool_call, so plan mode cannot hold there: refuse rather than show "on" (the same
+            # check vetoes the turn in pre_llm_call, which also covers a bot of another profile than this dashboard's).
+            if _codex_runtime():
+                return _app_chat_error("plan_mode_unsupported_runtime",
+                                       "Plan mode cannot be enforced on the Codex runtime (model.openai_runtime is codex_app_server). "
+                                       "Switch with /codex-runtime auto.", 409)
+            return JSONResponse(plan_mode.set_mode(session_id, True))
+        if not plan_mode.turn_off(session_id):
+            return _app_chat_error("not_in_plan_mode", "No chat of this id's lineage is in plan mode, so nothing was switched off.", 404)
+        return JSONResponse(plan_mode.get_mode(session_id))
     except sqlite3.Error as exc:
         return _app_chat_error("store_unavailable", f"The plugin's database could not be written: {exc}", 503)
+    except OSError as exc:
+        return _app_chat_error("store_unavailable", f"The plan-mode marker could not be written or removed: {exc}", 503)
+
+
+def _codex_runtime() -> bool:
+    """True when this process's Hermes config selects the Codex runtime. An unreadable config is not a refusal here (the turn is vetoed later)."""
+    try:
+        return plan_mode.configured_runtime() == "codex_app_server"
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @router.get("/plan-mode/{session_id}")
