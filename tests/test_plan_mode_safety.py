@@ -306,6 +306,15 @@ class MarkerTest(SafetyTest):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM plan_mode").fetchone()[0], 0, "no row without its marker")
         self.assertEqual(self.http.get(f"{self.base}/sess-1").json(), {"on": False, "since": None})
 
+    def test_a_failing_marker_write_alone_fails_the_put_and_writes_no_row(self):
+        """The write itself fails (disk full), the directory is fine: the PUT is 503 and no row is written."""
+        with mock.patch.object(self.plan, "_write_marker", side_effect=OSError(28, "No space left on device")):
+            response = self.http.put(f"{self.base}/sess-1", json={"on": True})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"], "store_unavailable")
+        self.assertFalse(self.plan.is_on("sess-1"))
+        self.assertEqual(self.http.get(f"{self.base}/sess-1").json(), {"on": False, "since": None})
+
     def test_a_database_failure_on_on_removes_the_marker_it_just_wrote(self):
         with mock.patch.object(self.plan.ticket_meta, "connect", side_effect=sqlite3.OperationalError("locked")):
             response = self.http.put(f"{self.base}/sess-1", json={"on": True})
