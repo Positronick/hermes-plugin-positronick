@@ -184,7 +184,8 @@ def _switch_on(session_id: str) -> None:
 def turn_off(session_id: Any) -> bool:
     """Switch plan mode off for this id and its whole lineage. True when something was on (a row or a marker of any lineage id), False when
     there was nothing to clear: the caller holds an id that is in no plan-mode lineage (the route answers 404 ``not_in_plan_mode``).
-    Raises sqlite3.Error or OSError; the rows go first, so a failure never leaves plan mode off with its marker missing."""
+    Raises sqlite3.Error or OSError. The rows go first, then the markers: a marker that cannot be removed leaves a stray marker (read only when the database fails) and the
+    route answers 503; the retry finds the stray marker, counts it as on, and clears it."""
     session_id = validate_session_id(session_id)
     with _connection() as conn:
         # Off clears the whole lineage in ONE statement (atomic against a compaction writing a link at the same moment): the id given,
@@ -227,7 +228,8 @@ def copy_state(old: Any, new: Any) -> bool:
     """Carry an ``on`` row from ``old`` to ``new`` (a compressed chat gets a new session id). True when a row was written.
     Nothing happens for an empty or equal id, or when ``old`` is not on. An existing row of ``new`` is kept.
     When ``old`` is on, the link old -> new is recorded (even when ``new`` already has a row), so that ``set_mode(off)`` for either id clears both:
-    the hook matches the session id OR the conversation id (the lineage root), so both ids can block."""
+    the hook matches the session id OR the conversation id (the lineage root), so both ids can block. The new id's marker is written first (best effort: a
+    failure is swallowed, the row is still copied and enforced while the database reads)."""
     if not isinstance(old, str) or not isinstance(new, str) or not old or not new or old == new:
         return False
     validate_session_id(new)
