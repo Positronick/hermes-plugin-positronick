@@ -175,7 +175,7 @@ class HotLoadTest(unittest.TestCase):
         runtime.apply_and_record = broken
         ctx = FakeCtx()
         plugin.register(ctx)
-        self.assertEqual([name for kind, name in ctx.order if kind == "tool"], ["ticket_meta_get", "ticket_meta_set", "pins_list"])
+        self.assertEqual([name for kind, name in ctx.order if kind == "tool"], ["ticket_meta_get", "ticket_meta_set", "pins_list", "propose_plan"])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
 ``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
-``proxy_settings.py``; ``app_chats`` is created on every open and used by ``app_chats.py``), so either module can open a database the other created.
+``proxy_settings.py``; ``app_chats`` and ``plan_mode`` are created on every open and used by ``app_chats.py`` and ``plan_mode.py``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -115,6 +115,12 @@ CREATE TABLE IF NOT EXISTS app_chats (
     session_id  TEXT PRIMARY KEY,
     marked_at   REAL NOT NULL,
     app_version TEXT
+);
+-- plan mode (D-C2): one row per chat the app switched plan mode on or off for. No row = off. "on" is quoted: ON is an SQL keyword.
+CREATE TABLE IF NOT EXISTS plan_mode (
+    session_id TEXT PRIMARY KEY,
+    "on"       INTEGER NOT NULL,
+    since      REAL
 );
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """

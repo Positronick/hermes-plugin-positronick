@@ -18,6 +18,7 @@ Routes:
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
   /app-chats/{session_id} -> PUT marks a chat as made by the Positronick app, GET {marked} (D-C8; the prompt hint keys on it)
+  /plan-mode/{session_id} -> PUT {on} switches plan mode for a chat, GET {on, since} (D-C2; the pre_tool_call hook keys on it)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -101,9 +102,23 @@ def _load_app_chats():
     return module
 
 
+def _load_plan_mode():
+    """Load plan_mode.py by path, reusing sys.modules (it reuses the ticket_meta and app_chats modules loaded above)."""
+    name = "positronick_plan_mode"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "plan_mode.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
 pins = _load_pins()
 app_chats = _load_app_chats()
+plan_mode = _load_plan_mode()
 proxy_settings = _load_proxy_settings()
 
 PRODUCTION_ORIGIN = "https://positronick.com"
@@ -481,5 +496,37 @@ def app_chat_get(session_id: str) -> JSONResponse:
         return _app_chat_error("bad_session_id", str(exc), 400)
     try:
         return JSONResponse({"marked": app_chats.is_app_chat(session_id)})
+    except sqlite3.Error as exc:
+        return _app_chat_error("store_unavailable", f"The plugin's database could not be read: {exc}", 503)
+
+
+# -- plan mode (D-C2) --------------------------------------------------------------------------------------------------
+# The app switches plan mode for a chat's stored session id (before it sends a prompt, and off again on Approve). The flag is read by the
+# plugin's pre_tool_call hook in whichever process runs the chat. A bad id is 400 {"error": "bad_session_id"}; a store that cannot be read or
+# written is 503, never "off": the app must not show plan mode as off when the answer is unknown.
+@router.put("/plan-mode/{session_id}")
+def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    try:
+        plan_mode.validate_session_id(session_id)
+    except ValueError as exc:
+        return _app_chat_error("bad_session_id", str(exc), 400)
+    try:
+        on = plan_mode.validate_on((body or {}).get("on"))
+    except ValueError as exc:
+        return _app_chat_error("bad_on", str(exc), 400)
+    try:
+        return JSONResponse(plan_mode.set_mode(session_id, on))
+    except sqlite3.Error as exc:
+        return _app_chat_error("store_unavailable", f"The plugin's database could not be written: {exc}", 503)
+
+
+@router.get("/plan-mode/{session_id}")
+def plan_mode_get(session_id: str) -> JSONResponse:
+    try:
+        plan_mode.validate_session_id(session_id)
+    except ValueError as exc:
+        return _app_chat_error("bad_session_id", str(exc), 400)
+    try:
+        return JSONResponse(plan_mode.get_mode(session_id))
     except sqlite3.Error as exc:
         return _app_chat_error("store_unavailable", f"The plugin's database could not be read: {exc}", 503)

@@ -384,8 +384,8 @@ class ToolsTest(TempHome):
     def call(self, name, args):
         return json.loads(self.ctx.tools[name]["handler"](args))
 
-    def test_register_registers_all_three_tools_and_the_prompt_section(self):
-        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "ticket_meta_get", "ticket_meta_set"])
+    def test_register_registers_the_four_tools_and_the_prompt_section(self):
+        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "propose_plan", "ticket_meta_get", "ticket_meta_set"])
         for entry in self.ctx.tools.values():
             self.assertEqual(entry["toolset"], "positronick")
             self.assertEqual(entry["schema"]["parameters"]["type"], "object")

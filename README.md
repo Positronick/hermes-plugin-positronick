@@ -23,9 +23,9 @@ Positronick Agent's companion plugin for Hermes.
 - REST routes under `/api/plugins/positronick/` (behind Hermes's normal dashboard auth):
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
-  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`.
-- Three agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`) and one system-prompt
-  section, plus the render-hint section (below). One `post_compaction` observer hook; no slash commands, CLI commands or dashboard tab.
+  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`.
+- Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
+  section, plus the render-hint section (below). Hooks: `post_compaction` (observer), `pre_llm_call` and `pre_tool_call` (plan mode, below); no slash commands, CLI commands or dashboard tab.
 
 ## Ticket meta (v0.2)
 ### What it stores
@@ -206,6 +206,21 @@ The section `positronick-render` (<= 2,000 characters) tells the model that Mark
 `client` label is `positronick-app` (the attached gateway passes it; the dashboard gateway does not). Every other chat, and any database error, gets
 nothing. The prompt is built on a chat's first turn and frozen, so mark a chat before its first prompt. A `post_compaction` hook copies the mark
 from the old session id to the new one. A mark is a label: it adds text and unlocks no tool.
+
+## Plan mode
+`PUT /api/plugins/positronick/plan-mode/<session_id>` (body `{on: boolean}`) answers `{on, since}`; `GET` answers the same. `<session_id>` is the
+create answer's `stored_session_id` (same rule as app chats; a bad id is 400 `bad_session_id`, a body without a boolean `on` is 400 `bad_on`, an
+unreadable store is 503 `store_unavailable`, never "off"). The flag is a row of table `plan_mode` in `data.db` (no cache; no row = off).
+
+While it is on for a chat (matched on the hook's `session_id` or `conversation_id`):
+- `pre_tool_call` blocks every tool that is not one of `read_file, search_files, web_search, web_extract, session_search, skill_view, skills_list,
+  vision_analyze, todo_list, clarify, propose_plan, ticket_meta_get, pins_list` (unknown and MCP tools included). **The shell (`terminal`) is blocked
+  entirely.** The tool's result is `Plan mode is on: <tool> can change things, so it is not run. Read and plan only, then call propose_plan.` If the
+  database cannot be read the answer is "unknown", and unknown blocks (fail closed); the allowlisted tools never need the database.
+- `pre_llm_call` adds one line: `PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop.` (a database error adds nothing; the block still holds).
+- The tool `propose_plan` takes `{title <=120, summary? <=1,000, steps: [{id, content <=400, parent?}] 1..40, plan_markdown? <=12,000, questions? <=5}`,
+  changes nothing, and answers `Plan shown to the person. Stop here and wait for their reply; do not start the work.` The app draws the plan from the call's arguments.
+- `post_compaction` copies an `on` row to the compressed chat's new session id. Turning plan mode off is the app's job (`PUT {on:false}`); `propose_plan` does not.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),

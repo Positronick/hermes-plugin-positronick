@@ -214,7 +214,7 @@ class PluginFilesTest(unittest.TestCase):
         self.assertIn("name: positronick", text)
         self.assertIn('requires_hermes: ">=0.23"', text)
 
-    def test_register_adds_only_the_tools_the_two_prompt_sections_and_the_post_compaction_hook(self):
+    def test_register_adds_only_the_tools_the_two_prompt_sections_and_the_three_hooks(self):
         spec = importlib.util.spec_from_file_location("positronick_plugin", ROOT / "__init__.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -226,9 +226,11 @@ class PluginFilesTest(unittest.TestCase):
                 return lambda *a, **k: None
 
         module.register(Ctx())
-        self.assertEqual(calls, ["register_tool", "register_tool", "register_tool",
-                                 "register_system_prompt_section", "register_system_prompt_section", "register_hook"],
-                         "three tools, the ticket-meta and render-hint prompt sections and the post_compaction hook; no commands")
+        self.assertEqual(calls, ["register_tool", "register_tool", "register_tool", "register_tool",
+                                 "register_system_prompt_section", "register_system_prompt_section",
+                                 "register_hook", "register_hook", "register_hook"],
+                         "four tools (three plus propose_plan), the ticket-meta and render-hint prompt sections and the post_compaction, "
+                         "pre_llm_call and pre_tool_call hooks; no commands")
 
     def test_it_imports_no_hermes_internals_at_module_level(self):
         source = (ROOT / "dashboard" / "plugin_api.py").read_text()

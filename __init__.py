@@ -39,6 +39,7 @@ HELPER_MODULES = (
     ("positronick_proxy_settings", "proxy_settings.py"),
     ("positronick_proxy_runtime", "proxy_runtime.py"),
     ("positronick_app_chats", "app_chats.py"),
+    ("positronick_plan_mode", "plan_mode.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -134,6 +135,14 @@ def _load_app_chats():
 
 app_chats = _load_app_chats()
 
+
+def _load_plan_mode():
+    """Load plan_mode.py by path (same module name and path as dashboard/plugin_api.py)."""
+    return _load_helper("positronick_plan_mode", "plan_mode.py")
+
+
+plan_mode = _load_plan_mode()
+
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
 RENDER_SECTION_MAX_CHARS = 2000
@@ -172,6 +181,27 @@ def on_post_compaction(session_id: Any = "", old_session_id: Any = "", **_kwargs
         app_chats.copy_mark(old_session_id, session_id)
     except Exception:  # noqa: BLE001
         pass
+    try:  # plan mode too: a compressed chat must not slip out of it (spec card 3). Its own try: one failure must not skip the other.
+        plan_mode.copy_state(old_session_id, session_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def on_pre_tool_call(tool_name: Any = "", session_id: Any = "", conversation_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
+    """Plan mode (D-C5): block every tool that is not on the read-only allowlist while plan mode is on for this chat.
+
+    Stock Hermes passes ``session_id`` and ``conversation_id`` (hermes_cli/plugins.py:1133-1136); a delegated child reports its parent's
+    ``conversation_id``, so a subagent cannot step out of plan mode. A hook that raises is blocked by Hermes (fail closed,
+    hermes_cli/plugins_dispatch.py:322-324); a database error is also a block, decided in ``plan_mode.block_message``.
+    """
+    message = plan_mode.block_message(tool_name, session_id, conversation_id)
+    return {"action": "block", "message": message} if message else None
+
+
+def on_pre_llm_call(session_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
+    """While plan mode is on for this session, tell the model it is planning. Adds nothing otherwise, and on any error."""
+    context = plan_mode.context_for(session_id)
+    return {"context": context} if context else None
 
 
 def _env(name: str) -> str:
@@ -361,6 +391,51 @@ PINS_LIST_SCHEMA = {
 }
 
 
+def make_propose_plan_handler():
+    def handle_propose_plan(args: Dict[str, Any], **_kwargs: Any) -> str:
+        """D-C3. The app draws the plan from this call's arguments (``tool.start.args``); the result only tells the model to stop."""
+        try:
+            plan_mode.validate_plan(args)
+        except ValueError as exc:
+            return _error(str(exc))
+        return plan_mode.PROPOSE_PLAN_RESULT
+
+    return handle_propose_plan
+
+
+PROPOSE_PLAN_SCHEMA = {
+    "name": "propose_plan",
+    "description": ("End plan mode: show the person your plan as a card they can approve. Call it once, when you have read enough, then stop "
+                    "and wait for their reply; do not start the work. It changes nothing."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Short title of the plan, at most 120 characters."},
+            "summary": {"type": "string", "description": "One paragraph on what the plan does and why, at most 1,000 characters."},
+            "steps": {
+                "type": "array", "minItems": 1, "maxItems": 40,
+                "description": "The steps in order, 1 to 40. A sub-step names its parent step's id in `parent`.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Short unique id of the step, e.g. \"1\" or \"1a\"."},
+                        "content": {"type": "string", "description": "What the step does, at most 400 characters."},
+                        "parent": {"type": "string", "description": "The id of the step this one belongs under (optional)."},
+                    },
+                    "required": ["id", "content"],
+                    "additionalProperties": False,
+                },
+            },
+            "plan_markdown": {"type": "string", "description": "The full plan in Markdown, at most 12,000 characters (optional)."},
+            "questions": {"type": "array", "maxItems": 5, "items": {"type": "string"},
+                          "description": "Open questions for the person, at most 5 (optional)."},
+        },
+        "required": ["title", "steps"],
+        "additionalProperties": False,
+    },
+}
+
+
 def register(ctx) -> None:
     handle_get, handle_set, handle_pins_list = make_handlers(ctx)
     handle = ctx.register_tool(name="ticket_meta_get", toolset=TOOLSET, schema=TICKET_META_GET_SCHEMA,
@@ -369,6 +444,8 @@ def register(ctx) -> None:
                       handler=handle_set, emoji="📐")
     ctx.register_tool(name="pins_list", toolset=TOOLSET, schema=PINS_LIST_SCHEMA,
                       handler=handle_pins_list, emoji="📌")
+    ctx.register_tool(name="propose_plan", toolset=TOOLSET, schema=PROPOSE_PLAN_SCHEMA,
+                      handler=make_propose_plan_handler(), emoji="📋")
     ctx.register_system_prompt_section(id=SYSTEM_PROMPT_SECTION_ID, content=SYSTEM_PROMPT_CONTENT,
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
     ctx.register_system_prompt_section(id=RENDER_SECTION_ID, content=render_hint, max_chars=RENDER_SECTION_MAX_CHARS)
@@ -399,3 +476,11 @@ def register(ctx) -> None:
         ctx.register_hook("post_compaction", on_post_compaction)
     except Exception:  # noqa: BLE001 - no hook on this Hermes: a compressed chat just loses its hint
         pass
+
+    # Plan mode (D-C2/D-C5, spec card 3). Each hook has its own try: a Hermes without one of them must not lose the other. A Hermes that
+    # refuses pre_tool_call cannot enforce plan mode (requires_hermes >=0.23 has the hook).
+    for hook_name, callback in (("pre_llm_call", on_pre_llm_call), ("pre_tool_call", on_pre_tool_call)):
+        try:
+            ctx.register_hook(hook_name, callback)
+        except Exception:  # noqa: BLE001
+            pass
