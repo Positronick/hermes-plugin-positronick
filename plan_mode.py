@@ -12,7 +12,8 @@ for the session or conversation id means "not in plan mode" (a broken database m
 and a marker that cannot be read either means blocked. The allowlisted tools never touch the database or the markers.
 
 Codex runtime: Codex's own shell and apply_patch never reach ``pre_tool_call``, so plan mode cannot be enforced there. ``turn_block_message``
-(used by ``pre_llm_call``) refuses the turn of a plan-mode chat when ``model.openai_runtime`` is ``codex_app_server``, when the route stored on the
+(used by ``pre_llm_call``) refuses the turn of a plan-mode chat when ANY selector in the config says ``codex_app_server`` (``model.openai_runtime`` /
+``model.api_mode``, any ``providers.*`` or ``custom_providers[]`` entry, any fallback entry: ``_any_entry_says_codex``), when the route stored on the
 chat's session row says so (a resumed chat keeps it after ``/codex-runtime auto``), or when either cannot be read.
 """
 from __future__ import annotations
@@ -45,8 +46,11 @@ ALLOWED_TOOLS = D_C5_TOOLS | BRIDGE_READ_TOOLS
 BLOCKED_MESSAGE = "Plan mode is on: {tool} can change things, so it is not run. Read and plan only, then call propose_plan."
 UNKNOWN_MESSAGE = ("Plan mode could not be checked ({reason}), so {tool} is not run. Read and plan only, then call propose_plan.")
 PLAN_CONTEXT = "PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop."
-CODEX_MESSAGE = ("Plan mode is on, but this chat runs on the Codex runtime ({reason}), where Codex's own shell and file edits cannot be stopped, "
+CODEX_MESSAGE = ("Plan mode is on, but this chat may run on the Codex runtime ({reason}), where Codex's own shell and file edits cannot be stopped, "
                  "so this turn is not run. Turn plan mode off, or switch with /codex-runtime auto.")
+# The 409 of ``PUT on`` opens with this sentence (Daneel's ruling on t_63a8e7e7, option A): the README says the same.
+CODEX_REFUSAL = ("Plan mode is off on this Hermes while any provider or fallback in its config uses the Codex runtime (`codex_app_server`): "
+                 "Codex's own tools can't be blocked.")
 PROPOSE_PLAN_RESULT = "Plan shown to the person. Stop here and wait for their reply; do not start the work."
 
 # D-C3 caps. The spec gives no cap for a step id or a question's length: 64 and 400 are this module's choice.
@@ -310,57 +314,49 @@ def _entry_says_codex(entry: Dict[str, Any]) -> bool:
     return any(_says_codex(entry.get(key)) for key in _ENTRY_MODE_KEYS)
 
 
-def _provider_names(*identities: Any) -> frozenset:
-    """Every name stock lets a request use for one configured provider: ``hermes_cli/providers.py:530-543`` ``custom_provider_aliases`` (the
-    lower-cased name, its dash form, the ``custom:`` slug of that, and the bare suffix of a ``custom:`` name), copied here so a test can run without
-    Hermes importable. Extra aliases would only make this stricter."""
-    names = set()
-    for identity in identities:
-        raw = str(identity or "").strip().lower()
-        if not raw:
-            continue
-        dashed = raw.replace(" ", "-")
-        names.update({raw, dashed, dashed if dashed.startswith("custom:") else f"custom:{dashed}"})
-        if dashed.startswith("custom:") and dashed.split(":", 1)[1]:
-            names.update({dashed.split(":", 1)[1], f"custom:{dashed}"})
-    return frozenset(names)
+def _section(cfg: Dict[str, Any], key: str, kinds: tuple, shape: str) -> Any:
+    """``cfg[key]`` when it can be scanned (empty or one of ``kinds``), else raise: an unscannable section is unknown, and unknown vetoes."""
+    value = cfg.get(key)
+    if value and not isinstance(value, kinds):
+        raise RuntimeError(f"{key} is a {type(value).__name__}, not {shape}")
+    return value or ()
 
 
-def _active_provider_entry_says_codex(cfg: Dict[str, Any], model: Any) -> bool:
-    """True when the entry of the provider this chat is configured to use selects the Codex runtime: ``providers.<name>`` and the legacy
-    ``custom_providers`` list, found the way stock finds them (hermes_cli/runtime_provider_custom.py:232-256 ``_select_named_custom_provider``:
-    the request is ``model.provider``, else ``HERMES_INFERENCE_PROVIDER``, hermes_cli/runtime_provider.py:602-614; it is lower-cased and
-    dashed, ``auto`` or empty names no entry; ``providers`` is scanned at :148-180 and ``custom_providers`` at :183-199, both by
-    ``custom_provider_aliases`` of the entry's name and key). Raises when a section has a shape that cannot be scanned. Stricter than stock on
-    purpose: any matching entry counts (stock takes the first), ``enabled: false`` and a missing endpoint do not hide an entry, and a built-in's
-    name is not exempt (stock skips these entries, :131-145)."""
-    requested = model.get("provider") if isinstance(model, dict) else None
-    requested = str(requested).strip() if requested is not None else ""
-    if not requested:
-        requested = os.environ.get("HERMES_INFERENCE_PROVIDER", "").strip()
-    wanted = requested.lower().replace(" ", "-")
-    if not wanted or wanted == "auto":
-        return False
-    providers = cfg.get("providers")
-    if providers and not isinstance(providers, dict):
-        raise RuntimeError(f"providers is a {type(providers).__name__}, not a mapping")
-    for key, entry in (providers or {}).items():
-        if isinstance(entry, dict) and wanted in _provider_names(entry.get("name") or key, key) and _entry_says_codex(entry):
+def _any_entry_says_codex(cfg: Dict[str, Any]) -> bool:
+    """True when ANY provider entry or fallback entry anywhere in the config selects the Codex runtime (option A, Daneel's ruling on t_63a8e7e7:
+    plan mode no longer works out which provider a chat will use, it refuses when any selector could be it). Stock picks the provider per chat,
+    not only from ``model.provider``: a launch flag (``HERMES_TUI_PROVIDER``, hermes_cli/main_tui_launch.py:611 -> tui_gateway/agent_factory.py:57-59,
+    579,584), a composer pick on ``session.create`` (tui_gateway/methods_session_model_guard.py:39 -> agent_factory.py:556-558) and the fallback
+    chain (agent_factory.py:523-537; route_binding.py:32,69 via ``_fallback_api_mode_hint``, agent/chat_completion_helpers.py:1811-1819; the turn
+    stays on the fallback while the primary cools down, agent/agent_runtime_helpers.py:1423-1424). So every one of these counts, active or not:
+    every ``providers.<p>`` entry, every legacy ``custom_providers[]`` entry (keys ``api_mode``, ``transport``, ``apiMode``: ``_ENTRY_MODE_KEYS``),
+    and every ``fallback_providers[]`` entry and the legacy ``fallback_model`` (a mapping, or a list like stock's ``_iter_fallback_entries``,
+    hermes_cli/fallback_config.py:100-118,128-141) by its own keys. The provider entry a fallback names needs no lookup: all entries already count.
+    A built-in provider named by ``HERMES_TUI_PROVIDER`` / ``HERMES_INFERENCE_PROVIDER`` adds nothing: no built-in's DEFAULT runtime is
+    ``codex_app_server`` (stock's table, hermes_cli/providers.py:31-36,61: ``openai-codex``/``openai-api``/``xai`` are ``codex_responses``, a different
+    runtime that runs through ``pre_tool_call``), and ``model.openai_runtime`` is read above whichever provider is requested. Raises when a section
+    has a shape that cannot be scanned. Stricter than stock on purpose: ``enabled: false``, a missing endpoint and a built-in's name do not hide
+    an entry."""
+    providers = _section(cfg, "providers", (dict,), "a mapping")
+    for entry in (providers.values() if providers else ()):
+        if isinstance(entry, dict) and _entry_says_codex(entry):
             return True
-    legacy = cfg.get("custom_providers")
-    if legacy and not isinstance(legacy, list):
-        raise RuntimeError(f"custom_providers is a {type(legacy).__name__}, not a list")
-    for entry in legacy or []:
-        if isinstance(entry, dict) and wanted in _provider_names(entry.get("name"), entry.get("provider_key")) and _entry_says_codex(entry):
+    for entry in _section(cfg, "custom_providers", (list,), "a list"):
+        if isinstance(entry, dict) and _entry_says_codex(entry):
             return True
+    for key in ("fallback_providers", "fallback_model"):
+        entries = _section(cfg, key, (list, dict), "a list or a mapping")
+        for entry in ([entries] if isinstance(entries, dict) else entries):
+            if isinstance(entry, dict) and _entry_says_codex(entry):
+                return True
     return False
 
 
 def configured_runtime() -> str:
-    """``codex_app_server`` when this process's Hermes config selects the Codex runtime, else ``auto``. Four places select it: ``model.openai_runtime``
+    """``codex_app_server`` when this process's Hermes config selects the Codex runtime ANYWHERE, else ``auto``: ``model.openai_runtime``
     (hermes_cli/codex_runtime_switch.py:55-63, applied at hermes_cli/runtime_provider.py:357-361), an explicit ``model.api_mode``
-    (agent/agent_init.py:271-282 accepts ``codex_app_server`` there), and the ``api_mode`` / ``transport`` of the active provider's own entry in
-    ``providers.<model.provider>`` or the legacy ``custom_providers`` list (hermes_cli/runtime_provider_custom.py:177,197,642; run at
+    (agent/agent_init.py:271-282 accepts ``codex_app_server`` there), and the ``api_mode`` / ``transport`` of any provider or fallback entry
+    (``_any_entry_says_codex``: hermes_cli/runtime_provider_custom.py:177,197,642; agent/chat_completion_helpers.py:1811-1819; run at
     agent/agent_init.py:271-284 and agent/conversation_loop.py:1625). Raises when the config cannot be read (Hermes not importable, or stock served
     its fail-open fallback ``FailedConfigRead``) or has a shape that cannot be scanned: the caller treats that as unknown. It never calls stock's
     ``resolve_runtime_provider()``, which has side effects (hermes_cli/runtime_provider.py:1131 may install a plugin and it resolves credentials)."""
@@ -378,7 +374,7 @@ def configured_runtime() -> str:
         for key in ("openai_runtime", "api_mode"):
             if str(model.get(key) or "").strip().lower() == CODEX:
                 return CODEX
-    return CODEX if _active_provider_entry_says_codex(cfg, model) else "auto"
+    return CODEX if _any_entry_says_codex(cfg) else "auto"
 
 
 def stored_runtime(*ids: Any) -> str:
@@ -412,7 +408,7 @@ def codex_reason(*ids: Any) -> Optional[str]:
     config or a stored route cannot be read: the caller decides what unknown means. The stored routes are read only for a chat the caller
     already knows may be in plan mode (or is about to put there)."""
     if configured_runtime() == "codex_app_server":
-        return "the config selects codex_app_server"
+        return "a provider or fallback in the config selects codex_app_server"
     if stored_runtime(*ids) == "codex_app_server":
         return "the chat's stored route is codex_app_server"
     return None

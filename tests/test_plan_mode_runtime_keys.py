@@ -7,7 +7,9 @@ imported, so the suite stays hermetic; the dev probe (not in the suite) compares
 
 Stock selects Codex from: ``model.openai_runtime`` (runtime_provider.py:357-361), ``model.api_mode`` (agent/agent_init.py:271-284), and the
 ``api_mode`` / ``transport`` of the provider entry the request names (``providers.<p>``: runtime_provider_custom.py:177; legacy
-``custom_providers``: :197, folded by config_providers.py:243).
+``custom_providers``: :197, folded by config_providers.py:243). Which entry a chat requests is not decided by ``model.provider`` alone: a launch
+flag (``HERMES_TUI_PROVIDER``), a composer pick and the fallback chain pick others (t_8e1601f3, QA's Q5a-Q6 on 64b70df). Daneel's ruling (option A):
+ANY such selector anywhere in the config counts, active or not, so the table has no "a non-active provider is not Codex" row any more.
 
 Everything runs against a TEMP HERMES_HOME.
 Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_plan_mode_runtime_keys -v
@@ -106,25 +108,79 @@ TABLE = [
         providers:
           myprov: {api: "https://x"}
         """, CODEX),
+    row("model.provider auto and an entry named auto says codex: every entry counts", """
+        model: {provider: auto}
+        providers:
+          auto: {api: "https://x", api_mode: codex_app_server}
+        """, CODEX),
     row("provider named only by HERMES_INFERENCE_PROVIDER (no model.provider)", """
         model: {default: gpt-5}
         providers:
           myprov: {api: "https://x", api_mode: codex_app_server}
         """, CODEX, {"HERMES_INFERENCE_PROVIDER": "myprov"}),
-    # -- not Codex ----------------------------------------------------------------------------------------------------
+    # -- option A: a NON-active provider counts (a launch flag, a composer pick or a fallback can pick it) ---------------
     row("a NON-active provider says codex (providers)", """
         model: {provider: myprov, default: gpt-5}
         providers:
           myprov: {api: "https://x", api_mode: chat_completions}
           other: {api: "https://y", api_mode: codex_app_server}
-        """, AUTO),
+        """, CODEX),
     row("a NON-active provider says codex (custom_providers)", """
         model: {provider: myprov}
         providers:
           myprov: {api: "https://x"}
         custom_providers:
           - {name: other, base_url: "https://y", api_mode: codex_app_server}
-        """, AUTO),
+        """, CODEX),
+    row("a provider entry says codex and no model.provider names anything", """
+        model: {default: gpt-5}
+        providers:
+          myprov: {api: "https://x", api_mode: codex_app_server}
+        """, CODEX),
+    row("a disabled provider entry says codex (stock skips it; this is stricter)", """
+        model: {provider: openrouter}
+        providers:
+          myprov: {api: "https://x", api_mode: codex_app_server, enabled: false}
+        """, CODEX),
+    row("Q6 requested provider: HERMES_TUI_PROVIDER names the codex entry, model.provider is another", """
+        model: {provider: openrouter, default: gpt-5}
+        providers:
+          myprov: {api: "https://x", api_mode: codex_app_server}
+        """, CODEX, {"HERMES_TUI_PROVIDER": "myprov"}),
+    row("Q5a fallback_providers names a providers entry that says codex", """
+        model: {provider: anthropic, default: claude-x}
+        fallback_providers:
+          - {provider: myprov, model: gpt-5}
+        providers:
+          myprov: {api: "https://x", api_mode: codex_app_server}
+        """, CODEX),
+    row("Q5b legacy fallback_model (a mapping) names a custom_providers entry that says codex", """
+        model: {provider: anthropic, default: claude-x}
+        fallback_model: {provider: legacy-one, model: gpt-5}
+        custom_providers:
+          - {name: legacy-one, base_url: "https://x", transport: codex_app_server}
+        """, CODEX),
+    row("Q5c fallback_providers entry with its own api_mode, no providers entry", """
+        model: {provider: anthropic, default: claude-x}
+        fallback_providers:
+          - {provider: openrouter, model: gpt-5, api_mode: codex_app_server}
+        """, CODEX),
+    row("fallback_providers entry with its own transport, the second of two", """
+        model: {provider: anthropic}
+        fallback_providers:
+          - {provider: openrouter, model: a, api_mode: chat_completions}
+          - {provider: openrouter, model: b, transport: " Codex_App_Server "}
+        """, CODEX),
+    row("legacy fallback_model (a mapping) with its own api_mode", """
+        model: {provider: anthropic}
+        fallback_model: {provider: openrouter, model: gpt-5, api_mode: codex_app_server}
+        """, CODEX),
+    row("legacy fallback_model as a list with its own apiMode", """
+        model: {provider: anthropic}
+        fallback_model:
+          - {provider: openrouter, model: gpt-5, apiMode: codex_app_server}
+        """, CODEX),
+    # -- not Codex ----------------------------------------------------------------------------------------------------
     row("the active provider has its own, different mode", """
         model: {provider: myprov}
         providers:
@@ -138,16 +194,6 @@ TABLE = [
         """, AUTO),
     row("empty config", "{}\n", AUTO),
     row("model is a plain string", "model: gpt-5\n", AUTO),
-    row("provider auto never names an entry", """
-        model: {provider: auto}
-        providers:
-          auto: {api: "https://x", api_mode: codex_app_server}
-        """, AUTO),
-    row("no provider named anywhere: no entry is the active one", """
-        model: {default: gpt-5}
-        providers:
-          myprov: {api: "https://x", api_mode: codex_app_server}
-        """, AUTO),
     row("an entry that is not a mapping is skipped", """
         model: {provider: myprov}
         providers:
@@ -160,7 +206,26 @@ TABLE = [
         providers:
           myprov: {api: "https://x", api_mode: 5, transport: [codex_app_server]}
         """, AUTO),
+    row("fallback entries that name no codex anywhere", """
+        model: {provider: anthropic, default: claude-x}
+        fallback_providers:
+          - {provider: openrouter, model: gpt-5, api_mode: chat_completions}
+          - not-a-mapping
+        fallback_model: {provider: myprov, model: gpt-5}
+        providers:
+          myprov: {api: "https://x", api_mode: codex_responses}
+        """, AUTO),
+    row("HERMES_TUI_PROVIDER names a built-in whose default runtime is not codex_app_server (stock's table has none)", """
+        model: {provider: openrouter, default: gpt-5}
+        """, AUTO, {"HERMES_TUI_PROVIDER": "openai-codex", "HERMES_INFERENCE_PROVIDER": "openai"}),
+    row("HERMES_TUI_PROVIDER names a built-in and model.openai_runtime is codex_app_server", """
+        model: {provider: openrouter, default: gpt-5, openai_runtime: codex_app_server}
+        """, CODEX, {"HERMES_TUI_PROVIDER": "openai"}),
     # -- unknown: the caller vetoes a may-be-plan chat -----------------------------------------------------------------
+    row("fallback_providers is a string, not a list or mapping", """
+        model: {provider: openrouter}
+        fallback_providers: openrouter
+        """, VETO),
     row("corrupt YAML", "model: [unclosed\n  x: : :\n", VETO),
     row("providers is a list", """
         model: {provider: myprov}
@@ -209,6 +274,7 @@ class RuntimeKeysTest(SafetyTest):
         self.env = mock.patch.dict(os.environ, {}, clear=False)
         self.env.start()
         os.environ.pop("HERMES_INFERENCE_PROVIDER", None)
+        os.environ.pop("HERMES_TUI_PROVIDER", None)
         self.loader = with_stock_loader()
         self.loader.start()
 
@@ -227,15 +293,16 @@ class RuntimeKeysTest(SafetyTest):
     def test_the_table_names_every_selector_and_a_negative_for_each(self):
         names = " | ".join(name for name, *_ in TABLE)
         for needed in ("model.openai_runtime", "model.api_mode", "providers.<p>.api_mode", "providers.<p>.transport", "custom_providers (legacy list) api_mode",
-                       "NON-active provider", "model.openai_runtime: auto", "corrupt YAML"):
+                       "NON-active provider says codex (providers)", "NON-active provider says codex (custom_providers)", "Q5a", "Q5b", "Q5c", "Q6",
+                       "fallback_model", "fallback_providers is a string", "model.openai_runtime: auto", "corrupt YAML"):
             self.assertIn(needed, names)
-        self.assertGreaterEqual(len(TABLE), 25)
+        self.assertGreaterEqual(len(TABLE), 40)
 
     def test_configured_runtime_over_real_yaml(self):
         for name, text, expected, env in TABLE:
             with self.subTest(name):
                 self.write_config(text, env)
-                for key in ("HERMES_INFERENCE_PROVIDER",):
+                for key in ("HERMES_INFERENCE_PROVIDER", "HERMES_TUI_PROVIDER"):
                     if key not in env:
                         os.environ.pop(key, None)
                 if expected == VETO:
@@ -272,6 +339,57 @@ class RuntimeKeysTest(SafetyTest):
         self.assertNotIn("PLAN MODE is on", str(answer))
         self.assertNotIn("context", answer)
 
+    def test_the_409_text_is_the_rulings_sentence(self):
+        self.write_config(self.PROBE)
+        self.set_stored("auto")
+        detail = self.http.put(f"{self.base}/fresh", json={"on": True}).json()["detail"]
+        self.assertIn("Plan mode is off on this Hermes while any provider or fallback in its config uses the Codex runtime (`codex_app_server`): "
+                      "Codex's own tools can't be blocked.", detail)
+
+    # -- QA's rows Q5a, Q5b, Q5c, Q6 (t_63a8e7e7 on 64b70df) end to end: a refusal and a veto, never "PLAN MODE is on" ------------------------------
+    def assert_refused_and_vetoed(self, text, env=None):
+        self.write_config(text, env)
+        self.set_stored("auto")
+        response = self.http.put(f"{self.base}/fresh", json={"on": True})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.http.get(f"{self.base}/fresh").json(), {"on": False, "since": None})
+        self.plan.set_mode("fresh", True)  # switched on before the config changed, or by another profile
+        answer = self.llm(session_id="fresh")
+        self.assertEqual(answer["action"], "block")
+        self.assertNotIn("PLAN MODE is on", str(answer))
+        self.assertNotIn("context", answer)
+
+    def test_q5a_a_fallback_that_names_a_codex_provider_refuses_and_vetoes(self):
+        self.assert_refused_and_vetoed("model: {provider: anthropic, default: claude-x}\nfallback_providers:\n- {provider: myprov, model: gpt-5}\n"
+                                       "providers:\n  myprov: {name: myprov, base_url: 'https://api.openai.com/v1', api_mode: codex_app_server}\n")
+
+    def test_q5b_a_legacy_fallback_model_that_names_a_codex_entry_refuses_and_vetoes(self):
+        self.assert_refused_and_vetoed("model: {provider: anthropic, default: claude-x}\nfallback_model: {provider: myprov, model: gpt-5}\n"
+                                       "providers:\n  myprov: {api: 'https://x', api_mode: codex_app_server}\n")
+
+    def test_q5c_a_fallback_entry_with_its_own_codex_api_mode_refuses_and_vetoes(self):
+        self.assert_refused_and_vetoed("model: {provider: anthropic, default: claude-x}\nfallback_providers:\n"
+                                       "- {provider: openrouter, model: gpt-5, api_mode: codex_app_server}\n")
+
+    def test_q6_a_requested_provider_that_is_not_the_configured_one_refuses_and_vetoes(self):
+        self.assert_refused_and_vetoed("model: {provider: openrouter, default: gpt-5}\nproviders:\n  myprov: {api: 'https://x', api_mode: codex_app_server}\n",
+                                       {"HERMES_TUI_PROVIDER": "myprov", "HERMES_INFERENCE_PROVIDER": "myprov"})
+
+    def test_a_config_with_no_codex_selector_anywhere_stays_200_with_the_planning_line(self):
+        self.write_config("model: {provider: anthropic, default: claude-x}\nfallback_providers:\n- {provider: openrouter, model: gpt-5}\n"
+                          "providers:\n  myprov: {api: 'https://x', api_mode: chat_completions}\n")
+        self.set_stored("auto")
+        self.assertEqual(self.http.put(f"{self.base}/fresh", json={"on": True}).status_code, 200)
+        self.assertEqual(self.llm(session_id="fresh"), {"context": self.plan.PLAN_CONTEXT})
+
+    def test_a_fallback_section_that_cannot_be_scanned_vetoes_a_plan_chat(self):
+        self.plan.set_mode("fresh", True)
+        self.set_stored("auto")
+        self.write_config("model: {provider: myprov}\nfallback_providers: openrouter\n")
+        answer = self.llm(session_id="fresh")
+        self.assertEqual(answer["action"], "block")
+        self.assertIn("could not be read", answer["message"])
+
     def test_put_on_is_200_for_the_same_provider_when_it_says_a_different_mode(self):
         self.write_config(self.PROBE.replace("codex_app_server", "chat_completions"))
         self.set_stored("auto")
@@ -295,7 +413,7 @@ class RuntimeKeysTest(SafetyTest):
 
     def test_a_chat_that_is_not_in_plan_mode_never_reads_the_provider_entry(self):
         self.write_config(self.PROBE)
-        with mock.patch.object(self.plan, "_active_provider_entry_says_codex", create=True, side_effect=AssertionError("provider entry read")), \
+        with mock.patch.object(self.plan, "_any_entry_says_codex", create=True, side_effect=AssertionError("provider entry read")), \
                 mock.patch.object(self.plan, "configured_runtime", side_effect=AssertionError("config read")):
             self.assertIsNone(self.llm(session_id="never-on"))
             self.assertIsNone(self.llm(session_id="never-on", conversation_id="x", parent_session_id="y"))

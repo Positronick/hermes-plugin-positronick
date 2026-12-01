@@ -517,14 +517,14 @@ def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSO
         return _app_chat_error("bad_on", str(exc), 400)
     try:
         if on:
-            # Codex's own shell and apply_patch skip pre_tool_call, so plan mode cannot hold there: refuse rather than show "on". The live
-            # config AND the route stored on the chat's row count (a resumed chat keeps its Codex route after /codex-runtime auto). This sees
+            # Codex's own shell and apply_patch skip pre_tool_call, so plan mode cannot hold there: refuse rather than show "on". ANY Codex selector in
+            # the live config counts (a provider or fallback entry, active or not: stock picks the provider per chat), AND the route stored on the chat's row (a resumed chat keeps its Codex route after /codex-runtime auto). This sees
             # only this dashboard's own config and state.db: a bot of another profile is covered by the pre_llm_call veto, not by this 409.
             reason = _codex_reason(session_id)
             if reason:
                 return _app_chat_error("plan_mode_unsupported_runtime",
-                                       f"Plan mode cannot be enforced on the Codex runtime ({reason}). Switch with /codex-runtime auto and open a new chat; "
-                                       "a chat that already ran on Codex keeps its Codex route, and its turns are refused while plan mode is on.", 409)
+                                       f"{plan_mode.CODEX_REFUSAL} Found: {reason}. Remove it (or switch with /codex-runtime auto and open a new chat: "
+                                       "a chat that already ran on Codex keeps its Codex route, and its turns are refused while plan mode is on).", 409)
             return JSONResponse(plan_mode.set_mode(session_id, True))
         if not plan_mode.turn_off(session_id):
             return _app_chat_error("not_in_plan_mode", "No chat of this id's lineage is in plan mode, so nothing was switched off.", 404)
