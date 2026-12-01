@@ -389,7 +389,7 @@ class ToolsTest(TempHome):
         for entry in self.ctx.tools.values():
             self.assertEqual(entry["toolset"], "positronick")
             self.assertEqual(entry["schema"]["parameters"]["type"], "object")
-        self.assertEqual(len(self.ctx.sections), 1)
+        self.assertEqual([entry["id"] for entry in self.ctx.sections], ["positronick-ticket-meta", "positronick-render"])
         section = self.ctx.sections[0]
         self.assertEqual(section["id"], "positronick-ticket-meta")
         self.assertEqual(section["max_chars"], 1200)

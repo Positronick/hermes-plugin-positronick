@@ -25,7 +25,7 @@ Positronick Agent's companion plugin for Hermes.
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
   `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`.
 - Three agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`) and one system-prompt
-  section. No hooks, slash commands, CLI commands or dashboard tab.
+  section, plus the render-hint section (below). One `post_compaction` observer hook; no slash commands, CLI commands or dashboard tab.
 
 ## Ticket meta (v0.2)
 ### What it stores
@@ -194,6 +194,18 @@ A session that remembered `api.anthropic.com` has its client rebuilt for the pro
 - `GET /proxy/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`.
 - `GET /proxy/status` → what each Hermes process did with the runtime patches (`pid`, `role`, `hermes`, `started_at`,
   `applied`, `skipped`, `alive`).
+
+## App chats and the render hint
+`PUT /api/plugins/positronick/app-chats/<session_id>` (body `{version?: string <= 64}`) marks a chat as made by the Positronick app and
+answers `{ok, session_id, marked_at}`; `GET` answers `{marked: boolean}`. `<session_id>` is the create answer's `stored_session_id`
+(`^[A-Za-z0-9_.:-]{1,128}$`, else 400 `{"error": "bad_session_id"}`). A second `PUT` keeps the first `marked_at`. The mark is a row of table
+`app_chats` in `data.db` (no cache: one SELECT per check, so any process sees it).
+
+The section `positronick-render` (<= 2,000 characters) tells the model that Markdown renders and how `MEDIA:`, `::preview{file="x.html"}`,
+`window.hermes.send` and `propose_plan` work. It is text **only** for a chat whose stored session id (or conversation id) is marked, or whose
+`client` label is `positronick-app` (the attached gateway passes it; the dashboard gateway does not). Every other chat, and any database error, gets
+nothing. The prompt is built on a chat's first turn and frozen, so mark a chat before its first prompt. A `post_compaction` hook copies the mark
+from the old session id to the new one. A mark is a label: it adds text and unlocks no tool.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),

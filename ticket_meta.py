@@ -2,7 +2,7 @@
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
 ``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
-``proxy_settings.py``), so either module can open a database the other created.
+``proxy_settings.py``; ``app_chats`` is created on every open and used by ``app_chats.py``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -108,6 +108,13 @@ CREATE TABLE IF NOT EXISTS proxy_runtime (
     started_at INTEGER NOT NULL,
     applied    TEXT    NOT NULL,
     skipped    TEXT    NOT NULL
+);
+-- app chats (D-C8): chats the Positronick app marked as its own right after it created them. Created here on every open
+-- (CREATE ... IF NOT EXISTS, additive, no SCHEMA_VERSION step), so a database of any version gains it.
+CREATE TABLE IF NOT EXISTS app_chats (
+    session_id  TEXT PRIMARY KEY,
+    marked_at   REAL NOT NULL,
+    app_version TEXT
 );
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """

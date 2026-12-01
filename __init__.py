@@ -11,7 +11,10 @@ loopback proxy (``127.0.0.1``) by wrapping four small Hermes functions, probe-th
 fail-closed. ``register()`` applies it after the tools are registered and ties its liveness to the
 tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappers pass through.
 
-Documented surfaces only: no hooks, no core edits. The helper modules are loaded by file path
+The render hint (``app_chats.py``, section ``positronick-render``) is text for chats the Positronick app marked over REST (or labelled
+``client: positronick-app``) and nothing for any other chat; a ``post_compaction`` observer carries the mark to the compressed chat's new id.
+
+Documented surfaces only: one observer hook, no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
 leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
 changed (see ``_refresh_helpers``).
@@ -35,6 +38,7 @@ HELPER_MODULES = (
     ("positronick_pins", "pins.py"),
     ("positronick_proxy_settings", "proxy_settings.py"),
     ("positronick_proxy_runtime", "proxy_runtime.py"),
+    ("positronick_app_chats", "app_chats.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -121,6 +125,53 @@ def _load_proxy_runtime():
 
 
 proxy_runtime = _load_proxy_runtime()
+
+
+def _load_app_chats():
+    """Load app_chats.py by path (same module name and path as dashboard/plugin_api.py)."""
+    return _load_helper("positronick_app_chats", "app_chats.py")
+
+
+app_chats = _load_app_chats()
+
+APP_CLIENT_NAME = "positronick-app"
+RENDER_SECTION_ID = "positronick-render"
+RENDER_SECTION_MAX_CHARS = 2000
+RENDER_HINT = (
+    "You are talking to a person in the Positronick app. It renders your replies, so this overrides any note above that "
+    "Markdown does not render: use Markdown (headings, lists, tables, code fences) when it helps.\n"
+    "- To give the person a file, put MEDIA:/absolute/path on its own line. The app shows it as a file card.\n"
+    "- To show a self-contained HTML page inline (a chart, a form, a small tool), write it to a file and put "
+    "::preview{file=\"path.html\"} alone on its own line, outside a code block. The page is shown in a sandbox up to 960 px "
+    "wide with no network, so inline all CSS, JS and data.\n"
+    "- A page shown that way can send a short message back as the person: window.hermes.send(text), or a data-hermes-send "
+    "attribute on a button. Use it only for small choices, never to ask for approval.\n"
+    "- When plan mode is on you may only read; finish by calling the propose_plan tool and stop."
+)
+
+
+def render_hint(info: Any) -> str:
+    """The prompt section for a chat made by the Positronick app, else "". Fails closed: any error means no hint.
+
+    An app chat is one whose ``client`` label is ``positronick-app`` (the attached gateway passes it) or whose stored session id the
+    app marked over REST (D-C8; the only signal the dashboard gateway gives us). Either is a label: it adds text, it grants nothing.
+    """
+    try:
+        if info.get("client") == APP_CLIENT_NAME:
+            return RENDER_HINT
+        if app_chats.is_app_chat(info.get("conversation_id"), info.get("session_id")):
+            return RENDER_HINT
+    except Exception:  # noqa: BLE001 - a prompt section must never break a turn; unknown reads as "no hint"
+        pass
+    return ""
+
+
+def on_post_compaction(session_id: Any = "", old_session_id: Any = "", **_kwargs: Any) -> None:
+    """A compressed chat has a new session id: carry the app-chat mark to it. Never raises into compaction."""
+    try:
+        app_chats.copy_mark(old_session_id, session_id)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _env(name: str) -> str:
@@ -320,6 +371,7 @@ def register(ctx) -> None:
                       handler=handle_pins_list, emoji="📌")
     ctx.register_system_prompt_section(id=SYSTEM_PROMPT_SECTION_ID, content=SYSTEM_PROMPT_CONTENT,
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
+    ctx.register_system_prompt_section(id=RENDER_SECTION_ID, content=render_hint, max_chars=RENDER_SECTION_MAX_CHARS)
 
     # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured. It probes each target first,
     # declines and warns on any it does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
@@ -342,3 +394,8 @@ def register(ctx) -> None:
         except Exception:  # noqa: BLE001
             pass
 
+    # D-C8: a compressed chat gets a new session id; carry the app-chat mark over (an observer, never raises).
+    try:
+        ctx.register_hook("post_compaction", on_post_compaction)
+    except Exception:  # noqa: BLE001 - no hook on this Hermes: a compressed chat just loses its hint
+        pass
