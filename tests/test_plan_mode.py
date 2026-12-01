@@ -510,5 +510,152 @@ class CompactionTest(TempHome):
         self.assertTrue(self.plan.is_on("new"))
 
 
+class LineageOffTest(TempHome):
+    """QA's round-2 finding: after a compaction there are two ``on`` rows (old id, new id) and the hook matches session_id OR conversation_id
+    (the lineage root), so an off for one id left the other blocking while GET said off. Off must clear the whole lineage, whichever id the app sends."""
+
+    def compact(self, old, new):
+        """The call stock Hermes makes (agent/compaction_events.py:253-259): session_id is the NEW id, old_session_id the old one."""
+        self.plugin.on_post_compaction(session_id=new, old_session_id=old, kind="summarize", reason="auto",
+                                       before_tokens=10, after_tokens=5, messages_removed=3)
+
+    def writes(self, session_id, conversation_id):
+        return self.pre_tool("write_file", session_id=session_id, conversation_id=conversation_id)
+
+    def test_after_a_compaction_the_hook_still_blocks_until_off(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.assertIsNotNone(self.writes("B", "A"))
+
+    def test_off_via_the_old_id_clears_the_new_id_too(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.assertEqual(self.plan.set_mode("A", False), {"on": False, "since": None})
+        self.assertEqual(self.plan.get_mode("A"), {"on": False, "since": None})
+        self.assertEqual(self.plan.get_mode("B"), {"on": False, "since": None})
+        self.assertIsNone(self.writes("B", "A"))
+        self.assertIsNone(self.pre_tool("terminal", session_id="B"))
+
+    def test_off_via_the_new_id_clears_the_old_id_too(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.plan.set_mode("B", False)
+        self.assertFalse(self.plan.get_mode("A")["on"])
+        self.assertFalse(self.plan.get_mode("B")["on"])
+        self.assertIsNone(self.writes("B", "A"), "the hook's conversation_id is the old lineage root")
+
+    def test_a_two_compaction_chain_is_cleared_by_off_via_the_last_id(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.compact("B", "C")
+        for sid in ("A", "B", "C"):
+            self.assertTrue(self.plan.get_mode(sid)["on"], sid)
+        self.plan.set_mode("C", False)
+        for sid in ("A", "B", "C"):
+            self.assertFalse(self.plan.get_mode(sid)["on"], sid)
+        self.assertIsNone(self.writes("C", "A"))
+        self.assertIsNone(self.writes("B", "A"))
+
+    def test_off_via_the_middle_id_clears_both_ends(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.compact("B", "C")
+        self.plan.set_mode("B", False)
+        for sid in ("A", "B", "C"):
+            self.assertFalse(self.plan.get_mode(sid)["on"], sid)
+
+    def test_off_via_the_http_route_clears_the_lineage(self):
+        api = load_module("positronick_plugin_api", ROOT / "dashboard" / "plugin_api.py")
+        app = FastAPI()
+        app.include_router(api.router, prefix="/api/plugins/positronick")
+        http = TestClient(app)
+        base = "/api/plugins/positronick/plan-mode"
+        self.assertEqual(http.put(f"{base}/A", json={"on": True}).status_code, 200)
+        self.compact("A", "B")
+        self.assertTrue(http.get(f"{base}/B").json()["on"])
+        self.assertEqual(http.put(f"{base}/B", json={"on": False}).json()["on"], False)
+        self.assertFalse(http.get(f"{base}/A").json()["on"])
+        self.assertFalse(http.get(f"{base}/B").json()["on"])
+
+    def test_another_lineage_stays_on(self):
+        self.plan.set_mode("A", True)
+        self.plan.set_mode("X", True)
+        self.compact("A", "B")
+        self.compact("X", "Y")
+        self.plan.set_mode("B", False)
+        for sid in ("A", "B"):
+            self.assertFalse(self.plan.get_mode(sid)["on"], sid)
+        for sid in ("X", "Y"):
+            self.assertTrue(self.plan.get_mode(sid)["on"], sid)
+        self.assertIsNotNone(self.writes("Y", "X"))
+
+    def test_an_unrelated_chat_that_was_never_compacted_stays_on(self):
+        self.plan.set_mode("A", True)
+        self.plan.set_mode("Z", True)
+        self.compact("A", "B")
+        self.plan.set_mode("A", False)
+        self.assertTrue(self.plan.get_mode("Z")["on"])
+
+    def test_off_then_on_again_works_and_off_again_clears_everything(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.plan.set_mode("A", False)
+        self.plan.set_mode("A", True)  # the chat is planning again; B is the live session id
+        self.assertIsNotNone(self.writes("B", "A"))
+        self.plan.set_mode("B", False)
+        self.assertIsNone(self.writes("B", "A"))
+        self.assertFalse(self.plan.is_on("A", "B"))
+
+    def test_on_via_the_new_id_alone_after_an_off_is_cleared_by_off_via_the_old_id(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.plan.set_mode("A", False)
+        self.plan.set_mode("B", True)
+        self.plan.set_mode("A", False)
+        self.assertFalse(self.plan.is_on("B"))
+
+    def test_a_compaction_of_a_chat_that_is_off_records_no_link(self):
+        self.compact("A", "B")
+        with closing(sqlite3.connect(self.meta.db_path())) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM plan_mode_links").fetchone()[0], 0)
+        self.plan.set_mode("B", True)
+        self.plan.set_mode("A", False)
+        self.assertTrue(self.plan.is_on("B"), "A and B were never linked: an off for A must not reach B")
+
+    def test_a_repeated_compaction_call_is_harmless(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.compact("A", "B")
+        self.plan.set_mode("B", False)
+        self.assertFalse(self.plan.is_on("A", "B"))
+
+    def test_a_cycle_in_the_links_ends(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.plan.set_mode("B", True)
+        self.compact("B", "A")
+        self.plan.set_mode("A", False)
+        self.assertFalse(self.plan.is_on("A", "B"))
+
+    def test_an_older_database_gains_the_links_table(self):
+        self.meta.init_db()
+        with closing(sqlite3.connect(self.meta.db_path())) as conn:
+            conn.execute("DROP TABLE plan_mode_links")
+            conn.commit()
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        self.plan.set_mode("B", False)
+        self.assertFalse(self.plan.is_on("A"))
+
+    def test_a_failing_off_raises_and_leaves_the_flag_on(self):
+        self.plan.set_mode("A", True)
+        self.compact("A", "B")
+        with mock.patch.object(self.plan.ticket_meta, "connect", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.plan.set_mode("B", False)
+        self.assertTrue(self.plan.is_on("A", "B"))
+        self.assertIsNotNone(self.writes("B", "A"))
+
+
 if __name__ == "__main__":
     unittest.main()

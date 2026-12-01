@@ -222,7 +222,7 @@ While it is on for a chat (matched on the hook's `session_id` or `conversation_i
 - `pre_llm_call` adds one line: `PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop.` (a database error adds nothing; the block still holds).
 - The tool `propose_plan` takes `{title <=120, summary? <=1,000, steps: [{id, content <=400, parent?}] 1..40, plan_markdown? <=12,000, questions? <=5}`,
   changes nothing, and answers `Plan shown to the person. Stop here and wait for their reply; do not start the work.` The app draws the plan from the call's arguments.
-- `post_compaction` copies an `on` row to the compressed chat's new session id. Turning plan mode off is the app's job (`PUT {on:false}`); `propose_plan` does not.
+- `post_compaction` copies an `on` row to the compressed chat's new session id and records the link (table `plan_mode_links`). Turning plan mode off is the app's job (`PUT {on:false}`); `propose_plan` does not. `PUT {on:false}` for any id of a compressed chat (the old or the new one) clears every id linked to it, so Approve always lifts the block; a chat of another lineage stays on.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),

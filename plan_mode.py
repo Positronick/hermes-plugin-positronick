@@ -86,9 +86,17 @@ def validate_on(value: Any) -> bool:
     return value
 
 
+_LINEAGE_CTE = (
+    "WITH RECURSIVE lineage(id) AS (SELECT ? UNION "
+    "SELECT CASE WHEN l.old_id = lineage.id THEN l.new_id ELSE l.old_id END "
+    "FROM plan_mode_links l JOIN lineage ON l.old_id = lineage.id OR l.new_id = lineage.id) "
+)
+
+
 # -- the flag ---------------------------------------------------------------------------------------------------------
 def set_mode(session_id: Any, on: Any) -> Dict[str, Any]:
-    """Switch plan mode on or off for one chat. Idempotent: a second ``on`` keeps the first ``since``; ``off`` removes the row."""
+    """Switch plan mode on or off for one chat. Idempotent: a second ``on`` keeps the first ``since``; ``off`` removes the row of this id AND of
+    every id in its compaction lineage (see ``copy_state``), whichever id the caller holds."""
     session_id = validate_session_id(session_id)
     on = validate_on(on)
     with _connection() as conn:
@@ -100,7 +108,9 @@ def set_mode(session_id: Any, on: Any) -> Dict[str, Any]:
                 (session_id, time.time()),
             )
         else:
-            conn.execute("DELETE FROM plan_mode WHERE session_id = ?", (session_id,))
+            # Off clears the whole lineage in ONE statement (atomic against a compaction writing a link at the same moment): the id given,
+            # and every id connected to it through plan_mode_links in either direction, transitively (UNION, so a cycle ends).
+            conn.execute(_LINEAGE_CTE + "DELETE FROM plan_mode WHERE session_id IN (SELECT id FROM lineage)", (session_id,))
     return get_mode(session_id)
 
 
@@ -128,11 +138,18 @@ def is_on(*ids: Any) -> bool:
 
 def copy_state(old: Any, new: Any) -> bool:
     """Carry an ``on`` row from ``old`` to ``new`` (a compressed chat gets a new session id). True when a row was written.
-    Nothing happens for an empty or equal id, or when ``old`` is not on. An existing row of ``new`` is kept."""
+    Nothing happens for an empty or equal id, or when ``old`` is not on. An existing row of ``new`` is kept.
+    When ``old`` is on, the link old -> new is recorded (even when ``new`` already has a row), so that ``set_mode(off)`` for either id clears both:
+    the hook matches the session id OR the conversation id (the lineage root), so both ids can block."""
     if not isinstance(old, str) or not isinstance(new, str) or not old or not new or old == new:
         return False
     validate_session_id(new)
     with _connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO plan_mode_links (old_id, new_id) SELECT ?, ? WHERE EXISTS "
+            '(SELECT 1 FROM plan_mode WHERE session_id = ? AND "on" = 1)',
+            (old, new, old),
+        )
         cur = conn.execute(
             'INSERT OR IGNORE INTO plan_mode (session_id, "on", since) SELECT ?, "on", since FROM plan_mode WHERE session_id = ? AND "on" = 1',
             (new, old),
