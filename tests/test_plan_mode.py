@@ -71,7 +71,7 @@ class TempHome(unittest.TestCase):
         self.plan = load_module("positronick_plan_mode", ROOT / "plan_mode.py")
         self.plugin = load_module("positronick_plugin", ROOT / "__init__.py")
         # The tests do not run inside Hermes (hermes_cli.config is not importable from here), so the runtime reads "auto" unless a test says otherwise.
-        self.runtime = mock.patch.object(self.plan, "configured_runtime", return_value="auto")
+        self.runtime = mock.patch.object(self.plan, "configured_runtime", create=True, return_value="auto")
         self.runtime.start()
 
     def tearDown(self):
