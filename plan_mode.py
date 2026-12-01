@@ -22,10 +22,17 @@ from typing import Any, Dict, List, Optional
 PLUGIN_NAME = "positronick"
 
 # D-C5: everything else is blocked, unknown and MCP tools included. The shell (`terminal`) is NOT here: Q1 was decided as "blocked entirely".
-ALLOWED_TOOLS = frozenset({
+D_C5_TOOLS = frozenset({
     "read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list",
     "vision_analyze", "todo_list", "clarify", "propose_plan", "ticket_meta_get", "pins_list",
 })
+# NOT in D-C5, added because stock Hermes defers every plugin tool (propose_plan, ticket_meta_get, pins_list) behind its Tool Search bridge: the
+# model can only reach propose_plan by tool_search / tool_describe (agent loop, tools/tool_search.py ``is_deferrable_tool_name``: a plugin tool
+# defers), and the dev proof showed D-C5 alone blocks them, so plan mode could never end. Both are catalog reads. The third bridge tool,
+# ``tool_call``, is NOT here: stock unwraps it before the hook runs, so the hook sees (and blocks) the real tool it wraps, and a ``tool_call``
+# that reaches the hook as itself (a connector batch) stays blocked.
+BRIDGE_READ_TOOLS = frozenset({"tool_search", "tool_describe"})
+ALLOWED_TOOLS = D_C5_TOOLS | BRIDGE_READ_TOOLS
 
 BLOCKED_MESSAGE = "Plan mode is on: {tool} can change things, so it is not run. Read and plan only, then call propose_plan."
 UNKNOWN_MESSAGE = ("Plan mode could not be checked ({reason}), so {tool} is not run. Read and plan only, then call propose_plan.")

@@ -28,6 +28,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # D-C5, spelled out here on purpose: a change to the list in plan_mode.py must break a test.
 D_C5 = ["read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list",
         "vision_analyze", "todo_list", "clarify", "propose_plan", "ticket_meta_get", "pins_list"]
+# Not in D-C5: stock defers plugin tools behind the Tool Search bridge, so the model needs these two to reach propose_plan (see plan_mode.BRIDGE_READ_TOOLS).
+BRIDGE_READ = ["tool_search", "tool_describe"]
 BLOCKED_TEXT = "Plan mode is on: {tool} can change things, so it is not run. Read and plan only, then call propose_plan."
 
 
@@ -297,8 +299,17 @@ class PreToolCallTest(TempHome):
         for tool in D_C5:
             self.assertIsNone(self.pre_tool(tool, session_id="sess-1"), tool)
 
-    def test_the_allowlist_is_exactly_d_c5(self):
-        self.assertEqual(sorted(self.plan.ALLOWED_TOOLS), sorted(D_C5))
+    def test_the_allowlist_is_d_c5_plus_the_two_bridge_reads_and_nothing_else(self):
+        self.assertEqual(sorted(self.plan.D_C5_TOOLS), sorted(D_C5))
+        self.assertEqual(sorted(self.plan.ALLOWED_TOOLS), sorted(D_C5 + BRIDGE_READ))
+
+    def test_the_tool_search_bridge_reads_are_allowed_so_propose_plan_can_be_found_but_tool_call_is_not(self):
+        self.plan.set_mode("sess-1", True)
+        for tool in BRIDGE_READ:
+            self.assertIsNone(self.pre_tool(tool, session_id="sess-1"), tool)
+        # stock unwraps tool_call before the hook, so the hook sees the real tool; a tool_call that arrives as itself stays blocked
+        self.assertEqual(self.pre_tool("tool_call", session_id="sess-1"), BLOCKED_TEXT.format(tool="tool_call"))
+        self.assertIsNotNone(self.pre_tool("write_file", session_id="sess-1"), "the wrapped tool is what gets checked")
 
     def test_a_tool_name_is_matched_whole_never_by_prefix_case_or_padding(self):
         self.plan.set_mode("sess-1", True)
@@ -333,7 +344,7 @@ class PreToolCallTest(TempHome):
             self.assertIn("terminal", message)
             self.assertIn("not run", message)
             self.assertIsNotNone(self.pre_tool("write_file", session_id="sess-2"), "even a session that was never on: unknown is unknown")
-            for tool in D_C5:
+            for tool in D_C5 + BRIDGE_READ:
                 self.assertIsNone(self.pre_tool(tool, session_id="sess-1"), f"{tool} is read-only and needs no lookup")
 
     def test_a_corrupt_database_file_blocks(self):

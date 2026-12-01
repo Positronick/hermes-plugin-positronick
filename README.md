@@ -214,7 +214,9 @@ unreadable store is 503 `store_unavailable`, never "off"). The flag is a row of 
 
 While it is on for a chat (matched on the hook's `session_id` or `conversation_id`):
 - `pre_tool_call` blocks every tool that is not one of `read_file, search_files, web_search, web_extract, session_search, skill_view, skills_list,
-  vision_analyze, todo_list, clarify, propose_plan, ticket_meta_get, pins_list` (unknown and MCP tools included). **The shell (`terminal`) is blocked
+  vision_analyze, todo_list, clarify, propose_plan, ticket_meta_get, pins_list`, plus the two Tool Search catalog reads `tool_search` and `tool_describe`
+  (stock Hermes defers plugin tools behind that bridge, so without them `propose_plan` cannot be found; `tool_call` is unwrapped by Hermes before the
+  hook, so the tool it wraps is what is checked). Unknown and MCP tools are blocked. **The shell (`terminal`) is blocked
   entirely.** The tool's result is `Plan mode is on: <tool> can change things, so it is not run. Read and plan only, then call propose_plan.` If the
   database cannot be read the answer is "unknown", and unknown blocks (fail closed); the allowlisted tools never need the database.
 - `pre_llm_call` adds one line: `PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop.` (a database error adds nothing; the block still holds).
