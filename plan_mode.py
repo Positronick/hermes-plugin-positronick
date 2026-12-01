@@ -291,11 +291,79 @@ def context_for(session_id: Any) -> Optional[str]:
 
 
 # -- the Codex runtime ---------------------------------------------------------------------------------------------------
+CODEX = "codex_app_server"
+# The keys of a provider's own entry that name its wire mode. Stock reads ``api_mode`` then ``transport`` of a ``providers.<p>`` entry
+# (hermes_cli/runtime_provider_custom.py:177, "v12 migration writes ``transport``; hand-edited configs may still use ``api_mode``"), only
+# ``api_mode`` of a raw legacy ``custom_providers`` entry (:197) after the list view has folded ``transport`` and camelCase ``apiMode`` into it
+# (hermes_cli/config_providers.py:102-109,243,340). A camelCase ``apiMode`` under ``providers.<p>`` is NOT honoured by stock (:177 reads the raw
+# entry): this reads all three keys in both sections, so that case is stricter than stock, never looser.
+_ENTRY_MODE_KEYS = ("api_mode", "transport", "apiMode")
+
+
+def _says_codex(value: Any) -> bool:
+    """Stock accepts only a string (``_parse_api_mode``, hermes_cli/runtime_provider.py:181-190: strip, lower-case, then ``codex_app_server`` is in
+    ``_VALID_API_MODES`` at :147)."""
+    return isinstance(value, str) and value.strip().lower() == CODEX
+
+
+def _entry_says_codex(entry: Dict[str, Any]) -> bool:
+    return any(_says_codex(entry.get(key)) for key in _ENTRY_MODE_KEYS)
+
+
+def _provider_names(*identities: Any) -> frozenset:
+    """Every name stock lets a request use for one configured provider: ``hermes_cli/providers.py:530-543`` ``custom_provider_aliases`` (the
+    lower-cased name, its dash form, the ``custom:`` slug of that, and the bare suffix of a ``custom:`` name), copied here so a test can run without
+    Hermes importable. Extra aliases would only make this stricter."""
+    names = set()
+    for identity in identities:
+        raw = str(identity or "").strip().lower()
+        if not raw:
+            continue
+        dashed = raw.replace(" ", "-")
+        names.update({raw, dashed, dashed if dashed.startswith("custom:") else f"custom:{dashed}"})
+        if dashed.startswith("custom:") and dashed.split(":", 1)[1]:
+            names.update({dashed.split(":", 1)[1], f"custom:{dashed}"})
+    return frozenset(names)
+
+
+def _active_provider_entry_says_codex(cfg: Dict[str, Any], model: Any) -> bool:
+    """True when the entry of the provider this chat is configured to use selects the Codex runtime: ``providers.<name>`` and the legacy
+    ``custom_providers`` list, found the way stock finds them (hermes_cli/runtime_provider_custom.py:232-256 ``_select_named_custom_provider``:
+    the request is ``model.provider``, else ``HERMES_INFERENCE_PROVIDER``, hermes_cli/runtime_provider.py:602-614; it is lower-cased and
+    dashed, ``auto`` or empty names no entry; ``providers`` is scanned at :148-180 and ``custom_providers`` at :183-199, both by
+    ``custom_provider_aliases`` of the entry's name and key). Raises when a section has a shape that cannot be scanned. Stricter than stock on
+    purpose: any matching entry counts (stock takes the first), ``enabled: false`` and a missing endpoint do not hide an entry, and a built-in's
+    name is not exempt (stock skips these entries, :131-145)."""
+    requested = model.get("provider") if isinstance(model, dict) else None
+    requested = str(requested).strip() if requested is not None else ""
+    if not requested:
+        requested = os.environ.get("HERMES_INFERENCE_PROVIDER", "").strip()
+    wanted = requested.lower().replace(" ", "-")
+    if not wanted or wanted == "auto":
+        return False
+    providers = cfg.get("providers")
+    if providers and not isinstance(providers, dict):
+        raise RuntimeError(f"providers is a {type(providers).__name__}, not a mapping")
+    for key, entry in (providers or {}).items():
+        if isinstance(entry, dict) and wanted in _provider_names(entry.get("name") or key, key) and _entry_says_codex(entry):
+            return True
+    legacy = cfg.get("custom_providers")
+    if legacy and not isinstance(legacy, list):
+        raise RuntimeError(f"custom_providers is a {type(legacy).__name__}, not a list")
+    for entry in legacy or []:
+        if isinstance(entry, dict) and wanted in _provider_names(entry.get("name"), entry.get("provider_key")) and _entry_says_codex(entry):
+            return True
+    return False
+
+
 def configured_runtime() -> str:
-    """``codex_app_server`` when this process's Hermes config selects the Codex runtime, else ``auto``. Two keys select it: ``model.openai_runtime``
-    (hermes_cli/codex_runtime_switch.py:55-63, applied at hermes_cli/runtime_provider.py:357-361) and an explicit ``model.api_mode``
-    (agent/agent_init.py:271-282 accepts ``codex_app_server`` there). Raises when the config cannot be read (Hermes not importable, or stock served
-    its fail-open fallback ``FailedConfigRead``): the caller treats that as unknown."""
+    """``codex_app_server`` when this process's Hermes config selects the Codex runtime, else ``auto``. Four places select it: ``model.openai_runtime``
+    (hermes_cli/codex_runtime_switch.py:55-63, applied at hermes_cli/runtime_provider.py:357-361), an explicit ``model.api_mode``
+    (agent/agent_init.py:271-282 accepts ``codex_app_server`` there), and the ``api_mode`` / ``transport`` of the active provider's own entry in
+    ``providers.<model.provider>`` or the legacy ``custom_providers`` list (hermes_cli/runtime_provider_custom.py:177,197,642; run at
+    agent/agent_init.py:271-284 and agent/conversation_loop.py:1625). Raises when the config cannot be read (Hermes not importable, or stock served
+    its fail-open fallback ``FailedConfigRead``) or has a shape that cannot be scanned: the caller treats that as unknown. It never calls stock's
+    ``resolve_runtime_provider()``, which has side effects (hermes_cli/runtime_provider.py:1131 may install a plugin and it resolves credentials)."""
     import hermes_cli.config as config_module
 
     read = getattr(config_module, "load_config_readonly", None) or config_module.load_config
@@ -303,12 +371,14 @@ def configured_runtime() -> str:
     error = getattr(cfg, "read_error", None)
     if error is not None:
         raise RuntimeError(f"config unreadable: {error}")
-    model = cfg.get("model") if isinstance(cfg, dict) else None
+    if not isinstance(cfg, dict):
+        raise RuntimeError(f"config is a {type(cfg).__name__}, not a mapping")
+    model = cfg.get("model")
     if isinstance(model, dict):
         for key in ("openai_runtime", "api_mode"):
-            if str(model.get(key) or "").strip().lower() == "codex_app_server":
-                return "codex_app_server"
-    return "auto"
+            if str(model.get(key) or "").strip().lower() == CODEX:
+                return CODEX
+    return CODEX if _active_provider_entry_says_codex(cfg, model) else "auto"
 
 
 def stored_runtime(*ids: Any) -> str:
