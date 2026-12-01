@@ -1,6 +1,6 @@
 """Positronick Agent companion plugin (v0.4).
 
-The agent half registers three tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list``,
+The agent half registers four tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list`` / ``propose_plan``,
 toolset ``positronick``) plus one short system-prompt section. The values live in plugin-owned
 sqlite storage (``ticket_meta.py`` and ``pins.py``, ``<root home>/plugin-data/positronick/data.db``),
 so they survive Hermes updates and are visible to every profile with this plugin installed. The
@@ -14,7 +14,10 @@ tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappe
 The render hint (``app_chats.py``, section ``positronick-render``) is text for chats the Positronick app marked over REST (or labelled
 ``client: positronick-app``) and nothing for any other chat; a ``post_compaction`` observer carries the mark to the compressed chat's new id.
 
-Documented surfaces only: one observer hook, no core edits. The helper modules are loaded by file path
+Plan mode (``plan_mode.py``, v0.5): the app switches it per chat over REST; ``pre_tool_call`` blocks every tool outside a read-only allowlist while it
+is on (fail closed), ``pre_llm_call`` says so, ``propose_plan`` ends it.
+
+Documented surfaces only: three hooks (``post_compaction``, ``pre_llm_call``, ``pre_tool_call``), no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
 leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
 changed (see ``_refresh_helpers``).
