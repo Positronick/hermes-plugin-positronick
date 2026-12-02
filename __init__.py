@@ -157,8 +157,9 @@ RENDER_HINT = (
     "- To show a self-contained HTML page inline (a chart, a form, a small tool), write it to a file and put "
     "::preview{file=\"path.html\"} alone on its own line, outside a code block. The page is shown in a sandbox up to 960 px "
     "wide with no network, so inline all CSS, JS and data.\n"
-    "- A page shown that way can send a short message back as the person: window.hermes.send(text), or a data-hermes-send "
-    "attribute on a button. Use it only for small choices, never to ask for approval.\n"
+    "- A page shown that way can send a short message to you: window.hermes.send(text), or a data-hermes-send "
+    "attribute on a button. It reaches you as a hidden turn: the person does not see it as a chat bubble. Use it only for "
+    "small choices, never to ask for approval.\n"
     "- When plan mode is on you may only read; finish by calling the propose_plan tool and stop."
 )
 

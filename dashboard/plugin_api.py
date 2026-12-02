@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -134,6 +135,7 @@ MAX_BYTES: Dict[str, int] = {"listings": 4 * 1024 * 1024, "skill-index": 1024 * 
 UPSTREAM_PATHS: Dict[str, str] = {"listings": "/api/listings", "skill-index": "/.well-known/skills/index.json"}
 
 router = APIRouter()
+_log = logging.getLogger("positronick.plugin_api")
 
 
 def resolve_origin(env: Optional[Dict[str, str]] = None) -> str:
@@ -529,10 +531,12 @@ def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSO
         if not plan_mode.turn_off(session_id):
             return _app_chat_error("not_in_plan_mode", "No chat of this id's lineage is in plan mode, so nothing was switched off.", 404)
         return JSONResponse(plan_mode.get_mode(session_id))
-    except sqlite3.Error as exc:
-        return _app_chat_error("store_unavailable", f"The plugin's database could not be written: {exc}", 503)
-    except OSError as exc:
-        return _app_chat_error("store_unavailable", f"The plan-mode marker could not be written or removed: {exc}", 503)
+    except sqlite3.Error:
+        _log.warning("plan mode PUT %r: the plugin's database could not be written", session_id, exc_info=True)
+        return _app_chat_error("store_unavailable", "The plugin's database could not be written. See the dashboard log.", 503)
+    except OSError:
+        _log.warning("plan mode PUT %r: the marker could not be written or removed", session_id, exc_info=True)
+        return _app_chat_error("store_unavailable", "The plan-mode marker could not be written or removed. See the dashboard log.", 503)
 
 
 def _codex_reason(session_id: str) -> Optional[str]:
@@ -552,5 +556,6 @@ def plan_mode_get(session_id: str) -> JSONResponse:
         return _app_chat_error("bad_session_id", str(exc), 400)
     try:
         return JSONResponse(plan_mode.get_mode(session_id))
-    except sqlite3.Error as exc:
-        return _app_chat_error("store_unavailable", f"The plugin's database could not be read: {exc}", 503)
+    except sqlite3.Error:
+        _log.warning("plan mode GET %r: the plugin's database could not be read", session_id, exc_info=True)
+        return _app_chat_error("store_unavailable", "The plugin's database could not be read. See the dashboard log.", 503)

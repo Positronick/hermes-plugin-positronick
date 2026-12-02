@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import logging
 import os
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 PLUGIN_NAME = "positronick"
+_log = logging.getLogger("positronick.plan_mode")
 
 # D-C5: everything else is blocked, unknown and MCP tools included. The shell (`terminal`) is NOT here: Q1 was decided as "blocked entirely".
 D_C5_TOOLS = frozenset({
@@ -108,9 +110,11 @@ _LINEAGE_CTE = (
 
 
 # -- the marker ---------------------------------------------------------------------------------------------------------
-# One small file per stored id that is (or may be) in plan mode, written BEFORE the row on ``on`` and removed AFTER the rows on ``off``, so a
-# crash leaves a stray marker (harmless: it is read only when the database fails) and never a row without a marker. The file name is the sha256
-# of the id: any id the route accepts is a safe name ("." and ".." included), and two ids never share a file on a case-insensitive disk.
+# One small file per stored id that is (or may be) in plan mode. ``on`` writes it BEFORE the row and checks it again AFTER the row commits (an ``off``
+# that lands between the two removes it: ``on`` then writes it again, and when it cannot, the row is rolled back and the PUT is 503). ``off`` removes
+# the markers of the whole lineage AFTER the rows. So a crash or a failed removal leaves a stray marker (harmless: it is read only when the database
+# fails) and never a row without a marker; the one exception is a rollback that itself fails, which is logged. The file name is the sha256
+# of the id: any id the route accepts is a safe name (".." included), and two ids never share a file on a case-insensitive disk.
 def marker_dir() -> Path:
     return ticket_meta.db_path().parent / "plan-on"
 
@@ -171,6 +175,8 @@ def _switch_on(session_id: str) -> None:
     _write_marker(session_id)  # first: a failure here leaves the database untouched, so "on" is never shown without its marker
     try:
         with _connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # the look and the write are one step: ``had_row`` is the state AFTER any ``off`` that landed before it
+            had_row = conn.execute('SELECT 1 FROM plan_mode WHERE session_id = ?', (session_id,)).fetchone() is not None
             conn.execute(
                 'INSERT INTO plan_mode (session_id, "on", since) VALUES (?, 1, ?) '
                 'ON CONFLICT(session_id) DO UPDATE SET "on" = 1, '
@@ -183,6 +189,20 @@ def _switch_on(session_id: str) -> None:
                 _remove_marker(session_id)
             except OSError:
                 pass
+        raise
+    # An ``off`` for this lineage can land between the marker write and the row commit: it removes the marker, then our row is inserted. Look again
+    # now that the row is committed; a missing marker is written again, and when that fails a row this call created goes (a row that was there before
+    # is left: it keeps blocking) and the caller answers 503.
+    try:
+        if not marker_exists(session_id):
+            _write_marker(session_id)
+    except OSError:
+        if not had_row:
+            try:
+                with _connection() as conn:
+                    conn.execute('DELETE FROM plan_mode WHERE session_id = ?', (session_id,))
+            except Exception:  # noqa: BLE001 - nothing more can be done: say so
+                _log.error("plan mode: the marker of %r could not be written and its row could not be rolled back: the row has no marker", session_id, exc_info=True)
         raise
 
 
@@ -414,15 +434,54 @@ def codex_reason(*ids: Any) -> Optional[str]:
     return None
 
 
+def _some_chat_may_be_on() -> bool:
+    """True when any chat is in plan mode, or may be: one ``on`` row; with the database unreadable, one marker file or a marker directory that cannot be
+    listed. Cheap (one indexed SELECT), so a Hermes with no plan-mode chat reads no lineage and no config for any turn. Never raises."""
+    try:
+        with _connection() as conn:
+            return conn.execute('SELECT 1 FROM plan_mode WHERE "on" = 1 LIMIT 1').fetchone() is not None
+    except Exception:  # noqa: BLE001 - unknown: ask the markers
+        pass
+    try:
+        return any(True for _ in marker_dir().glob("*.on"))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def lineage_ids(session_id: Any) -> tuple:
+    """Every id of the chat's compression lineage (root to tip) that stock's own walk finds for ``session_id``, plus the ``--source tool`` rotation root:
+    the ids the tool hook gets for free, because stock sets its ``conversation_id`` to that walk's root (agent/prompt_cache_scope.py:43-75), while
+    stock's ``pre_llm_call`` kwargs carry only the session id and its direct parent (agent/turn_context.py:919-931). Read with stock's reader
+    (``persistence_assembly.open_persistence_reader``: read-only, never creates, migrates or repairs, closed again). ``()`` for an empty id or a
+    session with no row. Raises when the store cannot be read (no Hermes, no state.db, a failed read): the caller decides what that means."""
+    if not isinstance(session_id, str) or not session_id:
+        return ()
+    from persistence_assembly import open_persistence_reader, profile_scope
+
+    with open_persistence_reader(profile_scope().profile_dir) as store:
+        ids = [str(i) for i in store.lineage.lineage(session_id)]
+        if ids and ids[0] == session_id:  # stock's second walk, taken only when the first found no parent (prompt_cache_scope.py:62-70)
+            ids.append(str(store.lineage.tool_rotation_root(session_id)))
+    return tuple(dict.fromkeys(i for i in ids if i))
+
+
 def turn_block_message(session_id: Any, conversation_id: Any = "", parent_session_id: Any = "") -> Optional[str]:
     """A message that ends this turn before any model call (pre_llm_call's veto), or None. Plan mode cannot be enforced on the Codex runtime
     (Codex's own shell and apply_patch skip pre_tool_call: stock agent/transports/codex_app_server_session.py:724-770; its MCP-bridged
     Hermes tools arrive with no ids: hermes_tools_mcp_server.py:105), so a chat in plan mode on that runtime (the live config, or the route stored on
-    the chat's row), or one whose runtime cannot be read, gets this message instead of a turn. The session id AND the conversation id count, like in
-    the tool hook; so does ``parent_session_id``, the one lineage id stock's pre_llm_call kwargs carry (agent/turn_context.py:919-931). A chat that is
-    not in plan mode reads nothing. Never raises."""
+    the chat's row), or one whose runtime cannot be read, gets this message instead of a turn. Which chat is in plan mode is decided like in the tool
+    hook: the session id, the conversation id, ``parent_session_id`` AND every id of the session's compression lineage (``lineage_ids``), because stock's
+    pre_llm_call carries no conversation id, and a chat compacted two or more times has a lineage root that is neither its id nor its parent. When the
+    lineage cannot be read the turn is judged on the ids it was given (the tool hook still blocks by the conversation id stock gives it). A chat that
+    is not in plan mode reads no config and no stored route. Never raises."""
     ids = (session_id, conversation_id, parent_session_id)
     try:
+        if not _some_chat_may_be_on():
+            return None  # nothing is in plan mode on this Hermes (or nothing can be told to be): no lineage read, no config read, for any chat
+        try:
+            ids += lineage_ids(session_id)
+        except Exception as exc:  # noqa: BLE001 - no lineage: the given ids still decide
+            _log.debug("plan mode: the lineage of %r could not be read (%s: %s)", session_id, type(exc).__name__, exc)
         if not may_be_on(*ids):
             return None
     except Exception:  # noqa: BLE001
