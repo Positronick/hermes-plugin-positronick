@@ -299,6 +299,19 @@ class MarkerRecheckTest(SafetyTest):
         self.assertEqual(self.plan.get_mode("sess-1"), first, "a chat that was on stays on (it keeps blocking), with its first since")
         self.assertTrue(self.plan.marker_exists("sess-1"))
 
+    def test_a_failed_re_on_keeps_the_marker_of_a_chat_that_was_already_on(self):
+        """Mutant G7 (``if wrote and not existed`` -> ``if wrote``): a re-on whose UPSERT fails must not strip the marker of a chat that was on."""
+        self.plan.set_mode("g7", True)
+        with closing(sqlite3.connect(self.plan.ticket_meta.db_path())) as conn:
+            conn.execute("CREATE TRIGGER no_update BEFORE UPDATE ON plan_mode BEGIN SELECT RAISE(ABORT, 'test'); END")
+            conn.commit()
+        with self.assertRaises(sqlite3.Error):
+            self.plan.set_mode("g7", True)
+        self.assertTrue(self.plan.is_on("g7"))
+        self.assertTrue(self.plan.marker_exists("g7"), "the chat was on, so its marker stays")
+        self.corrupt_database()
+        self.assertIsNotNone(self.pre_tool("terminal", session_id="g7", conversation_id="g7"), "after a DB break the marker still blocks terminal")
+
     def test_an_off_whose_marker_removal_fails_rolls_back_the_rows_and_restores_the_markers_it_removed(self):
         self.plan.set_mode("A", True)
         self.plan.copy_state("A", "B")
