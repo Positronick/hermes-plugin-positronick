@@ -8,6 +8,7 @@ Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
 import os as _os, sys as _sys  # noqa: E401
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
+from _isolation import prime_helpers, snapshot_runtime  # noqa: E402
 import importlib.util
 import os
 import pathlib
@@ -66,9 +67,12 @@ class HotLoadTest(unittest.TestCase):
         self._env = {k: os.environ.get(k) for k in ("HERMES_HOME", "POSITRONICK_PROXY")}
         os.environ["HERMES_HOME"] = self.home
         os.environ["POSITRONICK_PROXY"] = "off"
+        prime_helpers(import_plugin_init())  # all eight present first: tearDown puts back the very objects the other files hold
         self._saved = {name: sys.modules.get(name) for name in HELPERS}
+        self._restore_runtime = snapshot_runtime(sys.modules["positronick_proxy_runtime"])  # tests below replace its functions and add probes
 
     def tearDown(self):
+        self._restore_runtime()
         for name, module in self._saved.items():
             if module is None:
                 sys.modules.pop(name, None)
@@ -116,6 +120,9 @@ class HotLoadTest(unittest.TestCase):
     def test_a_changed_helper_file_is_reloaded(self):
         import_plugin_init()
         module = sys.modules["positronick_proxy_settings"]
+        real = module._positronick_fingerprint
+        # The module is the one the other files (and plugin_api) hold: put the real fingerprint back, or the next setUp sees it as stale and replaces it (t_6be67385).
+        self.addCleanup(setattr, module, "_positronick_fingerprint", real)
         module._positronick_fingerprint = ("something else", 0)  # as if the file on disk had been replaced
         import_plugin_init()
         self.assertIsNot(sys.modules["positronick_proxy_settings"], module)
