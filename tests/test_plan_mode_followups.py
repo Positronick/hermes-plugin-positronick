@@ -68,6 +68,27 @@ class TurnVetoLineageTest(StockSessions):
         self.assertEqual(self.llm(session_id="d", parent_session_id="c")["action"], "block")
         self.assertEqual(self.llm(session_id="a")["action"], "block", "the walk also finds the later tips of a compacted session")
 
+    def test_a_tool_sourced_chat_is_vetoed_through_its_rotation_root(self):
+        """Stock's conversation id for a ``--source tool`` run is its rotation root (agent/prompt_cache_scope.py:62-70), which ``lineage()`` does not climb to."""
+        stock = pathlib.Path(os.path.expanduser("~/.hermes/hermes-agent"))
+        if not (stock / "hermes_state.py").exists():
+            self.skipTest("stock Hermes is not on this machine")
+        sys.path.insert(0, str(stock))
+        self.addCleanup(sys.path.remove, str(stock))
+        from hermes_state import SessionDB  # noqa: PLC0415 - fixture in the TEMP home only
+
+        db = SessionDB(db_path=pathlib.Path(self.home) / "state.db")
+        db.create_session("tool-A", "tool", model="m")
+        db.end_session("tool-A", "compression")
+        db.create_session("tool-B", "tool", model="m", parent_session_id="tool-A")
+        db.end_session("tool-B", "compression")
+        db.create_session("tool-C", "tool", model="m", parent_session_id="tool-B")
+        db.close()
+        self.assertIn("tool-A", self.plan.lineage_ids("tool-C"))
+        self.plan.set_mode("tool-A", True)
+        self.set_runtime("codex_app_server")
+        self.assertEqual(self.llm(session_id="tool-C", parent_session_id="tool-B")["action"], "block")
+
     def test_a_chat_of_another_lineage_is_not_vetoed(self):
         self.build_chain("a", "b", "c")
         self.plan.set_mode("elsewhere", True)
@@ -89,6 +110,7 @@ class TurnVetoLineageTest(StockSessions):
 
     def test_a_hermes_with_no_plan_mode_chat_reads_no_lineage_and_no_config_for_any_turn(self):
         self.set_runtime(error=AssertionError("config read"))
+        self.set_stored(error=AssertionError("stored route read"))
         with mock.patch.object(self.plan, "lineage_ids", side_effect=AssertionError("lineage read")):
             self.assertIsNone(self.llm(session_id="anything", parent_session_id="p"))
 
@@ -199,6 +221,43 @@ class MarkerRecheckTest(SafetyTest):
         self.assertEqual(response.status_code, 503)
         self.assertIn("no marker", "\n".join(logs.output))
 
+    def test_a_marker_that_cannot_be_written_first_leaves_the_database_untouched(self):
+        with mock.patch.object(self.plan, "_write_marker", side_effect=OSError(28, "No space left on device")):
+            with mock.patch.object(self.plan, "_connection", side_effect=AssertionError("the database was opened")):
+                with self.assertRaises(OSError):
+                    self.plan.set_mode("sess-1", True)
+        self.assertFalse(self.plan.is_on("sess-1"))
+
+    def test_on_looks_at_the_row_inside_the_write_lock(self):
+        """``had_row`` must be the state after any ``off`` that landed first, so the first statement on the connection takes the write lock."""
+        statements = []
+        real_connect = self.plan.ticket_meta.connect
+
+        class Spy:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                statements.append(" ".join(sql.split())[:40])
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def __enter__(self):
+                self._conn.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._conn.__exit__(*exc)
+
+        with mock.patch.object(self.plan.ticket_meta, "connect", lambda *a, **k: Spy(real_connect(*a, **k))):
+            self.plan.set_mode("sess-1", True)
+        first_write = next(i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO plan_mode"))
+        self.assertIn("BEGIN IMMEDIATE", statements)
+        self.assertLess(statements.index("BEGIN IMMEDIATE"), first_write)
+        self.assertEqual(statements[0], "BEGIN IMMEDIATE", "nothing is read before the write lock is held")
+
     def test_an_on_without_a_race_still_writes_the_marker_once(self):
         calls = []
         real = self.plan._write_marker
@@ -239,6 +298,8 @@ class NoPathIn503Test(SafetyTest):
             self.assertNotIn(self.home, response.text)
             self.assertNotIn("data.db", response.text)
         self.assertIn(f"{self.home}/plugin-data", "\n".join(logs.output))
+        for wording in ("could not be written", "could not be read"):
+            self.assertIn(wording, "\n".join(logs.output), f"both routes log: {wording}")
 
 
 if __name__ == "__main__":

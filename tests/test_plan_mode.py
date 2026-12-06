@@ -74,6 +74,10 @@ class TempHome(unittest.TestCase):
         self.meta = load_module("positronick_ticket_meta", ROOT / "ticket_meta.py")
         self.plan = load_module("positronick_plan_mode", ROOT / "plan_mode.py")
         self.plugin = load_module("positronick_plugin", ROOT / "__init__.py")
+        # Importing the plugin refreshes its helper modules when any is missing from sys.modules (a fresh process): the copies loaded above are then
+        # orphans, and a test that patches ``self.plan`` would patch a module the routes and hooks no longer use. Use the live ones.
+        self.meta = sys.modules["positronick_ticket_meta"]
+        self.plan = sys.modules["positronick_plan_mode"]
         # The tests do not run inside Hermes (hermes_cli.config is not importable from here), so the runtime reads "auto" unless a test says otherwise.
         self.runtime = mock.patch.object(self.plan, "configured_runtime", create=True, return_value="auto")
         self.runtime.start()
