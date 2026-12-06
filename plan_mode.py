@@ -504,7 +504,7 @@ def turn_block_message(session_id: Any, conversation_id: Any = "", parent_sessio
     hook: the session id, the conversation id, ``parent_session_id`` AND every id of the session's compression lineage (``lineage_ids``), because stock's
     pre_llm_call carries no conversation id, and a chat compacted two or more times has a lineage root that is neither its id nor its parent. When the
     lineage cannot be read, any chat is treated as possibly in plan mode (fail closed): it is vetoed when the runtime is Codex, and runs as before
-    when it is not. A chat that is not in plan mode, with a readable lineage, reads no config and no stored route. Never raises."""
+    when it is not, except that an unreadable state.db also fails the stored-route read, which vetoes the turn even with no Codex selector in config. A chat that is not in plan mode, with a readable lineage, reads no config and no stored route. Never raises."""
     ids = (session_id, conversation_id, parent_session_id)
     try:
         if not _some_chat_may_be_on():
@@ -514,7 +514,8 @@ def turn_block_message(session_id: Any, conversation_id: Any = "", parent_sessio
         except Exception as exc:  # noqa: BLE001 - no lineage: the chat's root is unknown, so it cannot be proven outside plan mode
             # Fail closed (M1, t_22e12a97): a chat on only through its lineage root (R -> S -> T, on via R) is not found by the given ids, and
             # judging by them let its turn run on Codex. Skip ``may_be_on`` and let ``codex_reason`` below decide: a Codex selector (config or a
-            # stored route) vetoes the turn; without one it is None and the turn runs, as before (the tool hook covers every other runtime).
+            # stored route) vetoes the turn; without one it is None and the turn runs, as before (the tool hook covers every other runtime) -
+            # unless the state.db that failed the lineage read also fails ``stored_runtime``, which raises and vetoes below even with no Codex selector.
             _log.debug("plan mode: the lineage of %r could not be read (%s: %s)", session_id, type(exc).__name__, exc)
         else:
             if not may_be_on(*ids):
