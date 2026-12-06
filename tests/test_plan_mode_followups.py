@@ -14,7 +14,10 @@ import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin D
 import os
 import pathlib
 import sqlite3
+import random
 import sys
+import threading
+import time
 import unittest
 from contextlib import closing
 from unittest import mock
@@ -108,6 +111,27 @@ class TurnVetoLineageTest(StockSessions):
             self.assertEqual(self.llm(session_id="new", parent_session_id="old")["action"], "block", "the parent id still counts")
             self.assertIsNone(self.llm(session_id="never-on"))
 
+    def test_with_a_broken_database_and_an_unlistable_marker_directory_the_turn_veto_still_vetoes(self):
+        """QA's probe-dir: ``Path.glob`` swallowed the PermissionError and listed nothing, so the veto returned None (base vetoed)."""
+        self.plan.set_mode("hq-R", True)
+        self.corrupt_database()
+        self.set_runtime("codex_app_server")
+        directory = self.plan.marker_dir()
+        for mode in (0o300, 0o000):
+            directory.chmod(mode)
+            self.addCleanup(self.restore_mode, directory)
+            try:
+                answer = self.llm(session_id="hq-R")
+            finally:
+                directory.chmod(0o700)
+            self.assertEqual((mode, answer and answer["action"]), (mode, "block"), "unknown is on: the veto runs")
+
+    def test_with_a_broken_database_and_no_marker_directory_at_all_nothing_is_vetoed(self):
+        self.corrupt_database()
+        self.set_runtime("codex_app_server")
+        self.assertFalse(self.plan.marker_dir().exists())
+        self.assertIsNone(self.llm(session_id="hq-R"))
+
     def test_a_hermes_with_no_plan_mode_chat_reads_no_lineage_and_no_config_for_any_turn(self):
         self.set_runtime(error=AssertionError("config read"))
         self.set_stored(error=AssertionError("stored route read"))
@@ -141,45 +165,124 @@ class TurnVetoLineageTest(StockSessions):
 
 
 class MarkerRecheckTest(SafetyTest):
-    """🟢4 / R4."""
+    """🟢4 / R4, round 2: the marker and the row change are ONE serialised step (BEGIN IMMEDIATE ... COMMIT), for ``on`` and for ``off``."""
 
-    def racing_write_marker(self, session_id, then_fail=False):
-        """A ``_write_marker`` that lets an ``off`` for the same chat land right after the marker was written (the probe's R4).
-        With ``then_fail`` the second write (``on``'s recheck after the commit) raises before it writes anything."""
-        real = self.plan._write_marker
-        calls = []
+    def row_and_marker(self, session_id):
+        return self.plan.is_on(session_id), self.plan.marker_exists(session_id)
 
-        def racing(sid):
-            calls.append(sid)
-            if sid == session_id and len(calls) == 1:
-                real(sid)
-                self.assertTrue(self.plan.turn_off(session_id), "the off lands inside the on")
-            elif then_fail:
-                raise OSError(28, "No space left on device")
-            else:
-                real(sid)
+    def run_pair(self, on_pause=None, off_pause=None, session_id="race"):
+        """One ``on`` thread and one ``off`` thread for the same chat. Pauses are injected INSIDE the marker write / removal (that is inside the
+        transaction), and nothing else is patched."""
+        started = threading.Barrier(2)
+        real_write, real_remove = self.plan._write_marker, self.plan._remove_marker
+        result = {}
 
-        return racing, calls
+        def write(sid):
+            real_write(sid)
+            if on_pause:
+                on_pause()
+
+        def remove(sid):
+            if off_pause:
+                off_pause()
+            real_remove(sid)
+
+        def do_on():
+            started.wait()
+            try:
+                self.plan.set_mode(session_id, True)
+            except Exception as exc:  # noqa: BLE001
+                result["on"] = repr(exc)
+
+        def do_off():
+            started.wait()
+            try:
+                self.plan.turn_off(session_id)
+            except Exception as exc:  # noqa: BLE001
+                result["off"] = repr(exc)
+
+        with mock.patch.object(self.plan, "_write_marker", write), mock.patch.object(self.plan, "_remove_marker", remove):
+            threads = [threading.Thread(target=do_on), threading.Thread(target=do_off)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertFalse(any(thread.is_alive() for thread in threads), "a thread hung")
+        return result
 
     def test_r4_an_off_that_lands_during_an_on_leaves_no_row_without_its_marker(self):
-        racing, calls = self.racing_write_marker("race")
-        with mock.patch.object(self.plan, "_write_marker", racing):
-            answer = self.plan.set_mode("race", True)
-        self.assertEqual(answer["on"], True)
-        self.assertTrue(self.plan.is_on("race"))
-        self.assertTrue(self.plan.marker_exists("race"), "the marker is written again after the row commits")
-        self.assertEqual(calls, ["race", "race"])
+        """QA's probe: ``off`` commits right after ``on`` wrote its marker. The off now waits for ``on``'s write lock, so it runs after the whole ``on``."""
+        released = threading.Event()
+        pause = lambda: released.wait(0.3)  # noqa: E731 - the off thread is blocked on BEGIN IMMEDIATE meanwhile; the pause must not end it early
+        result = self.run_pair(on_pause=pause)
+        self.assertEqual(result, {}, "neither call fails")
+        row, marker = self.row_and_marker("race")
+        self.assertEqual(row, marker, "row on => marker present; row off => marker gone")
 
-    def test_the_marker_is_what_blocks_when_the_database_fails_afterwards(self):
-        racing, _ = self.racing_write_marker("race")
-        with mock.patch.object(self.plan, "_write_marker", racing):
+    def test_r4_an_on_that_waits_for_an_off_runs_wholly_after_it(self):
+        """The other order: ``off`` holds the lock while it removes the markers; ``on`` starts meanwhile and waits for it."""
+        self.plan.set_mode("race", True)
+        released = threading.Event()
+        result = self.run_pair(off_pause=lambda: released.wait(0.3))
+        self.assertEqual(result, {})
+        row, marker = self.row_and_marker("race")
+        self.assertEqual(row, marker)
+
+    def test_r4_one_thousand_random_interleavings_never_leave_a_row_without_its_marker(self):
+        rng = random.Random(4)
+        counts = {"row_on": 0, "row_off": 0}
+        for round_number in range(1000):
+            if round_number % 2:
+                self.plan.set_mode("race", True)
+            sleeps = [rng.random() * 0.002 for _ in range(2)]
+            result = self.run_pair(on_pause=lambda: time.sleep(sleeps[0]), off_pause=lambda: time.sleep(sleeps[1]))
+            self.assertEqual(result, {}, f"round {round_number}")
+            row, marker = self.row_and_marker("race")
+            self.assertEqual(row, marker, f"round {round_number}: row {row}, marker {marker}")
+            counts["row_on" if row else "row_off"] += 1
+            self.plan.turn_off("race")
+        self.assertEqual(sum(counts.values()), 1000)
+        self.assertGreater(counts["row_on"], 0)
+        self.assertGreater(counts["row_off"], 0, f"both orders happened: {counts}")
+
+    def test_the_marker_is_what_blocks_when_the_database_fails_after_the_race(self):
+        self.run_pair(on_pause=lambda: time.sleep(0.2))
+        if not self.plan.is_on("race"):
             self.plan.set_mode("race", True)
+        self.assertTrue(self.plan.marker_exists("race"))
         self.corrupt_database()
         self.assertIn("Plan mode could not be checked", self.pre_tool("terminal", session_id="race", conversation_id="race"))
 
-    def test_when_the_marker_cannot_be_written_again_the_new_row_is_rolled_back_and_the_put_is_503(self):
-        racing, _ = self.racing_write_marker("race", then_fail=True)
-        with mock.patch.object(self.plan, "_write_marker", racing):
+    def test_the_race_that_ends_with_the_row_on_blocks_terminal_after_the_database_breaks(self):
+        """The order of QA's probe, made certain: ``on`` is the last to commit, then the database breaks."""
+        released = threading.Event()
+        started = threading.Event()
+        real_write = self.plan._write_marker
+
+        def write(sid):
+            real_write(sid)
+            started.set()
+            released.wait(5)
+
+        with mock.patch.object(self.plan, "_write_marker", write):
+            on_thread = threading.Thread(target=lambda: self.plan.set_mode("race", True))
+            on_thread.start()
+            self.assertTrue(started.wait(5))
+            off_thread = threading.Thread(target=lambda: self.plan.turn_off("race"))
+            off_thread.start()
+            time.sleep(0.2)  # the off is waiting for the write lock that the on holds
+            released.set()
+            on_thread.join(10)
+            off_thread.join(10)
+        self.assertFalse(on_thread.is_alive() or off_thread.is_alive())
+        row, marker = self.row_and_marker("race")
+        self.assertEqual(row, marker)
+        self.plan.set_mode("race", True)  # whatever order it took, the end state we check is: on
+        self.corrupt_database()
+        self.assertIsNotNone(self.pre_tool("terminal", session_id="race", conversation_id="race"))
+
+    def test_when_the_marker_cannot_be_written_the_put_is_503_with_no_row_and_no_marker(self):
+        with mock.patch.object(self.plan, "_write_marker", side_effect=OSError(28, "No space left on device")):
             response = self.http.put(f"{self.base}/race", json={"on": True})
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["error"], "store_unavailable")
@@ -187,49 +290,87 @@ class MarkerRecheckTest(SafetyTest):
         self.assertEqual(self.http.get(f"{self.base}/race").json(), {"on": False, "since": None})
         self.assertEqual(self.marker_files(), [])
 
-    def test_a_row_that_was_already_on_is_not_rolled_back_when_the_marker_cannot_be_written_again(self):
+    def test_a_row_that_was_already_on_stays_on_with_its_since_when_a_second_on_cannot_write_its_marker(self):
         self.plan.set_mode("sess-1", True)
         first = self.plan.get_mode("sess-1")
-        real = self.plan._write_marker
-        calls = []
-
-        def vanishing(sid):  # the marker is gone again right after the second ``on`` wrote it, and writing it a third time fails
-            calls.append(sid)
-            if len(calls) == 1:
-                real(sid)
-                self.plan._remove_marker(sid)
-            else:
-                raise OSError(28, "No space left on device")
-
-        with mock.patch.object(self.plan, "_write_marker", vanishing):
+        with mock.patch.object(self.plan, "_write_marker", side_effect=OSError(28, "No space left on device")):
             response = self.http.put(f"{self.base}/sess-1", json={"on": True})
         self.assertEqual(response.status_code, 503)
         self.assertEqual(self.plan.get_mode("sess-1"), first, "a chat that was on stays on (it keeps blocking), with its first since")
+        self.assertTrue(self.plan.marker_exists("sess-1"))
 
-    def test_a_failed_rollback_is_logged_and_the_put_is_still_503(self):
-        racing, calls = self.racing_write_marker("race", then_fail=True)
-        real_connection = self.plan._connection
+    def test_an_off_whose_marker_removal_fails_rolls_back_the_rows_and_restores_the_markers_it_removed(self):
+        self.plan.set_mode("A", True)
+        self.plan.copy_state("A", "B")
+        self.assertTrue(self.plan.marker_exists("B"))
+        real_remove = self.plan._remove_marker
 
-        def failing_after_the_recheck():
-            if len(calls) >= 2:  # the row is committed and the marker write failed: the rollback's own connection fails
-                raise sqlite3.OperationalError("database is locked")
-            return real_connection()
+        def failing_on_the_second(sid):
+            if sid not in self.removed_first:
+                self.removed_first.append(sid)
+                if len(self.removed_first) == 1:
+                    return real_remove(sid)
+            raise OSError(5, "Input/output error")
 
-        with mock.patch.object(self.plan, "_write_marker", racing), mock.patch.object(self.plan, "_connection", failing_after_the_recheck):
-            with self.assertLogs("positronick.plan_mode", level="ERROR") as logs:
-                response = self.http.put(f"{self.base}/race", json={"on": True})
+        self.removed_first = []
+        with mock.patch.object(self.plan, "_remove_marker", failing_on_the_second):
+            response = self.http.put(f"{self.base}/A", json={"on": False})
         self.assertEqual(response.status_code, 503)
-        self.assertIn("no marker", "\n".join(logs.output))
+        self.assertTrue(self.plan.is_on("A") and self.plan.is_on("B"), "the rows are back: the chat stays on")
+        self.assertTrue(self.plan.marker_exists("A") and self.plan.marker_exists("B"), "the marker removed before the failure is written again")
+        again = self.http.put(f"{self.base}/B", json={"on": False})
+        self.assertEqual(again.status_code, 200, "the retry clears it")
+        self.assertEqual(self.marker_files(), [])
 
-    def test_a_marker_that_cannot_be_written_first_leaves_the_database_untouched(self):
-        with mock.patch.object(self.plan, "_write_marker", side_effect=OSError(28, "No space left on device")):
-            with mock.patch.object(self.plan, "_connection", side_effect=AssertionError("the database was opened")):
+    def test_a_marker_that_cannot_be_restored_after_a_failed_off_is_logged(self):
+        self.plan.set_mode("A", True)
+        self.plan.copy_state("A", "B")
+        order = []
+        real_remove = self.plan._remove_marker
+
+        def remove(sid):
+            order.append(sid)
+            if len(order) == 1:
+                return real_remove(sid)
+            raise OSError(5, "Input/output error")
+
+        with mock.patch.object(self.plan, "_remove_marker", remove), mock.patch.object(self.plan, "_write_marker", side_effect=OSError(28, "No space")):
+            with self.assertLogs("positronick.plan_mode", level="ERROR") as logs:
                 with self.assertRaises(OSError):
-                    self.plan.set_mode("sess-1", True)
-        self.assertFalse(self.plan.is_on("sess-1"))
+                    self.plan.turn_off("A")
+        self.assertIn("no marker", "\n".join(logs.output))
+        self.assertTrue(self.plan.is_on("A"), "the rows are back")
+
+    def test_off_removes_its_markers_before_the_commit_never_after(self):
+        """The root of the race: no marker may be removed once the transaction has committed."""
+        self.plan.set_mode("sess-1", True)
+        events = []
+        real_connect = self.plan.ticket_meta.connect
+        real_remove = self.plan._remove_marker
+
+        class Spy:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __enter__(self):
+                self._conn.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                result = self._conn.__exit__(*exc)
+                events.append("commit")
+                return result
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        with mock.patch.object(self.plan.ticket_meta, "connect", lambda *a, **k: Spy(real_connect(*a, **k))), \
+                mock.patch.object(self.plan, "_remove_marker", lambda sid: (events.append("remove"), real_remove(sid))[1]):
+            self.plan.turn_off("sess-1")
+        self.assertEqual(events, ["remove", "commit"])
 
     def test_on_looks_at_the_row_inside_the_write_lock(self):
-        """``had_row`` must be the state after any ``off`` that landed first, so the first statement on the connection takes the write lock."""
+        """The marker write and the row are inside the write lock, so the first statement on the connection takes it."""
         statements = []
         real_connect = self.plan.ticket_meta.connect
 

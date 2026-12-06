@@ -111,10 +111,11 @@ _LINEAGE_CTE = (
 
 
 # -- the marker ---------------------------------------------------------------------------------------------------------
-# One small file per stored id that is (or may be) in plan mode. ``on`` writes it BEFORE the row and checks it again AFTER the row commits (an ``off``
-# that lands between the two removes it: ``on`` then writes it again, and when it cannot, the row is rolled back and the PUT is 503). ``off`` removes
-# the markers of the whole lineage AFTER the rows. So a crash or a failed removal leaves a stray marker (harmless: it is read only when the database
-# fails) and never a row without a marker; the one exception is a rollback that itself fails, which is logged. The file name is the sha256
+# One small file per stored id that is (or may be) in plan mode. The marker and the row change are ONE serialised step: ``on`` writes the marker, then
+# the row, and ``off`` deletes the rows, then removes the markers, each inside its own BEGIN IMMEDIATE transaction, before COMMIT. Two calls for the same
+# chat therefore cannot interleave (the second waits for the write lock), and a file operation that fails rolls the whole transaction back: no row
+# without its marker. A marker is read only when the database fails. A crash after the marker write and before the commit leaves a stray marker
+# (harmless: it is read only when the database fails, and the next ``off`` clears it). The file name is the sha256
 # of the id: any id the route accepts is a safe name (".." included), and two ids never share a file on a case-insensitive disk.
 def marker_dir() -> Path:
     return ticket_meta.db_path().parent / "plan-on"
@@ -172,12 +173,16 @@ def set_mode(session_id: Any, on: Any) -> Dict[str, Any]:
 
 
 def _switch_on(session_id: str) -> None:
-    existed = marker_exists(session_id)
-    _write_marker(session_id)  # first: a failure here leaves the database untouched, so "on" is never shown without its marker
+    """The marker and the row in ONE write transaction: the marker first, then the row, then COMMIT. An ``off`` for this chat waits for the write lock,
+    so it runs wholly before or wholly after this call. A failure of either rolls the transaction back and puts the marker back to how it was."""
+    existed = False
+    wrote = False
     try:
         with _connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")  # the look and the write are one step: ``had_row`` is the state AFTER any ``off`` that landed before it
-            had_row = conn.execute('SELECT 1 FROM plan_mode WHERE session_id = ?', (session_id,)).fetchone() is not None
+            conn.execute("BEGIN IMMEDIATE")  # first statement: the write lock is held before anything is read or written
+            existed = marker_exists(session_id)
+            _write_marker(session_id)  # a failure raises here: nothing was written to the database, and the rollback is the transaction's
+            wrote = True
             conn.execute(
                 'INSERT INTO plan_mode (session_id, "on", since) VALUES (?, 1, ?) '
                 'ON CONFLICT(session_id) DO UPDATE SET "on" = 1, '
@@ -185,46 +190,43 @@ def _switch_on(session_id: str) -> None:
                 (session_id, time.time()),
             )
     except BaseException:
-        if not existed:  # put the marker back to how it was: the database said no, so this chat is not on
+        if wrote and not existed:  # the database said no (or the commit failed): this chat is not on, so it keeps no marker of ours
             try:
                 _remove_marker(session_id)
             except OSError:
-                pass
-        raise
-    # An ``off`` for this lineage can land between the marker write and the row commit: it removes the marker, then our row is inserted. Look again
-    # now that the row is committed; a missing marker is written again, and when that fails a row this call created goes (a row that was there before
-    # is left: it keeps blocking) and the caller answers 503.
-    try:
-        if not marker_exists(session_id):
-            _write_marker(session_id)
-    except OSError:
-        if not had_row:
-            try:
-                with _connection() as conn:
-                    conn.execute('DELETE FROM plan_mode WHERE session_id = ?', (session_id,))
-            except Exception:  # noqa: BLE001 - nothing more can be done: say so
-                _log.error("plan mode: the marker of %r could not be written and its row could not be rolled back: the row has no marker", session_id, exc_info=True)
+                _log.error("plan mode: the marker of %r could not be removed after its row was refused", session_id, exc_info=True)
         raise
 
 
 def turn_off(session_id: Any) -> bool:
     """Switch plan mode off for this id and its whole lineage. True when something was on (a row or a marker of any lineage id), False when
     there was nothing to clear: the caller holds an id that is in no plan-mode lineage (the route answers 404 ``not_in_plan_mode``).
-    Raises sqlite3.Error or OSError. The rows go first, then the markers: a marker that cannot be removed leaves a stray marker (read only when the database fails) and the
-    route answers 503; the retry finds the stray marker, counts it as on, and clears it."""
+    Raises sqlite3.Error or OSError. The rows and the markers go in ONE write transaction (the markers are removed before COMMIT, never after it, so an
+    ``on`` that is waiting for the lock cannot have its new marker removed by this call). When a marker cannot be removed, or the commit fails, the
+    transaction rolls back, the markers already removed are written again, the chat stays on and the route answers 503; the retry clears it."""
     session_id = validate_session_id(session_id)
-    with _connection() as conn:
-        # Off clears the whole lineage in ONE statement (atomic against a compaction writing a link at the same moment): the id given,
-        # and every id connected to it through plan_mode_links in either direction, transitively (UNION, so a cycle ends).
-        conn.execute("BEGIN IMMEDIATE")
-        ids = [row[0] for row in conn.execute(_LINEAGE_CTE + "SELECT id FROM lineage", (session_id,))]
-        had_row = conn.execute(_LINEAGE_CTE + "SELECT 1 FROM plan_mode WHERE session_id IN (SELECT id FROM lineage) LIMIT 1", (session_id,)).fetchone()
-        conn.execute(_LINEAGE_CTE + "DELETE FROM plan_mode WHERE session_id IN (SELECT id FROM lineage)", (session_id,))
-    found = had_row is not None
-    for lineage_id in ids:
-        if marker_exists(lineage_id):
-            found = True
-        _remove_marker(lineage_id)
+    removed: list = []
+    try:
+        with _connection() as conn:
+            # Off clears the whole lineage in ONE statement (atomic against a compaction writing a link at the same moment): the id given,
+            # and every id connected to it through plan_mode_links in either direction, transitively (UNION, so a cycle ends).
+            conn.execute("BEGIN IMMEDIATE")
+            ids = [row[0] for row in conn.execute(_LINEAGE_CTE + "SELECT id FROM lineage", (session_id,))]
+            had_row = conn.execute(_LINEAGE_CTE + "SELECT 1 FROM plan_mode WHERE session_id IN (SELECT id FROM lineage) LIMIT 1", (session_id,)).fetchone()
+            conn.execute(_LINEAGE_CTE + "DELETE FROM plan_mode WHERE session_id IN (SELECT id FROM lineage)", (session_id,))
+            found = had_row is not None
+            for lineage_id in ids:
+                if marker_exists(lineage_id):
+                    found = True
+                    _remove_marker(lineage_id)
+                    removed.append(lineage_id)
+    except BaseException:
+        for lineage_id in removed:  # the rows are back (rollback), so the markers they need are written again; fail-closed if even that fails
+            try:
+                _write_marker(lineage_id)
+            except OSError:
+                _log.error("plan mode: the marker of %r could not be restored after a failed off: the row is on and has no marker", lineage_id, exc_info=True)
+        raise
     return found
 
 
@@ -459,16 +461,21 @@ def codex_reason(*ids: Any) -> Optional[str]:
 
 
 def _some_chat_may_be_on() -> bool:
-    """True when any chat is in plan mode, or may be: one ``on`` row; with the database unreadable, one marker file or a marker directory that cannot be
-    listed. Cheap (one indexed SELECT), so a Hermes with no plan-mode chat reads no lineage and no config for any turn. Never raises."""
+    """True when any chat is in plan mode, or may be: one ``on`` row; with the database unreadable, one marker file, or ANY error listing the marker
+    directory (permission, I/O: unknown is on). A marker directory that does not exist has no marker. Cheap (one indexed SELECT), so a Hermes with no
+    plan-mode chat reads no lineage and no config for any turn. ``os.scandir`` raises where ``Path.glob`` would swallow a ``PermissionError`` and list
+    nothing. Never raises."""
     try:
         with _connection() as conn:
             return conn.execute('SELECT 1 FROM plan_mode WHERE "on" = 1 LIMIT 1').fetchone() is not None
     except Exception:  # noqa: BLE001 - unknown: ask the markers
         pass
     try:
-        return any(True for _ in marker_dir().glob("*.on"))
-    except Exception:  # noqa: BLE001
+        with os.scandir(marker_dir()) as entries:
+            return any(entry.name.endswith(".on") for entry in entries)
+    except FileNotFoundError:
+        return False  # no directory, no marker
+    except Exception:  # noqa: BLE001 - cannot list it: a chat may be on
         return True
 
 
