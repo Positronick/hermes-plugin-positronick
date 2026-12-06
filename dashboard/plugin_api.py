@@ -520,3 +520,164 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
     return JSONResponse({"ok": True, "settings": settings})
 
 
+
+
+# -- memory review (v0.5) ----------------------------------------------------------------------------------------------
+def _off_answer() -> Optional[JSONResponse]:
+    """The answer of a disabled review (kill switch, or Hermes's internals changed), or None when it may run."""
+    answer = memory_review.disabled_answer()
+    return None if answer is None else JSONResponse(answer)
+
+
+def _wrong_profile(exc: Exception) -> JSONResponse:
+    # `ok: false` and `error` follow every other refusal; `error` is the code the app reads, `detail` the sentence.
+    return JSONResponse({"ok": False, "error": "wrong_profile", "detail": str(exc)}, status_code=400)
+
+
+def _review_unavailable(exc: Exception) -> JSONResponse:
+    message = f"Memory review is not available here: {exc}"
+    return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=503)
+
+
+@router.post("/memory-review/sweep")
+def memory_review_sweep(profile: Optional[str] = None, dry_run: Optional[str] = None) -> JSONResponse:
+    off = _off_answer()
+    if off is not None:
+        return off
+    if dry_run is not None and dry_run.strip().lower() not in ("0", "1", "true", "false", ""):
+        return _meta_error("dry_run must be 0, 1, true or false.")
+    try:
+        result = memory_review.sweep(profile or "", dry_run=(dry_run or "").strip().lower() in ("1", "true"))
+    except memory_review.WrongProfile as exc:
+        return _wrong_profile(exc)
+    except memory_review.BadProfile as exc:
+        return _meta_error(str(exc))
+    except memory_review.Busy:
+        return JSONResponse({"error": "busy", "detail": "A sweep of this profile is already running."}, status_code=409)
+    except memory_review.Unavailable as exc:
+        return _review_unavailable(exc)
+    return JSONResponse(result)
+
+
+@router.get("/memory-review/log")
+def memory_review_log(profile: Optional[str] = None, since: Optional[float] = None) -> JSONResponse:
+    off = _off_answer()
+    if off is not None:
+        return off
+    try:
+        rows = memory_review.log(profile or "", since)
+    except memory_review.WrongProfile as exc:
+        return _wrong_profile(exc)
+    except ValueError as exc:  # includes BadProfile
+        return _meta_error(str(exc))
+    except memory_review.Unavailable as exc:
+        return _review_unavailable(exc)
+    return JSONResponse({"rows": rows})
+
+
+@router.post("/memory-review/undo/{decision_id}")
+def memory_review_undo(decision_id: str) -> JSONResponse:
+    off = _off_answer()
+    if off is not None:
+        return off
+    try:
+        result = memory_review.undo(decision_id)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    except memory_review.Unavailable as exc:
+        return _review_unavailable(exc)
+    return JSONResponse(result)
+
+
+# -- app chats (D-C8) --------------------------------------------------------------------------------------------------
+# The app writes the chat's stored session id here right after it created the chat. The mark only adds prompt text (the render hint);
+# it never unlocks anything. A bad id is 400 {"error": "bad_session_id"}; a store that cannot be read or written is 503, never "not marked".
+def _app_chat_error(code: str, message: str, status: int) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": code, "detail": message}, status_code=status)
+
+
+@router.put("/app-chats/{session_id}")
+def app_chat_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    try:
+        app_chats.validate_session_id(session_id)
+    except ValueError as exc:
+        return _app_chat_error("bad_session_id", str(exc), 400)
+    try:
+        version = app_chats.validate_version((body or {}).get("version"))
+    except ValueError as exc:
+        return _app_chat_error("bad_version", str(exc), 400)
+    try:
+        return JSONResponse(app_chats.mark(session_id, version))
+    except sqlite3.Error as exc:
+        return _app_chat_error("store_unavailable", f"The plugin's database could not be written: {exc}", 503)
+
+
+@router.get("/app-chats/{session_id}")
+def app_chat_get(session_id: str) -> JSONResponse:
+    try:
+        app_chats.validate_session_id(session_id)
+    except ValueError as exc:
+        return _app_chat_error("bad_session_id", str(exc), 400)
+    try:
+        return JSONResponse({"marked": app_chats.is_app_chat(session_id)})
+    except sqlite3.Error as exc:
+        return _app_chat_error("store_unavailable", f"The plugin's database could not be read: {exc}", 503)
+
+
+# -- plan mode (D-C2) --------------------------------------------------------------------------------------------------
+# The app switches plan mode for a chat's stored session id (before it sends a prompt, and off again on Approve). The flag is read by the
+# plugin's pre_tool_call hook in whichever process runs the chat. A bad id is 400 {"error": "bad_session_id"}; a store (database or marker) that
+# cannot be read or written is 503, never "off": the app must not show plan mode as off when the answer is unknown. ON on the Codex runtime is
+# 409 {"error": "plan_mode_unsupported_runtime"}; OFF for an id that is in no plan-mode lineage is 404 {"error": "not_in_plan_mode"}.
+@router.put("/plan-mode/{session_id}")
+def plan_mode_put(session_id: str, body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    try:
+        plan_mode.validate_session_id(session_id)
+    except ValueError as exc:
+        return _app_chat_error("bad_session_id", str(exc), 400)
+    try:
+        on = plan_mode.validate_on((body or {}).get("on"))
+    except ValueError as exc:
+        return _app_chat_error("bad_on", str(exc), 400)
+    try:
+        if on:
+            # Codex's own shell and apply_patch skip pre_tool_call, so plan mode cannot hold there: refuse rather than show "on". ANY Codex selector in
+            # the live config counts (a provider or fallback entry, active or not: stock picks the provider per chat), AND the route stored on the chat's row (a resumed chat keeps its Codex route after /codex-runtime auto). This sees
+            # only this dashboard's own config and state.db: a bot of another profile is covered by the pre_llm_call veto, not by this 409.
+            reason = _codex_reason(session_id)
+            if reason:
+                return _app_chat_error("plan_mode_unsupported_runtime",
+                                       f"{plan_mode.CODEX_REFUSAL} Found: {reason}. Remove it (or switch with /codex-runtime auto and open a new chat: "
+                                       "a chat that already ran on Codex keeps its Codex route, and its turns are refused while plan mode is on).", 409)
+            return JSONResponse(plan_mode.set_mode(session_id, True))
+        if not plan_mode.turn_off(session_id):
+            return _app_chat_error("not_in_plan_mode", "No chat of this id's lineage is in plan mode, so nothing was switched off.", 404)
+        return JSONResponse(plan_mode.get_mode(session_id))
+    except sqlite3.Error:
+        _log.warning("plan mode PUT %r: the plugin's database could not be written", session_id, exc_info=True)
+        return _app_chat_error("store_unavailable", "The plugin's database could not be written. See the dashboard log.", 503)
+    except OSError:
+        _log.warning("plan mode PUT %r: the marker could not be written or removed", session_id, exc_info=True)
+        return _app_chat_error("store_unavailable", "The plan-mode marker could not be written or removed. See the dashboard log.", 503)
+
+
+def _codex_reason(session_id: str) -> Optional[str]:
+    """Why this chat runs on the Codex runtime (live config or stored route), or None. A config or route that cannot be read is not a refusal
+    here: the chat's turns are vetoed in pre_llm_call (which treats unknown as Codex), so "on" never reaches a model unguarded."""
+    try:
+        return plan_mode.codex_reason(session_id)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@router.get("/plan-mode/{session_id}")
+def plan_mode_get(session_id: str) -> JSONResponse:
+    try:
+        plan_mode.validate_session_id(session_id)
+    except ValueError as exc:
+        return _app_chat_error("bad_session_id", str(exc), 400)
+    try:
+        return JSONResponse(plan_mode.get_mode(session_id))
+    except sqlite3.Error:
+        _log.warning("plan mode GET %r: the plugin's database could not be read", session_id, exc_info=True)
+        return _app_chat_error("store_unavailable", "The plugin's database could not be read. See the dashboard log.", 503)
