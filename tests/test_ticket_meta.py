@@ -6,6 +6,10 @@ profile `scout` writes the same file the dashboard reads.
 
 Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
 """
+
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import importlib.util
 import json
 import os
@@ -235,7 +239,7 @@ class RoutesTest(TempHome):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
         self.assertEqual(body["api"], 5)
-        self.assertEqual(body["version"], "0.5.0")
+        self.assertEqual(body["version"], "0.6.0")
         self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery"])
 
     def test_get_is_empty_before_anything_is_set(self):
@@ -384,12 +388,12 @@ class ToolsTest(TempHome):
     def call(self, name, args):
         return json.loads(self.ctx.tools[name]["handler"](args))
 
-    def test_register_registers_all_three_tools_and_the_prompt_section(self):
-        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "ticket_meta_get", "ticket_meta_set"])
+    def test_register_registers_the_four_tools_and_the_prompt_section(self):
+        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "propose_plan", "ticket_meta_get", "ticket_meta_set"])
         for entry in self.ctx.tools.values():
             self.assertEqual(entry["toolset"], "positronick")
             self.assertEqual(entry["schema"]["parameters"]["type"], "object")
-        self.assertEqual(len(self.ctx.sections), 1)
+        self.assertEqual([entry["id"] for entry in self.ctx.sections], ["positronick-ticket-meta", "positronick-render"])
         section = self.ctx.sections[0]
         self.assertEqual(section["id"], "positronick-ticket-meta")
         self.assertEqual(section["max_chars"], 1200)

@@ -1,6 +1,6 @@
-"""Positronick Agent companion plugin (v0.5).
+"""Positronick Agent companion plugin (v0.6).
 
-The agent half registers three tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list``,
+The agent half registers four tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list`` / ``propose_plan``,
 toolset ``positronick``) plus one short system-prompt section. The values live in plugin-owned
 sqlite storage (``ticket_meta.py`` and ``pins.py``, ``<root home>/plugin-data/positronick/data.db``),
 so they survive Hermes updates and are visible to every profile with this plugin installed. The
@@ -17,7 +17,14 @@ rules and logged, with an undo, always through Hermes's own ``apply_memory_pendi
 v0.5 adds the delivery watcher (``delivery_watch.py``): a ``post_tool_call`` hook that follows a ``message_agent`` send and broadcasts
 ``plugin.positronick.bot_delivery`` when its status changes. Its one thread ends on unload, on a false liveness probe and when idle.
 
-Documented surfaces only: one observer hook, no core edits. The helper modules are loaded by file path
+The render hint (``app_chats.py``, section ``positronick-render``) is text for chats the Positronick app marked over REST (or labelled
+``client: positronick-app``) and nothing for any other chat; a ``post_compaction`` observer carries the mark to the compressed chat's new id.
+
+Plan mode (``plan_mode.py``): the app switches it per chat over REST; ``pre_tool_call`` blocks every tool outside a read-only allowlist while it
+is on (fail closed for chats that may be in plan mode: a database error blocks only a chat with a marker file), ``pre_llm_call`` says so (and vetoes the turn on the Codex runtime, where nothing
+could block), ``propose_plan`` ends it.
+
+Documented surfaces only: four hooks (``post_tool_call``, ``post_compaction``, ``pre_llm_call``, ``pre_tool_call``), no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
 leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
 changed (see ``_refresh_helpers``).
@@ -43,6 +50,8 @@ HELPER_MODULES = (
     ("positronick_proxy_runtime", "proxy_runtime.py"),
     ("positronick_memory_review", "memory_review.py"),
     ("positronick_delivery_watch", "delivery_watch.py"),
+    ("positronick_app_chats", "app_chats.py"),
+    ("positronick_plan_mode", "plan_mode.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -146,6 +155,93 @@ def _load_delivery_watch():
 
 
 delivery_watch = _load_delivery_watch()
+
+
+def _load_app_chats():
+    """Load app_chats.py by path (same module name and path as dashboard/plugin_api.py)."""
+    return _load_helper("positronick_app_chats", "app_chats.py")
+
+
+app_chats = _load_app_chats()
+
+
+def _load_plan_mode():
+    """Load plan_mode.py by path (same module name and path as dashboard/plugin_api.py)."""
+    return _load_helper("positronick_plan_mode", "plan_mode.py")
+
+
+plan_mode = _load_plan_mode()
+
+APP_CLIENT_NAME = "positronick-app"
+RENDER_SECTION_ID = "positronick-render"
+RENDER_SECTION_MAX_CHARS = 2000
+RENDER_HINT = (
+    "You are talking to a person in the Positronick app. It renders your replies, so this overrides any note above that "
+    "Markdown does not render: use Markdown (headings, lists, tables, code fences) when it helps.\n"
+    "- To give the person a file, put MEDIA:/absolute/path on its own line. The app shows it as a file card.\n"
+    "- To show a self-contained HTML page inline (a chart, a form, a small tool), write it to a file and put "
+    "::preview{file=\"path.html\"} alone on its own line, outside a code block. The page is shown in a sandbox up to 960 px "
+    "wide with no network, so inline all CSS, JS and data.\n"
+    "- A page shown that way can send a short message to you: window.hermes.send(text), or a data-hermes-send "
+    "attribute on a button. It reaches you as a hidden turn: the person does not see it as a chat bubble. Use it only for "
+    "small choices, never to ask for approval.\n"
+    "- When plan mode is on you may only read; finish by calling the propose_plan tool and stop."
+)
+
+
+def render_hint(info: Any) -> str:
+    """The prompt section for a chat made by the Positronick app, else "". Fails closed: any error means no hint.
+
+    An app chat is one whose ``client`` label is ``positronick-app`` (the attached gateway passes it) or whose stored session id the
+    app marked over REST (D-C8; the only signal the dashboard gateway gives us). Either is a label: it adds text, it grants nothing.
+    """
+    try:
+        if info.get("client") == APP_CLIENT_NAME:
+            return RENDER_HINT
+        if app_chats.is_app_chat(info.get("conversation_id"), info.get("session_id")):
+            return RENDER_HINT
+    except Exception:  # noqa: BLE001 - a prompt section must never break a turn; unknown reads as "no hint"
+        pass
+    return ""
+
+
+def on_post_compaction(session_id: Any = "", old_session_id: Any = "", **_kwargs: Any) -> None:
+    """A compressed chat has a new session id: carry the app-chat mark to it. Never raises into compaction."""
+    try:
+        app_chats.copy_mark(old_session_id, session_id)
+    except Exception:  # noqa: BLE001
+        pass
+    try:  # plan mode too: a compressed chat must not slip out of it (spec card 3). Its own try: one failure must not skip the other.
+        plan_mode.copy_state(old_session_id, session_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def on_pre_tool_call(tool_name: Any = "", session_id: Any = "", conversation_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
+    """Plan mode (D-C5): block every tool that is not on the read-only allowlist while plan mode is on for this chat.
+
+    Stock Hermes passes ``session_id`` and ``conversation_id`` (hermes_cli/plugins.py:1133-1136); a delegated child reports its parent's
+    ``conversation_id``, so a subagent cannot step out of plan mode. A hook that raises is blocked by Hermes (fail closed,
+    hermes_cli/plugins_dispatch.py:322-324); a database error is also a block, decided in ``plan_mode.block_message``
+    and only for a chat that has a plan-mode marker (or when the marker cannot be read either).
+    """
+    message = plan_mode.block_message(tool_name, session_id, conversation_id)
+    return {"action": "block", "message": message} if message else None
+
+
+def on_pre_llm_call(session_id: Any = "", conversation_id: Any = "", parent_session_id: Any = "", **_kwargs: Any) -> Optional[Dict[str, str]]:
+    """While plan mode is on for this session, tell the model it is planning. Adds nothing otherwise, and on any error.
+
+    On the Codex runtime (any ``codex_app_server`` selector in the config: ``model.openai_runtime``, a provider or fallback entry; a stored route of ``codex_app_server`` on the chat's row, or a config or
+    route that cannot be read) plan mode cannot be enforced, so the turn is vetoed with a message instead (stock: agent/turn_context.py:906-914 collects the veto, agent/conversation_loop.py:1621-1623 ends the turn).
+    """
+    # Stock's pre_llm_call kwargs carry no conversation_id (agent/turn_context.py:919-931) but do carry parent_session_id: the chat this one
+    # was compacted from (or a delegating parent), so the lineage's marker and row are asked too. A conversation_id, if a Hermes sends one, counts.
+    message = plan_mode.turn_block_message(session_id, conversation_id, parent_session_id)
+    if message:
+        return {"action": "block", "message": message}
+    context = plan_mode.context_for(session_id)
+    return {"context": context} if context else None
 
 
 def _env(name: str) -> str:
@@ -335,6 +431,51 @@ PINS_LIST_SCHEMA = {
 }
 
 
+def make_propose_plan_handler():
+    def handle_propose_plan(args: Dict[str, Any], **_kwargs: Any) -> str:
+        """D-C3. The app draws the plan from this call's arguments (``tool.start.args``); the result only tells the model to stop."""
+        try:
+            plan_mode.validate_plan(args)
+        except ValueError as exc:
+            return _error(str(exc))
+        return plan_mode.PROPOSE_PLAN_RESULT
+
+    return handle_propose_plan
+
+
+PROPOSE_PLAN_SCHEMA = {
+    "name": "propose_plan",
+    "description": ("End plan mode: show the person your plan as a card they can approve. Call it once, when you have read enough, then stop "
+                    "and wait for their reply; do not start the work. It changes nothing."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Short title of the plan, at most 120 characters."},
+            "summary": {"type": "string", "description": "One paragraph on what the plan does and why, at most 1,000 characters."},
+            "steps": {
+                "type": "array", "minItems": 1, "maxItems": 40,
+                "description": "The steps in order, 1 to 40. A sub-step names its parent step's id in `parent`.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Short unique id of the step, e.g. \"1\" or \"1a\"."},
+                        "content": {"type": "string", "description": "What the step does, at most 400 characters."},
+                        "parent": {"type": "string", "description": "The id of the step this one belongs under (optional)."},
+                    },
+                    "required": ["id", "content"],
+                    "additionalProperties": False,
+                },
+            },
+            "plan_markdown": {"type": "string", "description": "The full plan in Markdown, at most 12,000 characters (optional)."},
+            "questions": {"type": "array", "maxItems": 5, "items": {"type": "string"},
+                          "description": "Open questions for the person, at most 5 (optional)."},
+        },
+        "required": ["title", "steps"],
+        "additionalProperties": False,
+    },
+}
+
+
 def register(ctx) -> None:
     handle_get, handle_set, handle_pins_list = make_handlers(ctx)
     handle = ctx.register_tool(name="ticket_meta_get", toolset=TOOLSET, schema=TICKET_META_GET_SCHEMA,
@@ -343,8 +484,11 @@ def register(ctx) -> None:
                       handler=handle_set, emoji="📐")
     ctx.register_tool(name="pins_list", toolset=TOOLSET, schema=PINS_LIST_SCHEMA,
                       handler=handle_pins_list, emoji="📌")
+    ctx.register_tool(name="propose_plan", toolset=TOOLSET, schema=PROPOSE_PLAN_SCHEMA,
+                      handler=make_propose_plan_handler(), emoji="📋")
     ctx.register_system_prompt_section(id=SYSTEM_PROMPT_SECTION_ID, content=SYSTEM_PROMPT_CONTENT,
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
+    ctx.register_system_prompt_section(id=RENDER_SECTION_ID, content=render_hint, max_chars=RENDER_SECTION_MAX_CHARS)
 
     # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured. It probes each target first,
     # declines and warns on any it does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
@@ -383,3 +527,16 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001 - no hook on this Hermes: the tools still load, no receipts are sent
         pass
 
+    # D-C8: a compressed chat gets a new session id; carry the app-chat mark over (an observer, never raises).
+    try:
+        ctx.register_hook("post_compaction", on_post_compaction)
+    except Exception:  # noqa: BLE001 - no hook on this Hermes: a compressed chat just loses its hint
+        pass
+
+    # Plan mode (D-C2/D-C5, spec card 3). Each hook has its own try: a Hermes without one of them must not lose the other. A Hermes that
+    # refuses pre_tool_call cannot enforce plan mode (requires_hermes >=0.23 has the hook).
+    for hook_name, callback in (("pre_llm_call", on_pre_llm_call), ("pre_tool_call", on_pre_tool_call)):
+        try:
+            ctx.register_hook(hook_name, callback)
+        except Exception:  # noqa: BLE001
+            pass

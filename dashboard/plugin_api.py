@@ -28,6 +28,8 @@ Routes:
   {"enabled": false, "reason": "hermes internals changed"}, with no "memory_review" in the health features, when this
   Hermes lacks a private name the review needs)
   /deliveries/{id}?bot=   -> GET how one message_agent send is getting on, for the bot that sent it (v0.5)
+  /app-chats/{session_id} -> PUT marks a chat as made by the Positronick app, GET {marked} (D-C8; the prompt hint keys on it)
+  /plan-mode/{session_id} -> PUT {on} switches plan mode for a chat, GET {on, since} (D-C2; the pre_tool_call hook keys on it)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -41,7 +43,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -53,7 +57,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.6.0"
 API_VERSION = 5
 FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery"]  # memory_review is dropped below if Hermes's internals changed
 
@@ -110,6 +114,19 @@ def _load_memory_review():
     return module
 
 
+def _load_app_chats():
+    """Load app_chats.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
+    name = "positronick_app_chats"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "app_chats.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_delivery_watch():
     """Load delivery_watch.py by path, reusing sys.modules (the plugin's register() loads the same copy; it needs no other helper)."""
     name = "positronick_delivery_watch"
@@ -123,8 +140,23 @@ def _load_delivery_watch():
     return module
 
 
+def _load_plan_mode():
+    """Load plan_mode.py by path, reusing sys.modules (it reuses the ticket_meta and app_chats modules loaded above)."""
+    name = "positronick_plan_mode"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "plan_mode.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
 pins = _load_pins()
+app_chats = _load_app_chats()
+plan_mode = _load_plan_mode()
 proxy_settings = _load_proxy_settings()
 memory_review = _load_memory_review()
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
@@ -144,6 +176,7 @@ MAX_BYTES: Dict[str, int] = {"listings": 4 * 1024 * 1024, "skill-index": 1024 * 
 UPSTREAM_PATHS: Dict[str, str] = {"listings": "/api/listings", "skill-index": "/.well-known/skills/index.json"}
 
 router = APIRouter()
+_log = logging.getLogger("positronick.plugin_api")
 
 
 def resolve_origin(env: Optional[Dict[str, str]] = None) -> str:
@@ -487,68 +520,3 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
     return JSONResponse({"ok": True, "settings": settings})
 
 
-# -- memory review (v0.5) ----------------------------------------------------------------------------------------------
-def _off_answer() -> Optional[JSONResponse]:
-    """The answer of a disabled review (kill switch, or Hermes's internals changed), or None when it may run."""
-    answer = memory_review.disabled_answer()
-    return None if answer is None else JSONResponse(answer)
-
-
-def _wrong_profile(exc: Exception) -> JSONResponse:
-    # `ok: false` and `error` follow every other refusal; `error` is the code the app reads, `detail` the sentence.
-    return JSONResponse({"ok": False, "error": "wrong_profile", "detail": str(exc)}, status_code=400)
-
-
-def _review_unavailable(exc: Exception) -> JSONResponse:
-    message = f"Memory review is not available here: {exc}"
-    return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=503)
-
-
-@router.post("/memory-review/sweep")
-def memory_review_sweep(profile: Optional[str] = None, dry_run: Optional[str] = None) -> JSONResponse:
-    off = _off_answer()
-    if off is not None:
-        return off
-    if dry_run is not None and dry_run.strip().lower() not in ("0", "1", "true", "false", ""):
-        return _meta_error("dry_run must be 0, 1, true or false.")
-    try:
-        result = memory_review.sweep(profile or "", dry_run=(dry_run or "").strip().lower() in ("1", "true"))
-    except memory_review.WrongProfile as exc:
-        return _wrong_profile(exc)
-    except memory_review.BadProfile as exc:
-        return _meta_error(str(exc))
-    except memory_review.Busy:
-        return JSONResponse({"error": "busy", "detail": "A sweep of this profile is already running."}, status_code=409)
-    except memory_review.Unavailable as exc:
-        return _review_unavailable(exc)
-    return JSONResponse(result)
-
-
-@router.get("/memory-review/log")
-def memory_review_log(profile: Optional[str] = None, since: Optional[float] = None) -> JSONResponse:
-    off = _off_answer()
-    if off is not None:
-        return off
-    try:
-        rows = memory_review.log(profile or "", since)
-    except memory_review.WrongProfile as exc:
-        return _wrong_profile(exc)
-    except ValueError as exc:  # includes BadProfile
-        return _meta_error(str(exc))
-    except memory_review.Unavailable as exc:
-        return _review_unavailable(exc)
-    return JSONResponse({"rows": rows})
-
-
-@router.post("/memory-review/undo/{decision_id}")
-def memory_review_undo(decision_id: str) -> JSONResponse:
-    off = _off_answer()
-    if off is not None:
-        return off
-    try:
-        result = memory_review.undo(decision_id)
-    except ValueError as exc:
-        return _meta_error(str(exc))
-    except memory_review.Unavailable as exc:
-        return _review_unavailable(exc)
-    return JSONResponse(result)

@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.5)
+# hermes-plugin-positronick (v0.6)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -16,6 +16,9 @@ Positronick Agent's companion plugin for Hermes.
   and `memory_review.py`; no bot tool, no hook, no config change. See "Memory review (v0.5)".
 - **v0.5** also adds **bot delivery receipts**: a `message_agent` send is followed to its end and reported as one event and one
   read endpoint (see "Bot delivery receipts (v0.5)"). It adds one observer hook, `post_tool_call`.
+- **v0.6** merges the three lines above onto v0.4 and adds **app chats and plan mode**: the app marks its own chats (a render hint
+  for them) and switches plan mode per chat, which blocks every tool outside a read-only allowlist. Two REST routes, one bot tool
+  (`propose_plan`) and three hooks. See "App chats and the render hint" and "Plan mode" (with its Limits).
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
@@ -29,9 +32,10 @@ Positronick Agent's companion plugin for Hermes.
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
   `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/memory-review/sweep`, `/memory-review/log`,
-  `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`.
-- Three agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`) and one system-prompt
-  section. One `post_tool_call` observer hook (the delivery watcher, below); no slash commands, CLI commands or dashboard tab.
+  `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`.
+- Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
+  section, plus the render-hint section (below). Hooks: `post_tool_call` (observer: the delivery watcher), `post_compaction` (observer), `pre_llm_call` and
+  `pre_tool_call` (plan mode, below); no slash commands, CLI commands or dashboard tab.
 
 ## Ticket meta (v0.2)
 ### What it stores
@@ -288,7 +292,7 @@ tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`;
   `{delivery_id, status, from, to, updated_at}` to the bot that sent the delivery (the receipt's `author.id` is exactly `bot:<name>`).
   A bad id, an unknown id, another bot's delivery, a bad `bot` and an unreadable receipt all answer `200 {delivery_id, status: null}`,
   so they cannot be told apart. It is read-only and has no auth code of its own: it sits behind the dashboard's normal auth like
-  every plugin route. `GET /health` shows `version` 0.5.0, `api` 5 and `bot_delivery` in `features`.
+  every plugin route. `GET /health` shows `version` 0.6.0, `api` 5 and `bot_delivery` in `features`.
 - Never sent, by the event or the endpoint: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
 - Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
 - Needs Hermes `>=0.23`: the event uses only `broadcast_plugin_event` (in v0.23.0). v0.23.1 has no session-scoped event, so the event goes to every client of the process.
@@ -297,6 +301,49 @@ tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`;
   dropped when there are none. A client that connects later reads the endpoint instead; there is no receipt across machines.
 - After `plugins remove` Hermes keeps the hook until the process restarts; the hook then does nothing. **Restart Hermes after an
   install, an update or a removal**: the routes are mounted once per process and the new hook is only taken at start.
+
+## App chats and the render hint
+`PUT /api/plugins/positronick/app-chats/<session_id>` (body `{version?: string <= 64}`) marks a chat as made by the Positronick app and
+answers `{ok, session_id, marked_at}`; `GET` answers `{marked: boolean}`. `<session_id>` is the create answer's `stored_session_id`
+(`^[A-Za-z0-9_.:-]{1,128}$`, else 400 `{"error": "bad_session_id"}`). A second `PUT` keeps the first `marked_at`. The mark is a row of table
+`app_chats` in `data.db` (no cache: one SELECT per check, so any process sees it).
+
+The section `positronick-render` (<= 2,000 characters) tells the model that Markdown renders and how `MEDIA:`, `::preview{file="x.html"}`,
+`window.hermes.send` and `propose_plan` work. It is text **only** for a chat whose stored session id (or conversation id) is marked, or whose
+`client` label is `positronick-app` (the attached gateway passes it; the dashboard gateway does not). Every other chat, and any database error, gets
+nothing. The prompt is built on a chat's first turn and frozen, so mark a chat before its first prompt. A `post_compaction` hook copies the mark
+from the old session id to the new one. A mark is a label: it adds text and unlocks no tool.
+
+## Plan mode
+`PUT /api/plugins/positronick/plan-mode/<session_id>` (body `{on: boolean}`) answers `{on, since}`; `GET` answers the same. `<session_id>` is the
+create answer's `stored_session_id` (same rule as app chats; a bad id is 400 `bad_session_id`, a body without a boolean `on` is 400 `bad_on`, an
+unreadable store is 503 `store_unavailable`, never "off"). The flag is a row of table `plan_mode` in `data.db` (no cache; no row = off).
+
+While it is on for a chat (matched on the hook's `session_id` or `conversation_id`):
+- `pre_tool_call` blocks every tool that is not one of `read_file, search_files, web_search, web_extract, session_search, skill_view, skills_list,
+  vision_analyze, todo_list, clarify, propose_plan, ticket_meta_get, pins_list`, plus the two Tool Search catalog reads `tool_search` and `tool_describe`
+  (stock Hermes defers plugin tools behind that bridge, so without them `propose_plan` cannot be found; `tool_call` is unwrapped by Hermes before the
+  hook, so the tool it wraps is what is checked). Unknown and MCP tools are blocked. **The shell (`terminal`) is blocked
+  entirely.** The tool's result is `Plan mode is on: <tool> can change things, so it is not run. Read and plan only, then call propose_plan.` If the
+  database cannot be read the answer is "unknown": unknown blocks only a chat that **may** be in plan mode, i.e. one with a marker (below), or when the marker cannot be
+  read either; a chat without a marker runs, so a broken plugin database never stops the other bots on a Hermes. The allowlisted tools never need the database or the marker.
+- `pre_llm_call` adds one line: `PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop.` (a database error adds nothing; the block still holds). **On the Codex runtime** (`model.openai_runtime: codex_app_server`, or `model.api_mode: codex_app_server`, or the `api_mode` / `transport` / `apiMode` of ANY `providers.*` or `custom_providers[]` entry or ANY `fallback_providers[]` / `fallback_model` entry, active or not, or a route stored on the chat's session row with `api_mode: codex_app_server`, or a Hermes config or stored route that cannot be read) it does not add that line: it vetoes the turn (`{action: block, message}`, no model call) for a chat that is in plan mode, because Codex's own shell and `apply_patch` skip `pre_tool_call` and nothing could stop them.
+- The tool `propose_plan` takes `{title <=120, summary? <=1,000, steps: [{id, content <=400, parent?}] 1..40, plan_markdown? <=12,000, questions? <=5}`,
+  changes nothing, and answers `Plan shown to the person. Stop here and wait for their reply; do not start the work.` The app draws the plan from the call's arguments.
+- **Marker.** Every `on` also writes one file per stored id, `plugin-data/positronick/plan-on/<sha256 of the id>.on` (written inside the same write transaction as the row, before it commits; a marker that cannot be written fails the `PUT` with 503 `store_unavailable` and writes no row, so the app never shows `on` without it). Every `off` removes the files of the whole lineage inside its own write transaction, before it commits (a removal that fails rolls the rows back and writes the removed markers again: the chat stays on, the `PUT` is 503, a retry clears it). An `on` and an `off` for the same chat therefore run one after the other, never interleaved. `post_compaction` writes the new id's marker too. The marker is read only when the database fails.
+- **Refusals.** `PUT {on:true}` on the Codex runtime (this dashboard's Hermes config, or the route stored on that chat's row in this dashboard's `state.db`) is 409 `{"error": "plan_mode_unsupported_runtime"}` and writes nothing. The text says: "Plan mode is off on this Hermes while any provider or fallback in its config uses the Codex runtime (`codex_app_server`): Codex's own tools can't be blocked." `PUT {on:false}` for an id with nothing on in its lineage (no row, no marker) is 404 `{"error": "not_in_plan_mode"}`, not a silent 200; off via any id of the lineage still clears all of it.
+- `post_compaction` copies an `on` row to the compressed chat's new session id and records the link (table `plan_mode_links`). Turning plan mode off is the app's job (`PUT {on:false}`); `propose_plan` does not. `PUT {on:false}` for any id of a compressed chat (the old or the new one) clears every id linked to it, so Approve always lifts the block; a chat of another lineage stays on.
+
+### Limits (plan mode)
+Plan mode is a guard on the model's tool calls through `pre_tool_call`, not a sandbox. Known limits (independent safety review, 1 Dec 2026):
+- **Codex runtime.** Refused (409) and vetoed (above) from this Hermes's config when ANY selector in it says `codex_app_server`: `model.openai_runtime`, `model.api_mode`, and the `api_mode` / `transport` / `apiMode` of **every** `providers.*` and `custom_providers[]` entry and of **every** `fallback_providers[]` / `fallback_model` entry, whether or not it is the active provider. Stock picks the provider per chat, not only from `model.provider`: a launch flag (`HERMES_TUI_PROVIDER`: `hermes_cli/main_tui_launch.py:611` → `tui_gateway/agent_factory.py:57-59,579,584`), a composer pick on `session.create` (`tui_gateway/methods_session_model_guard.py:39` → `agent_factory.py:556-558`) and the fallback chain (`agent_factory.py:523-537`; `agent/route_binding.py:32,69`; `agent/chat_completion_helpers.py:1811-1819`; the turn stays on the fallback during the primary's cooldown, `agent/agent_runtime_helpers.py:1423-1424`) can each land on a Codex entry, so the plugin does not try to work out which one a chat uses (the price: a Hermes with a Codex entry it never uses cannot use plan mode). `HERMES_TUI_PROVIDER` / `HERMES_INFERENCE_PROVIDER` naming a built-in adds nothing: no built-in's default runtime is `codex_app_server` (`hermes_cli/providers.py:31-36,61`: Codex-family built-ins are `codex_responses`, which runs through `pre_tool_call`); the opt-in for a built-in is `model.openai_runtime`, which is read. Read from the config file only (stock's `resolve_runtime_provider()` is never called because it has side effects); a config section that cannot be scanned, or a config that cannot be read, counts as unknown, so a plan-mode chat is vetoed) **and** from the route stored on the chat's own session row (read with stock's `SessionDB(read_only=True)`, only for a chat that is in plan mode or may be; a failed read counts as a veto). A chat that ran on Codex keeps that stored route after `/codex-runtime auto` (stock applies the stored route over the live config when it resumes the chat: `tui_gateway/agent_factory.py:146,181,603`, `gateway/slash_commands_model.py:229-233`), so it is refused and vetoed too: open a new chat. The 409 can only see this dashboard's own config and `state.db`, not another profile's; the turn veto is what covers them. It runs in the process that runs the chat, reads that process's own config and state, and matches the chat by its session id, its parent id and every id of its compression lineage (stock's own walk over that profile's `state.db`, read-only). It stops a chat that is in plan mode on the Codex runtime; it cannot stop a chat that was never put in plan mode, and when the lineage cannot be read it judges the turn on the ids it was given (the session id, the parent id, and the conversation id when a Hermes sends one). The stored route does not see an in-memory gateway `/model` override that has not reached the row yet. Hermes tools that Codex calls through MCP reach `pre_tool_call` with no session or conversation id, so the hook cannot match them to a chat and allows them; the turn veto is what keeps them out of a plan-mode chat (blocking every id-less call while any chat is on would stop unrelated bots and `execute_code` kernels). On a Hermes older than the `pre_llm_call` veto (stock `agent/turn_context.py:906-914`) the veto is ignored and nothing stops Codex.
+- **Work started before `on`.** A `delegate_task` child matched by an id that is not the lineage root, a running `execute_code` kernel (its inner calls carry no ids) and background `terminal` processes keep running. No new such work can start.
+- **`skills.inline_shell`.** `skill_view` is on the allowlist; with `skills.inline_shell` turned on (off by default) it would run a skill file's inline shell. Keep it off while using plan mode.
+- **Silently off.** Where the plugin is not loaded, or only half loaded (the dashboard routes load apart from the agent plugin, so `PUT on` can succeed with no hook registered in the process that runs the chat, e.g. the agent-side import failed or `register_hook` raised), and in Hermes safe mode (`invoke_hook` returns nothing, so no plugin hook runs), plan mode blocks nothing. The app must draw "on" only from a `GET` that answers `{on: true}`, and show "unavailable" on a 404 or 503.
+- **The person's own actions** (a slash command typed as a prompt) are not the model's tool calls and are not blocked.
+- **ACP `external_process` providers.** With such a provider the model is an external ACP process, and it writes files through the ACP file bridge (`fs/write_text_file`: `_fs_write_text_file`, stock `agent/acp_client.py:256-264`, dispatched at `:552-557`) without `pre_tool_call` ever running. Plan mode cannot block those writes, and the plugin does not detect such a provider, neither in the 409 nor in the veto: do not use plan mode with one.
+- **A gateway session that does not follow its profile** runs on the config that was frozen when the session was created (stock `gateway/session_worker_construct.py:170-191`), while this plugin reads the live `config.yaml` of the process it runs in. After an edit of `config.yaml` (a Codex selector added, say), the 409 and the veto judge the new file and the chat runs on the old one. Open a new chat after changing the config.
+- **A broken `data.db` and how to recover.** While the plugin database cannot be opened, a chat that has a marker cannot be turned off: `PUT .../plan-mode/<id>` with `{"on": false}` answers 503 (a chat with no marker is not touched by the failure, and it is still allowed to run). The 503 names no path; the dashboard log (logger `positronick.plugin_api`) has it. To recover, stop the gateway and the dashboards, then repair or remove the database file, `<root Hermes home>/plugin-data/positronick/data.db` (the root home, e.g. `~/.hermes`, never a profile's home; also remove its `data.db-wal` and `data.db-shm`), and delete the markers in the directory beside it, `<root Hermes home>/plugin-data/positronick/plan-on/` (one `<sha256>.on` file per chat). Removing `data.db` also removes the pins, ticket meta and proxy settings stored in it: move it aside (`data.db.broken-<date>`), do not delete it, and restore a copy if you have one. Plan mode is off for every chat afterwards; turn it on again from the app.
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),

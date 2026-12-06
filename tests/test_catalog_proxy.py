@@ -7,6 +7,10 @@ credentials, no redirects, a short timeout and a size cap, plus a cache so the p
 
 Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
 """
+
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import importlib.util
 import json
 import pathlib
@@ -214,7 +218,7 @@ class PluginFilesTest(unittest.TestCase):
         self.assertIn("name: positronick", text)
         self.assertIn('requires_hermes: ">=0.23"', text)
 
-    def test_register_adds_only_the_tools_the_prompt_section_and_the_delivery_hook(self):
+    def test_register_adds_only_the_tools_the_two_prompt_sections_and_the_four_hooks(self):
         spec = importlib.util.spec_from_file_location("positronick_plugin", ROOT / "__init__.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -227,9 +231,11 @@ class PluginFilesTest(unittest.TestCase):
 
         module.register(Ctx())
         self.addCleanup(sys.modules["positronick_delivery_watch"].stop)
-        self.assertEqual(calls, ["register_tool", "register_tool", "register_tool",
-                                 "register_system_prompt_section", "register_hook"],
-                         "three tools, one prompt section and the v0.5 delivery hook; no commands")
+        self.assertEqual(calls, ["register_tool", "register_tool", "register_tool", "register_tool",
+                                 "register_system_prompt_section", "register_system_prompt_section",
+                                 "register_hook", "register_hook", "register_hook", "register_hook"],
+                         "four tools (three plus propose_plan), the ticket-meta and render-hint prompt sections and the post_tool_call, "
+                         "post_compaction, pre_llm_call and pre_tool_call hooks; no commands")
 
     def test_it_imports_no_hermes_internals_at_module_level(self):
         source = (ROOT / "dashboard" / "plugin_api.py").read_text()

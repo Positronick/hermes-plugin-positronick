@@ -2,7 +2,7 @@
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
 ``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
-``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``; v5 adds ``memory_review_log.hold_hash``), so either module can open a database the other created.
+``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``; v5 adds ``memory_review_log.hold_hash``; ``app_chats``, ``plan_mode`` and ``plan_mode_links`` are created on every open (additive, no version step) and used by ``app_chats.py`` and ``plan_mode.py``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -136,6 +136,27 @@ CREATE TABLE IF NOT EXISTS memory_review_claim (
     profile    TEXT PRIMARY KEY,
     claimed_at REAL NOT NULL
 );
+-- app chats (D-C8): chats the Positronick app marked as its own right after it created them. Created here on every open
+-- (CREATE ... IF NOT EXISTS, additive, no SCHEMA_VERSION step), so a database of any version gains it.
+CREATE TABLE IF NOT EXISTS app_chats (
+    session_id  TEXT PRIMARY KEY,
+    marked_at   REAL NOT NULL,
+    app_version TEXT
+);
+-- plan mode (D-C2): one row per chat the app switched plan mode on or off for. No row = off. "on" is quoted: ON is an SQL keyword.
+CREATE TABLE IF NOT EXISTS plan_mode (
+    session_id TEXT PRIMARY KEY,
+    "on"       INTEGER NOT NULL,
+    since      REAL
+);
+-- plan mode lineage: one row per compaction that carried an "on" row from old_id to new_id (a compressed chat gets a new session id). An off for
+-- ANY id of a lineage clears every id connected through these links; the links are kept, so a later on/off works the same way.
+CREATE TABLE IF NOT EXISTS plan_mode_links (
+    old_id TEXT NOT NULL,
+    new_id TEXT NOT NULL,
+    PRIMARY KEY (old_id, new_id)
+);
+CREATE INDEX IF NOT EXISTS plan_mode_links_new ON plan_mode_links (new_id);
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """
 

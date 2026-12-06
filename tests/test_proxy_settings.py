@@ -6,6 +6,10 @@ the database location and schema to ``ticket_meta.py`` (v3 adds ``proxy_settings
 
 Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
 """
+
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import importlib.util
 import json
 import os
@@ -635,7 +639,7 @@ class RoutesTest(TempHome):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
         self.assertEqual(body["api"], 5)
-        self.assertEqual(body["version"], "0.5.0")
+        self.assertEqual(body["version"], "0.6.0")
         self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery"])
 
     def test_get_proxy_is_empty_before_anything_is_set(self):
