@@ -292,7 +292,7 @@ tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`;
   `{delivery_id, status, from, to, updated_at}` to the bot that sent the delivery (the receipt's `author.id` is exactly `bot:<name>`).
   A bad id, an unknown id, another bot's delivery, a bad `bot` and an unreadable receipt all answer `200 {delivery_id, status: null}`,
   so they cannot be told apart. It is read-only and has no auth code of its own: it sits behind the dashboard's normal auth like
-  every plugin route. `GET /health` shows `version` 0.6.0, `api` 5 and `bot_delivery` in `features`.
+  every plugin route. `GET /health` shows `version` 0.6.0, `api` 5 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
 - Never sent, by the event or the endpoint: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
 - Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
 - Needs Hermes `>=0.23`: the event uses only `broadcast_plugin_event` (in v0.23.0). v0.23.1 has no session-scoped event, so the event goes to every client of the process.
@@ -428,3 +428,8 @@ HERMES_HOME=$(mktemp -d) <hermes python> -m unittest discover -s tests -v
 All tests run against a temp `HERMES_HOME`; none read or write a real Hermes home. `tests/test_memory_review.py` also needs a
 Hermes checkout on `PYTHONPATH` (it uses Hermes's real `tools.memory_tool` and `tools.write_approval`), and
 `PYTHONDONTWRITEBYTECODE=1` keeps it from writing `__pycache__` there.
+
+Any module order passes. `scripts/run_shuffled.sh <seed>` runs the test modules in the order that seed gives (`scripts/run_shuffled.sh discover`
+for unittest's own), with the stock Hermes python and checkout (`~/.hermes/hermes-agent`, read only) on `PYTHONPATH`, under a temp `HERMES_HOME` and
+`TMPDIR` in `~/Dev/_scratch/plugin-shuffled` (outside `~/.hermes`; removed on exit). It prints the module order, so a red seed can be rerun.
+Shared fixtures that put `sys.modules` and the proxy runtime's state back are in `tests/_isolation.py`.

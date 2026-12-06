@@ -59,7 +59,9 @@ from fastapi.responses import JSONResponse
 PLUGIN_NAME = "positronick"
 PLUGIN_VERSION = "0.6.0"
 API_VERSION = 5
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery"]  # memory_review is dropped below if Hermes's internals changed
+# app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
+# below if Hermes's internals changed.
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode"]
 
 
 def _load_ticket_meta():

@@ -16,6 +16,9 @@ import time
 import types
 import unittest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _isolation import prime_helpers  # noqa: E402
+
 os.environ.setdefault("POSITRONICK_PROXY", "off")  # importing __init__.py must not patch the real Hermes
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -402,7 +405,7 @@ class HotRefreshTest(unittest.TestCase):
         os.environ["POSITRONICK_PROXY"] = "off"
         # Load the helpers first so tearDown puts back the very objects other test files (and dashboard/plugin_api.py) already hold:
         # popping a helper that was never loaded would leave them with a copy that is no longer in sys.modules.
-        import_plugin_init()
+        prime_helpers(import_plugin_init())
         self._saved = {name: sys.modules.get(name) for name in HELPERS}
 
     def tearDown(self):

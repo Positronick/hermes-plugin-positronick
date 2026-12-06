@@ -95,7 +95,7 @@ class DeliveriesApiTest(unittest.TestCase):
         body = self.http.get(f"{BASE}/health").json()
         self.assertEqual(body["version"], "0.6.0")
         self.assertEqual(body["api"], 5)
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode"])
 
     def test_the_manifest_and_plugin_yaml_say_0_6_0(self):
         self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.6.0")
