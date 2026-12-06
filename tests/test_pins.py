@@ -408,7 +408,7 @@ class MigrationTest(TempHome):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("pins", tables)
             self.assertIn("pin_keep", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
         self.assertEqual(self.meta.get_items("scout")["t1"]["size"], "M")
         self.pins.put_pin(pid(1), pin_fields())
@@ -434,8 +434,8 @@ class RoutesTest(TempHome):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
         self.assertEqual(body["api"], 4)
-        self.assertEqual(body["version"], "0.4.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy"])
+        self.assertEqual(body["version"], "0.5.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review"])
 
     def test_put_and_get_round_trip(self):
         response = self.put(pid(1), pin_fields(row_id=2, note="n"))

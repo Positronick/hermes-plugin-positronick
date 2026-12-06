@@ -93,7 +93,7 @@ class HotLoadTest(unittest.TestCase):
         import_plugin_init()
         for name in HELPERS[:3]:
             self.assertIsNot(sys.modules[name], stale[name], f"{name} still the v0.3 module")
-        self.assertEqual(sys.modules["positronick_ticket_meta"].SCHEMA_VERSION, 3, "the fresh ticket_meta knows the proxy tables")
+        self.assertEqual(sys.modules["positronick_ticket_meta"].SCHEMA_VERSION, 5, "the fresh ticket_meta knows the proxy and memory-review tables")
         self.assertTrue(hasattr(sys.modules["positronick_proxy_settings"], "effective"))
 
     def test_the_previous_versions_wrappers_are_reverted_before_the_new_modules_load(self):

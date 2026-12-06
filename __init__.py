@@ -1,4 +1,4 @@
-"""Positronick Agent companion plugin (v0.4).
+"""Positronick Agent companion plugin (v0.5).
 
 The agent half registers three tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list``,
 toolset ``positronick``) plus one short system-prompt section. The values live in plugin-owned
@@ -10,6 +10,9 @@ v0.4 adds the proxy runtime (``proxy_runtime.py``): it lets a bot reach the Anth
 loopback proxy (``127.0.0.1``) by wrapping four small Hermes functions, probe-then-wrap and
 fail-closed. ``register()`` applies it after the tools are registered and ties its liveness to the
 tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappers pass through.
+
+v0.5 adds the memory review (``memory_review.py``, dashboard routes only): staged memory changes of a bot are applied or dropped by
+rules and logged, with an undo, always through Hermes's own ``apply_memory_pending``. See the README.
 
 Documented surfaces only: no hooks, no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
@@ -35,6 +38,7 @@ HELPER_MODULES = (
     ("positronick_pins", "pins.py"),
     ("positronick_proxy_settings", "proxy_settings.py"),
     ("positronick_proxy_runtime", "proxy_runtime.py"),
+    ("positronick_memory_review", "memory_review.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"

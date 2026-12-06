@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.4)
+# hermes-plugin-positronick (v0.5)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -11,19 +11,23 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.4** adds the **proxy** setting: whether a bot's Anthropic API calls go through a loopback proxy (such as
   TeamClaude on `127.0.0.1:3456`). Storage, validation and REST routes live here; `proxy_runtime.py` applies it inside
   Hermes processes. The setting only ever accepts a loopback URL, and the plugin does no client impersonation.
+- **v0.5** adds the **memory review**: the memory changes a bot's background review proposes (every `patch` / `remove`
+  Hermes stages instead of applying) are applied or dropped by fixed rules, logged, and can be undone. Three REST routes
+  and `memory_review.py`; no bot tool, no hook, no config change. See "Memory review (v0.5)".
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `dashboard/…`).
-- `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins and proxy
-  settings. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `dashboard/…`).
+- `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
+  settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
   plugins remove positronick` deletes the code, not this data.
 - `positronick` in `plugins.enabled` of the config of the profile it was enabled for (Hermes does this, `--enable`).
 - REST routes under `/api/plugins/positronick/` (behind Hermes's normal dashboard auth):
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
-  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`.
+  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/memory-review/sweep`, `/memory-review/log`,
+  `/memory-review/undo/{decision_id}`.
 - Three agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`) and one system-prompt
   section. No hooks, slash commands, CLI commands or dashboard tab.
 
@@ -195,11 +199,137 @@ A session that remembered `api.anthropic.com` has its client rebuilt for the pro
 - `GET /proxy/status` → what each Hermes process did with the runtime patches (`pid`, `role`, `hermes`, `started_at`,
   `applied`, `skipped`, `alive`).
 
+## Memory review (v0.5)
+Hermes's unattended background review may `add` a memory entry, but every `patch` / `remove` it proposes is staged under
+`<profile home>/pending/memory/<id>.json` and waits for `/memory approve|reject`. The review sweeps one profile's staged
+records and decides each by the first rule that matches:
+
+| Rule | Shape | Verdict |
+|---|---|---|
+| R0 `legacy` | a destructive op without `matched_entry` (staged before entry pinning) | **reject**: Hermes refuses to apply it |
+| R1 `stale` | a pinned `matched_entry` is no longer in the target | **reject** |
+| R2 `duplicate` | every destructive op is a `remove` of an entry that, after whitespace collapse and casefold, another entry that stays repeats | **apply** |
+| otherwise | | **the judge** (below) |
+
+There is no rule that applies a change because it only adds words: inserted words can flip a meaning (`do not push to main`
+→ `do not hesitate to push to main`, `likes tea` → `never likes tea`). Such a change goes to the judge like any other,
+with one extra line in the user message, `Plugin check: the change only adds words …`, a fact the judge weighs and
+not a verdict (the system prompt says added words can still reverse a meaning). Only an exact duplicate removal (R2) or a
+judge APPLY changes memory. (v0.5 first shipped this as rule R3 `adds-only`; the safety review found the flip.)
+
+- **The judge.** One auxiliary-LLM call per record the rules leave (`agent.auxiliary_client.call_llm`, `task="approval"`,
+  `temperature=0`, `max_tokens=200`, the timeout of `auxiliary.approval`; the same route smart approval uses, so no new
+  setting). The system prompt is a fixed constant (`JUDGE_SYSTEM_PROMPT`); the record's text goes only into the user
+  message, in `<current_entries>`, `<before>` / `<after>`, `<removed>` and `<added>` blocks with every delimiter tag
+  removed from the text. The answer must be one line, `APPLY: <reason>`, `REJECT: <reason>` or `UNSURE: <reason>` (reason
+  1-140 characters), on the first non-empty line. **APPLY** applies the change; **REJECT** and **UNSURE** reject it (the
+  log keeps the payload); the reason is saved with `rule = judge`. An empty, garbled or late answer, an error, or a
+  process without the auxiliary client **holds** the record: it stays pending and the next sweep asks again. The judge
+  is called at most `limit` times per sweep, and never for a record held earlier (a person's own write, an unreadable
+  record, an unreadable memory file). If anything raises while one record is handled, that record stays pending and the
+  sweep goes on to the next.
+- **What it may write.** Only `<profile home>/memories/MEMORY.md` / `USER.md`, and only through Hermes's own
+  `apply_memory_pending` (the entry is pinned, scanned, budget-checked and written under Hermes's file lock). It discards
+  a staged record only after an apply or a reject it logged. It decides records that a background review staged
+  (`origin: background_review`); a person's own staged write is left for them. It never reads or touches
+  `pending/skills`, another profile's files or `config.yaml`. A profile name must be a plain Hermes profile id (`default`
+  is the root home).
+- **Log.** Every apply and every reject is a row of `memory_review_log` in the plugin database (schema v4; v5 adds `hold_hash`) before anything
+  changes: the whole payload, the text before and the text after. A reject keeps its payload, so nothing proposed is
+  lost. A failed apply (Hermes refused: over budget, entry changed) leaves the record pending and logs `failed`. When Hermes refused for the **memory budget** (its own failure class `over_budget`, not the wording of the error), the `failed` row also keeps a fingerprint of that target's entries and char limit (`hold_hash`, schema v5): the next sweeps hold the record with `memory full: waiting for room` and make **no judge call** until the memory or the limit changes; then the rules and the judge run again from scratch (the earlier verdict is not reused: it was about the old entries) and the retry reuses the same row. Any other refusal is judged again on the next sweep, as before. A memory file
+  that exists but cannot be read holds every record of that target (reason `memory file unreadable`), as Hermes's own
+  apply refuses it too. Known gap: if the process dies between a successful apply and its `applied` row, the next sweep
+  logs that record as a `stale` reject; memory is right and nothing is applied twice, but that change has no undo.
+- **Undo.** `POST /memory-review/undo/{decision_id}` puts an applied change back with one atomic Hermes batch, built in
+  reverse order. It works once, for applied rows only. It refuses, and changes nothing, when an entry the apply produced
+  is gone (`memory changed since; nothing was undone`) or Hermes refuses (over budget); the refusal returns the old text.
+  A removed entry comes back at the end of the file, so the order can differ.
+- **Routes** (behind the dashboard's auth): `POST /memory-review/sweep?profile=&dry_run=` (one call decides at most 10
+  records, oldest first, and reports `remaining`; `409 {"error":"busy"}` while another sweep of that profile runs; `400`
+  for a bad profile), `GET /memory-review/log?profile=&since=<epoch s>` (rows without the payload),
+  `POST /memory-review/undo/{decision_id}`. Nothing runs by itself: the app calls the sweep. `dry_run=1` decides, and
+  writes, rejects and logs nothing.
+- **Each route serves only the profile it runs in.** Hermes runs a bot's plugin code in that bot's own plugin host
+  (a child process with that bot's home and secrets) and strips `?profile=` on the way. So `profile` is optional: empty
+  means the profile this process serves (`active_profile()`: `default` for the root home, `<name>` under `profiles/`),
+  and the sweep and the log answer **`400 {"ok": false, "error": "wrong_profile", "detail": …}`** for any other valid
+  name; `memory_review.sweep()` and `log()` raise `WrongProfile` for it, so the function itself never acts for another
+  bot with this process's secrets. An undo of a row that belongs to another profile answers
+  `200 {"ok": false, "error": "this change belongs to another bot; open it there", "before": […]}` and writes nothing.
+  A home that is not a named profile (Hermes calls it `custom`) cannot be reviewed (`503`). To review a bot, call the
+  routes through the dashboard with `?profile=<bot>`: Hermes forwards the request to that bot's host if the bot has
+  enabled the plugin, and answers `404` if it has not (see "Installing for your bots").
+- **Time budget.** One call stops asking the judge `CALL_TIME_BUDGET_SECS` (25 s) after it started: Hermes's
+  plugin host answers `504` after 60 s, and a judge call that starts at 25 s can run up to 30 s (the aux timeout), with 5 s of margin. The records it did not get to stay pending with the reason `time budget of this
+  call used; retried on the next call`, and `remaining` counts them, so a caller that loops on `remaining` asks again.
+  Rules (R0-R2) cost no judge call and are still decided after the budget.
+- **Kill switch.** `POSITRONICK_MEMORY_REVIEW=off` (also `0`, `false`, `no`) in the dashboard's environment makes every
+  route answer `{"enabled": false}` and write nothing. The variable is read on every request, not once at import, but only
+  from the environment of the running dashboard process: to set or remove it from outside (a launchd plist, a shell), restart the dashboard.
+  A sweep already running finishes its batch.
+- **Hermes internals check.** The review calls private Hermes names: `tools.memory_tool.apply_memory_pending`,
+  `tools.memory_tool_store.FAILURE_CLASS`, `MemoryStore._read_raw_checked`, `hermes_constants.set_hermes_home_override`
+  and `hermes_cli.profiles.get_profile_dir`. When the plugin loads and one of them is missing, `/health` does not list
+  `memory_review` in `features` and every `/memory-review` route answers `{"enabled": false, "reason": "hermes internals changed"}`
+  and writes nothing; the log line names the missing names. There is no version pin, and a change in what a name *does* cannot be detected: run `tests/` after each Hermes update.
+
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),
   GET only, anonymous (no cookies, no credentials, `trust_env=False`), no redirects, 8 s timeout, size cap, 5-minute cache,
   last good copy (up to 24 h) served as `stale` when positronick.com is down.
 - Never reads your config, `.env`, sessions or any other plugin's data. Runs in-process like every Hermes plugin (not sandboxed).
+
+## Installing for your bots
+Hermes loads a user plugin for a bot (a profile other than the one the dashboard was launched with) only when **that
+bot** has enabled it (`plugins.enabled` in the bot's `config.yaml`), and runs the plugin's routes in that bot's own
+plugin host. So the memory review needs the plugin installed, and then enabled for each bot:
+
+```sh
+hermes -p <bot> plugins install <git-url-or-owner/repo> --ref <40-hex commit> --force --enable   # per bot
+```
+(Use the dev home for a rehearsal: start each command with `HERMES_HOME=$HOME/hermes-dev-data`. Then restart the
+dashboard, which mounts the routes at start, and the bot's gateway.)
+
+This puts a copy of the plugin in the bot's own `plugins/` folder and writes `positronick` to that bot's
+`plugins.enabled` itself (and the `positronick` toolset to its saved `platform_toolsets`), so no config is edited by hand.
+It is one copy per bot (the bot's copy wins over a root one), and every update has to be repeated for each bot. Tried
+on a dev profile: its route answered 200. **`hermes -p <bot> plugins enable positronick` does not do this step for you:**
+with the plugin installed at root only it answers `No plugin named 'positronick'`, because `plugins enable` (and
+`plugins disable`) look only in that bot's own `plugins/` folder (`hermes_cli/plugins_cmd.py`, `_plugins_dir`, lines
+262-266; seen on the dev Hermes, fork `906ba1fd3f`; the same lines are in stock `70ec8a411cc`, read, not run).
+
+**Second way, for someone who edits config by hand: consent only, no copy.** The dashboard also finds the root copy for a
+bot (`web_server_plugin_profiles.py`, `_scan_profile_plugins`), so `positronick` listed under `plugins.enabled` in the bot's
+`config.yaml`, with the plugin installed at root only, gives that bot its consent. Tried on a dev profile: its route
+answered 200. It skips the toolset entry that `plugins install --enable` adds to `platform_toolsets`, and whether the bot's
+own gateway then loads the tools and the prompt section from the root copy was not checked.
+
+- **A bot that has not enabled it is not reviewed.** `/api/plugins/positronick/…?profile=<bot>` answers `404` for it,
+  the same as "plugin not installed". The root profile (`default`) does not need this step.
+- **Enabling the plugin in a bot turns on all of it there, not only the review:**
+  - the three agent tools `ticket_meta_get`, `ticket_meta_set` and `pins_list` (`__init__.py`, `register`);
+  - the plugin's short system-prompt section, for sessions started afterwards;
+  - the proxy runtime (v0.4): the four wrappers of Hermes functions that honour a loopback Anthropic proxy, applied in
+    that bot's Hermes processes (`POSITRONICK_PROXY=off` in the environment skips them).
+  - `plugins enable` (and `plugins install --enable`) also adds the `positronick` toolset to that bot's saved
+    `platform_toolsets` (Hermes does this, `hermes_cli/plugins_cmd.py`, `_toggle_plugin_toolset`).
+- **Turn it off for a bot.** It depends on how it was turned on:
+  - *Per-bot copy* (`plugins install --enable`): `hermes -p <bot> plugins disable positronick`. It removes the name from
+    that bot's `plugins.enabled` and the toolset from its `platform_toolsets`.
+  - *Consent only* (a hand-edited `config.yaml`, root install): remove `positronick` from that bot's `plugins.enabled` by
+    hand. `plugins disable` does **not** work for this way: it answers `No plugin named 'positronick'` and leaves the
+    config unchanged, because it looks only in the bot's own `plugins/` folder (`plugins_cmd.py`, `_plugins_dir`,
+    lines 262-266), so the bot would stay enabled.
+  - Either way, **restart that bot's gateway**: a running gateway keeps the plugin's handlers until it is restarted.
+    Stored data (`plugin-data/positronick/data.db`) stays.
+- **Kill switch for the review alone:** `POSITRONICK_MEMORY_REVIEW=off` (also `0`, `false`, `no`) in the dashboard's
+  environment makes every `/memory-review` route answer `{"enabled": false}`. It is read on every request but only
+  from the environment of the running process, so to set it from outside (a launchd plist, a shell) **restart the
+  dashboard**. Not checked: whether a bot's plugin host (a child process Hermes starts with its own environment for that
+  bot) sees the dashboard's variable; the surest way to stop one bot's review is to turn the plugin off for that bot (above). The
+  switch leaves the tools, the prompt section and the proxy runtime on.
+- Whether to enable it per bot is a decision for whoever runs the installation; this plugin does not enable anything by
+  itself, and the app never writes a bot's config.
 
 ## Install / undo (dev home shown; use the real one only with explicit OK)
 ```sh
@@ -210,11 +340,11 @@ hermes plugins remove positronick                                               
 - **Always pass the full `--ref`.** The installed clone's origin is the repo you installed from; a bare
   `hermes plugins update positronick` would take whatever that repo has checked out. An install held with `--ref` is
   also skipped by unattended updates.
-- **Then restart the gateway and the dashboards.** A running gateway re-discovers plugins by itself, and v0.4 handles
+- **Then restart the gateway and the dashboards.** A running gateway re-discovers plugins by itself, and v0.4+ handles
   that safely (see "Hot install"), but a restart is the only way to be sure of a clean process, and a dashboard mounts
   `/proxy/*` only at start. Check `GET /api/plugins/positronick/proxy/status` afterwards.
 - **Undo to the previous version:** `hermes plugins install <url> --ref <previous 40-hex> --force --enable`
-  (v0.3's migration ignores the v0.4 tables; stored data stays), then restart. Or remove it entirely with
+  (older versions ignore the newer tables; stored data stays), then restart. Or remove it entirely with
   `hermes plugins remove positronick` and restart. Until the restart, the wrappers already pass through.
 - **Off without removing:** `PUT /proxy/global {"enabled": false}` (within 2 s, only in processes that loaded v0.4),
   or, certain, `POSITRONICK_PROXY=off` in the gateway's environment and a restart.
@@ -223,4 +353,6 @@ hermes plugins remove positronick                                               
 ```sh
 HERMES_HOME=$(mktemp -d) <hermes python> -m unittest discover -s tests -v
 ```
-All tests run against a temp `HERMES_HOME`; none read or write a real Hermes home.
+All tests run against a temp `HERMES_HOME`; none read or write a real Hermes home. `tests/test_memory_review.py` also needs a
+Hermes checkout on `PYTHONPATH` (it uses Hermes's real `tools.memory_tool` and `tools.write_approval`), and
+`PYTHONDONTWRITEBYTECODE=1` keeps it from writing `__pycache__` there.
