@@ -71,7 +71,7 @@ class CatalogProxyTest(unittest.TestCase):
     def test_health_says_what_is_running(self):
         body = self.http.get("/api/plugins/positronick/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 4)  # v0.4 raises the API version; /proxy arrived with it
+        self.assertEqual(body["api"], 5)  # v0.5 raises the API version; /deliveries arrived with it
         self.assertRegex(body["version"], r"^\d+\.\d+\.\d+")
         self.assertIn("hermes", body)  # the Hermes version, or "unknown" when it cannot be read: never an error
         self.assertEqual(self.upstream.requests, [], "health must not touch the network")
@@ -214,7 +214,7 @@ class PluginFilesTest(unittest.TestCase):
         self.assertIn("name: positronick", text)
         self.assertIn('requires_hermes: ">=0.23"', text)
 
-    def test_register_adds_only_the_v0_3_tools_and_prompt_section(self):
+    def test_register_adds_only_the_tools_the_prompt_section_and_the_delivery_hook(self):
         spec = importlib.util.spec_from_file_location("positronick_plugin", ROOT / "__init__.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -226,9 +226,10 @@ class PluginFilesTest(unittest.TestCase):
                 return lambda *a, **k: None
 
         module.register(Ctx())
+        self.addCleanup(sys.modules["positronick_delivery_watch"].stop)
         self.assertEqual(calls, ["register_tool", "register_tool", "register_tool",
-                                 "register_system_prompt_section"],
-                         "v0.3 registers three tools and one prompt section, no hooks or commands")
+                                 "register_system_prompt_section", "register_hook"],
+                         "three tools, one prompt section and the v0.5 delivery hook; no commands")
 
     def test_it_imports_no_hermes_internals_at_module_level(self):
         source = (ROOT / "dashboard" / "plugin_api.py").read_text()

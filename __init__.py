@@ -14,7 +14,10 @@ tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappe
 v0.5 adds the memory review (``memory_review.py``, dashboard routes only): staged memory changes of a bot are applied or dropped by
 rules and logged, with an undo, always through Hermes's own ``apply_memory_pending``. See the README.
 
-Documented surfaces only: no hooks, no core edits. The helper modules are loaded by file path
+v0.5 adds the delivery watcher (``delivery_watch.py``): a ``post_tool_call`` hook that follows a ``message_agent`` send and broadcasts
+``plugin.positronick.bot_delivery`` when its status changes. Its one thread ends on unload, on a false liveness probe and when idle.
+
+Documented surfaces only: one observer hook, no core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
 leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
 changed (see ``_refresh_helpers``).
@@ -39,6 +42,7 @@ HELPER_MODULES = (
     ("positronick_proxy_settings", "proxy_settings.py"),
     ("positronick_proxy_runtime", "proxy_runtime.py"),
     ("positronick_memory_review", "memory_review.py"),
+    ("positronick_delivery_watch", "delivery_watch.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -85,7 +89,10 @@ def _refresh_helpers() -> None:
 
     The old runtime's wrappers are reverted first, then every helper is dropped and reloaded in dependency order.
     """
-    stale = [name for name, filename in HELPER_MODULES if not _is_current(sys.modules.get(name), PLUGIN_DIR / filename)]
+    # A helper that is not loaded at all (a plugin that never had it, e.g. v0.4 -> v0.5 adds delivery_watch) is not stale: the loaders
+    # below load it, and the modules already in use stay as they are.
+    stale = [name for name, filename in HELPER_MODULES
+             if name in sys.modules and not _is_current(sys.modules[name], PLUGIN_DIR / filename)]
     if not stale:
         return
     revert = getattr(sys.modules.get("positronick_proxy_runtime"), "revert", None)
@@ -93,6 +100,12 @@ def _refresh_helpers() -> None:
         try:
             revert()
         except Exception:  # noqa: BLE001 - an old copy that cannot revert must not stop the new one
+            pass
+    old_stop = getattr(sys.modules.get("positronick_delivery_watch"), "stop", None)  # its thread must not outlive its module
+    if callable(old_stop):
+        try:
+            old_stop()
+        except Exception:  # noqa: BLE001
             pass
     for name, _filename in HELPER_MODULES:
         sys.modules.pop(name, None)
@@ -125,6 +138,14 @@ def _load_proxy_runtime():
 
 
 proxy_runtime = _load_proxy_runtime()
+
+
+def _load_delivery_watch():
+    """Load delivery_watch.py by path (same reason as the other modules)."""
+    return _load_helper("positronick_delivery_watch", "delivery_watch.py")
+
+
+delivery_watch = _load_delivery_watch()
 
 
 def _env(name: str) -> str:
@@ -339,10 +360,26 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001
         pass
     on_unload = inspect.getattr_static(ctx, "on_unload", None)  # a real attribute: a catch-all __getattr__ must not count as a hook
+
+    def unload() -> None:
+        # One probe per registration: only the last registration to unload puts Hermes's functions back and stops the watcher.
+        try:
+            proxy_runtime.release(probe)
+        finally:
+            delivery_watch.release(probe)
+
     if callable(on_unload):
         try:
-            # One probe per registration: only the last registration to unload puts Hermes's functions back.
-            ctx.on_unload(lambda: proxy_runtime.release(probe))
+            ctx.on_unload(unload)
         except Exception:  # noqa: BLE001
             pass
+
+    # The delivery watcher (v0.5): one observer hook. It follows `message_agent` queued acks and never raises into the tool call. Its
+    # thread ends on unload (the last registration to unload, like the proxy), on a false probe and when idle.
+    try:
+        delivery_watch.set_sender(_updated_by)
+        delivery_watch.set_alive(probe)
+        ctx.register_hook("post_tool_call", delivery_watch.on_post_tool_call)
+    except Exception:  # noqa: BLE001 - no hook on this Hermes: the tools still load, no receipts are sent
+        pass
 

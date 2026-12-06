@@ -16,7 +16,8 @@ import unittest
 os.environ.setdefault("POSITRONICK_PROXY", "off")  # nothing here may patch the real Hermes
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime")
+HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime",
+           "positronick_delivery_watch")
 _counter = [0]
 
 
@@ -137,7 +138,7 @@ class HotLoadTest(unittest.TestCase):
         runtime.revert = lambda: reverted.append(True)
         ctx = FakeCtx(with_on_unload=True)
         plugin.register(ctx)
-        self.assertEqual(len(ctx.unload_callbacks), 1)
+        self.assertEqual(len(ctx.unload_callbacks), 1, "one unload callback releases both the proxy and the delivery watcher")
         ctx.unload_callbacks[0]()
         self.assertEqual(reverted, [True])
 

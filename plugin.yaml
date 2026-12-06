@@ -1,10 +1,11 @@
 name: positronick
 version: 0.5.0
-description: "Positronick Agent companion: a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app, plus plugin-owned ticket metadata (size, due date, milestone), chat pins, and a proxy setting that honors a loopback Anthropic proxy (no client impersonation), with three bot tools and REST routes, and an automatic, logged, undoable review of staged memory changes. Adds no hooks or tabs."
+description: "Positronick Agent companion: a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app, plus plugin-owned ticket metadata (size, due date, milestone), chat pins, and a proxy setting that honors a loopback Anthropic proxy (no client impersonation), with three bot tools and REST routes, and an automatic, logged, undoable review of staged memory changes. Adds one observer hook (post_tool_call) that reports message_agent delivery status, and no tabs."
 author: "Positronick"
 requires_hermes: ">=0.23"
 provides_tools:
   - ticket_meta_get
   - ticket_meta_set
   - pins_list
-provides_hooks: []
+provides_hooks:
+  - post_tool_call
