@@ -21,7 +21,7 @@ os.environ.setdefault("POSITRONICK_PROXY", "off")  # nothing here may patch the 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime",
-           "positronick_delivery_watch")
+           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode")  # = HELPER_MODULES of __init__.py
 _counter = [0]
 
 
