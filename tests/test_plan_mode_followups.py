@@ -70,11 +70,11 @@ class TurnVetoLineageTest(StockSessions):
         self.set_runtime("codex_app_server")
         self.assertIsNone(self.llm(session_id="c", parent_session_id="b"))
 
-    def test_without_a_codex_selector_the_lineage_chat_gets_the_planning_line(self):
+    def test_without_a_codex_selector_the_lineage_chat_is_not_vetoed(self):
         self.build_chain("hq-R", "hq-S", "hq-T")
         self.plan.set_mode("hq-R", True)
         self.set_runtime("auto")
-        self.assertIsNone(self.llm(session_id="hq-T", parent_session_id="hq-S").get("action"))
+        self.assertIsNone(self.llm(session_id="hq-T", parent_session_id="hq-S"), "no veto, and no planning line either: that line is for the exact id")
 
     def test_an_unreadable_lineage_falls_back_to_the_given_ids_and_never_raises(self):
         self.plan.set_mode("old", True)
@@ -118,17 +118,20 @@ class MarkerRecheckTest(SafetyTest):
     """🟢4 / R4."""
 
     def racing_write_marker(self, session_id, then_fail=False):
-        """A ``_write_marker`` that lets an ``off`` for the same chat land right after the marker was written (the probe's R4)."""
+        """A ``_write_marker`` that lets an ``off`` for the same chat land right after the marker was written (the probe's R4).
+        With ``then_fail`` the second write (``on``'s recheck after the commit) raises before it writes anything."""
         real = self.plan._write_marker
         calls = []
 
         def racing(sid):
-            real(sid)
             calls.append(sid)
             if sid == session_id and len(calls) == 1:
+                real(sid)
                 self.assertTrue(self.plan.turn_off(session_id), "the off lands inside the on")
             elif then_fail:
                 raise OSError(28, "No space left on device")
+            else:
+                real(sid)
 
         return racing, calls
 
@@ -178,17 +181,15 @@ class MarkerRecheckTest(SafetyTest):
         self.assertEqual(self.plan.get_mode("sess-1"), first, "a chat that was on stays on (it keeps blocking), with its first since")
 
     def test_a_failed_rollback_is_logged_and_the_put_is_still_503(self):
-        racing, _ = self.racing_write_marker("race", then_fail=True)
+        racing, calls = self.racing_write_marker("race", then_fail=True)
         real_connection = self.plan._connection
-        state = {"n": 0}
 
-        def failing_after_the_row():
-            state["n"] += 1
-            if state["n"] >= 2:  # the first connection writes the row; the rollback's own connection fails
+        def failing_after_the_recheck():
+            if len(calls) >= 2:  # the row is committed and the marker write failed: the rollback's own connection fails
                 raise sqlite3.OperationalError("database is locked")
             return real_connection()
 
-        with mock.patch.object(self.plan, "_write_marker", racing), mock.patch.object(self.plan, "_connection", failing_after_the_row):
+        with mock.patch.object(self.plan, "_write_marker", racing), mock.patch.object(self.plan, "_connection", failing_after_the_recheck):
             with self.assertLogs("positronick.plan_mode", level="ERROR") as logs:
                 response = self.http.put(f"{self.base}/race", json={"on": True})
         self.assertEqual(response.status_code, 503)

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import logging
 import os
 import sys
@@ -397,6 +398,29 @@ def configured_runtime() -> str:
     return CODEX if _any_entry_says_codex(cfg) else "auto"
 
 
+def _stored_route(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The runtime route of a session row, as stock projects it. Stock moved the projection: ``SessionDB.session_gateway_runtime`` (older)
+    became ``persistence.gateway.routing.gateway_runtime`` (stock b6777300664: persistence/gateway/routing.py:170-208, same precedence, a frozen
+    ``GatewayRuntime``; ``hermes_state.SessionDB`` no longer has the method). Either is used; with neither, this raises and the caller vetoes."""
+    from hermes_state import SessionDB
+
+    old = getattr(SessionDB, "session_gateway_runtime", None)
+    if old is not None:
+        return old(row)
+    from persistence.gateway.routing import gateway_runtime
+
+    raw = (row or {}).get("model_config")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    route = gateway_runtime(raw if isinstance(raw, dict) else None,
+                            billing_provider=str((row or {}).get("billing_provider") or ""),
+                            billing_base_url=str((row or {}).get("billing_base_url") or ""))
+    return {"provider": route.provider, "base_url": route.base_url, "api_mode": route.api_mode}
+
+
 def stored_runtime(*ids: Any) -> str:
     """``codex_app_server`` when the stored route of any given chat says so, else ``auto``. Raises when a route cannot be read.
 
@@ -415,7 +439,7 @@ def stored_runtime(*ids: Any) -> str:
     db = SessionDB(read_only=True)
     try:
         for session_id in wanted:
-            route = SessionDB.session_gateway_runtime(db.get_session(session_id))
+            route = _stored_route(db.get_session(session_id))
             if str(route.get("api_mode") or "").strip().lower() == "codex_app_server":
                 return "codex_app_server"
     finally:
