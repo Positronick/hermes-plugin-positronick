@@ -756,7 +756,7 @@ class LogAndRoutesTest(ReviewCase):
         body = self.http.get("/api/plugins/positronick/health").json()
         self.assertEqual(body["version"], "0.6.0")
         self.assertIn("memory_review", body["features"])
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery"])
 
     def test_versions_agree(self):
         text = (ROOT / "plugin.yaml").read_text()
