@@ -104,12 +104,69 @@ class TurnVetoLineageTest(StockSessions):
         self.set_runtime("auto")
         self.assertIsNone(self.llm(session_id="hq-T", parent_session_id="hq-S"), "no veto, and no planning line either: that line is for the exact id")
 
-    def test_an_unreadable_lineage_falls_back_to_the_given_ids_and_never_raises(self):
+    def test_an_unreadable_lineage_fails_closed_on_codex_and_never_raises(self):
+        """M1 (t_22e12a97) reversed the old rule (judge by the given ids): with the lineage unreadable, any chat is possibly in plan mode, so on a
+        Codex selector every turn is vetoed while plan mode is on anywhere; without one nothing is (third test below)."""
         self.plan.set_mode("old", True)
         self.set_runtime("codex_app_server")
         with mock.patch.object(self.plan, "lineage_ids", side_effect=RuntimeError("state.db is gone")):
             self.assertEqual(self.llm(session_id="new", parent_session_id="old")["action"], "block", "the parent id still counts")
-            self.assertIsNone(self.llm(session_id="never-on"))
+            self.assertEqual(self.llm(session_id="never-on")["action"], "block", "the root is unknown: not provably outside plan mode")
+        self.set_runtime("auto")
+        with mock.patch.object(self.plan, "lineage_ids", side_effect=RuntimeError("state.db is gone")):
+            self.assertIsNone(self.llm(session_id="never-on"), "no Codex selector: the tool hook covers the rest")
+
+    def stock_errors(self):
+        stock = pathlib.Path(os.environ.get("HERMES_AGENT_DIR", os.path.expanduser("~/.hermes/hermes-agent")))
+        if not (stock / "persistence" / "core" / "errors.py").exists():
+            self.skipTest("stock Hermes is not on this machine")
+        sys.path.insert(0, str(stock))
+        self.addCleanup(sys.path.remove, str(stock))
+        from persistence.core import errors  # noqa: PLC0415 - stock's own exception classes
+        return errors
+
+    def test_a_lineage_read_failure_vetoes_a_codex_turn_even_when_plan_mode_is_on_only_via_the_root(self):
+        """M1 (t_22e12a97): R -> S -> T, on via R only. Stock's real reader fails on an unreadable state.db (``chmod 000``) with StoreUnavailable; the
+        root is then unknown, so the plugin cannot prove T is not in plan mode, and with a Codex selector in the config the turn must be vetoed."""
+        self.stock_errors()
+        self.build_chain("hq-R", "hq-S", "hq-T")
+        self.plan.set_mode("hq-R", True)
+        self.set_runtime("codex_app_server")
+        self.assertEqual(self.llm(session_id="hq-T", parent_session_id="hq-S")["action"], "block", "sanity: the lineage read works, the root's marker is found")
+        state_db = pathlib.Path(self.home) / "state.db"
+        state_db.chmod(0o000)
+        self.addCleanup(self.restore_mode, state_db)
+        try:
+            with self.assertRaises(Exception) as raised:
+                self.plan.lineage_ids("hq-T")  # stock's real reader, not a stub
+            self.assertEqual(type(raised.exception).__name__, "StoreUnavailable")
+            answer = self.llm(session_id="hq-T", parent_session_id="hq-S")
+            message = self.plan.turn_block_message("hq-T", "", "hq-S")
+        finally:
+            state_db.chmod(0o600)
+        self.assertEqual(answer and answer["action"], "block", "unknown lineage: not provably outside plan mode, so no Codex turn")
+        self.assertIn("Codex", message)
+
+    def test_a_lineage_store_contention_vetoes_a_codex_turn_even_when_plan_mode_is_on_only_via_the_root(self):
+        errors = self.stock_errors()
+        self.build_chain("hq-R", "hq-S", "hq-T")
+        self.plan.set_mode("hq-R", True)
+        self.set_runtime("codex_app_server")
+        with mock.patch.object(self.plan, "lineage_ids", side_effect=errors.StoreContention("state.db is busy")):
+            answer = self.llm(session_id="hq-T", parent_session_id="hq-S")
+            self.assertEqual(answer and answer["action"], "block")
+            self.assertIn("Codex", answer["message"])
+            self.assertIn("Codex", self.plan.turn_block_message("hq-T", "", "hq-S"))
+
+    def test_without_a_codex_selector_a_lineage_read_failure_vetoes_nothing(self):
+        """No Codex selector: the tool hook covers every other runtime (plan_mode.py, turn_block_message), so a lineage error stays as it was: no veto."""
+        errors = self.stock_errors()
+        self.build_chain("hq-R", "hq-S", "hq-T")
+        self.plan.set_mode("hq-R", True)
+        self.set_runtime("auto")
+        for error in (errors.StoreUnavailable("no state.db"), errors.StoreContention("state.db is busy")):
+            with mock.patch.object(self.plan, "lineage_ids", side_effect=error):
+                self.assertIsNone(self.llm(session_id="hq-T", parent_session_id="hq-S"), type(error).__name__)
 
     def test_with_a_broken_database_and_an_unlistable_marker_directory_the_turn_veto_still_vetoes(self):
         """QA's probe-dir: ``Path.glob`` swallowed the PermissionError and listed nothing, so the veto returned None (base vetoed)."""
