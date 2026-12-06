@@ -5,6 +5,10 @@ over REST (both gateway kinds). The ``info`` keys are the ones stock Hermes pass
 
 Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_render_hint -v
 """
+
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import importlib.util
 import os
 import pathlib

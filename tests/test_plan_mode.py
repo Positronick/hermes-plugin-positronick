@@ -4,6 +4,10 @@ propose_plan, and the post_compaction carry.
 Everything runs against a TEMP HERMES_HOME.
 Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_plan_mode -v
 """
+
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import importlib.util
 import json
 import os
