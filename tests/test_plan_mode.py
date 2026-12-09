@@ -97,7 +97,7 @@ class TempHome(unittest.TestCase):
     def hook(self, name):
         ctx = FakeCtx()
         self.plugin.register(ctx)
-        return dict(ctx.hooks)[name]
+        return next(callback for hook_name, callback in ctx.hooks if hook_name == name)  # the FIRST one: plan mode's (the digest's pre_llm_call is registered after it)
 
     def pre_tool(self, tool, **ids):
         """What stock Hermes does with the hook's answer: a block directive's message, else None (hermes_cli/plugins.py:1139-1163)."""

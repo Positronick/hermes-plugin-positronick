@@ -53,6 +53,7 @@ HELPER_MODULES = (
     ("positronick_app_chats", "app_chats.py"),
     ("positronick_plan_mode", "plan_mode.py"),
     ("positronick_step_settings", "step_settings.py"),
+    ("positronick_board_digest", "board_digest.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -180,6 +181,14 @@ def _load_step_settings():
 
 
 step_settings = _load_step_settings()
+
+
+def _load_board_digest():
+    """Load board_digest.py by path (after step_settings, which it reuses)."""
+    return _load_helper("positronick_board_digest", "board_digest.py")
+
+
+board_digest = _load_board_digest()
 
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
@@ -539,3 +548,10 @@ def register(ctx) -> None:
             ctx.register_hook(hook_name, callback)
         except Exception:  # noqa: BLE001
             pass
+
+    # Conduit CD1: the board digest, after plan mode's pre_llm_call (its veto and its context come first; stock joins the contexts). Its own
+    # try: a Hermes without the hook, or a digest module that failed to load, must not cost plan mode or the tools. It never blocks.
+    try:
+        ctx.register_hook("pre_llm_call", board_digest.on_pre_llm_call)
+    except Exception:  # noqa: BLE001
+        pass
