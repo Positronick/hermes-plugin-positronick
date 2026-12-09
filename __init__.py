@@ -278,8 +278,11 @@ def _board(args: Dict[str, Any]) -> str:
 
 
 def _updated_by() -> str:
-    """The bot's profile name (``step_settings.profile_name``: the dispatcher's env, else the session's own home)."""
-    return step_settings.profile_name()
+    """The bot's profile name (``step_settings.profile_name``: the dispatcher's env, else the session's own home).
+
+    An unreadable name is labelled ``"bot"`` here (a write's author label); ``step_settings.profile_name()`` itself answers ``""``.
+    """
+    return step_settings.profile_name() or "bot"
 
 
 def _not_found_reason(task_id: str, raw: Any) -> Optional[str]:

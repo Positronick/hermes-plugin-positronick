@@ -403,7 +403,8 @@ def profile_name() -> str:
     """The bot's profile: the dispatcher's env when it says, else the session's own home (<root>/profiles/<name>).
 
     A chat session on the attached gateway has no HERMES_PROFILE* env (found in the dev rehearsal), but its Hermes home is the
-    profile's directory. The plain root home is the default profile. Never raises: a name that cannot be read is ``"bot"``.
+    profile's directory. The plain root home is the default profile. Never raises: a name that cannot be read is ``""``,
+    which ``effective("")`` reads as "no bot row" (the global settings apply), so it can never match another bot's row.
     """
     named = _env("HERMES_PROFILE_NAME") or _env("HERMES_PROFILE")
     if named:
@@ -413,7 +414,7 @@ def profile_name() -> str:
 
         home = Path(get_hermes_home())
     except Exception:  # noqa: BLE001 - a name is nice to have, never a reason to refuse a write
-        return "bot"
+        return ""
     return home.name if home.parent.name == "profiles" else "default"
 
 

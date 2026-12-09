@@ -279,7 +279,7 @@ class EffectiveTest(TempHome):
         real_connect = sqlite3.connect
 
         def spy(*args, **kwargs):
-            calls.append(kwargs)
+            calls.append(dict(kwargs, _target=str(args[0]) if args else ""))
             return real_connect(*args, **kwargs)
 
         sqlite3.connect = spy
@@ -289,6 +289,7 @@ class EffectiveTest(TempHome):
             sqlite3.connect = real_connect
         self.assertEqual(calls[0]["timeout"], 0.25)
         self.assertTrue(calls[0]["uri"])
+        self.assertTrue(calls[0]["_target"].endswith("?mode=ro"), calls[0]["_target"])
 
     def test_the_read_path_cannot_write_and_creates_nothing(self):
         self.steps.put_settings("global", {"journal": True})

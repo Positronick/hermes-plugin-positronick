@@ -195,16 +195,49 @@ class ProfileNameTest(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(profile_home)
         self.assertEqual(self.steps.profile_name(), "scout")
 
-    def test_an_unreadable_home_is_bot(self):
-        saved = sys.modules.get("hermes_constants", "absent")
-        sys.modules["hermes_constants"] = None
-        try:
-            self.assertEqual(self.steps.profile_name(), "bot")
-        finally:
-            if saved == "absent":
-                sys.modules.pop("hermes_constants", None)
-            else:
-                sys.modules["hermes_constants"] = saved
+    def _unreadable_home(self):
+        """Context: ``get_hermes_home()`` raises (D5: no name can be read) while ``get_default_hermes_root`` (the DB path) still works."""
+        import contextlib
+        import hermes_constants
+
+        @contextlib.contextmanager
+        def broken():
+            original = hermes_constants.get_hermes_home
+
+            def boom():
+                raise RuntimeError("home unreadable")
+
+            hermes_constants.get_hermes_home = boom
+            try:
+                yield
+            finally:
+                hermes_constants.get_hermes_home = original
+
+        return broken()
+
+    def test_an_unreadable_home_is_an_empty_name(self):
+        with self._unreadable_home():
+            self.assertEqual(self.steps.profile_name(), "")
+
+    def test_an_unreadable_name_does_not_pick_up_a_bot_named_bot(self):
+        """D5: no name -> no bot row -> the global settings apply. ``"bot"`` is a valid profile id, so it must not be the fallback."""
+        self.steps.put_settings("bot:bot", {"cap": True, "journal": True})
+        self.steps.reset_cache()
+        with self._unreadable_home():
+            result = self.steps.effective(self.steps.profile_name())
+        self.assertIs(result["cap"], False)
+        self.assertIs(result["journal"], False)
+        self.assertNotEqual(result["source"]["cap"], "bot")
+        self.assertNotEqual(result["source"]["journal"], "bot")
+        self.assertIn(result["source"]["cap"], ("default", "global"))
+
+    def test_updated_by_still_labels_an_unreadable_name_bot(self):
+        spec = importlib.util.spec_from_file_location("positronick_plugin_under_test_unreadable", ROOT / "__init__.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        with self._unreadable_home():
+            self.assertEqual(module._updated_by(), "bot")
 
     def test_init_updated_by_is_the_same_function(self):
         spec = importlib.util.spec_from_file_location("positronick_plugin_under_test_run_kind", ROOT / "__init__.py")
