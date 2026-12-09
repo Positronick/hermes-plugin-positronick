@@ -565,6 +565,13 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001
         pass
 
+    # Conduit CD3: the earlier-run note, after the digest's pre_llm_call (D6). Its own try, like the digest's: a Hermes without the hook must not
+    # cost the others. It reads steps.db only when the journal setting is on, adds at most one fenced note per session and never blocks.
+    try:
+        ctx.register_hook("pre_llm_call", step_journal.on_pre_llm_call)
+    except Exception:  # noqa: BLE001
+        pass
+
     # Conduit CD2: the step journal. The schema is made here, never inside a hook; a failure only costs the journal (the hooks then keep
     # steps in memory and drop them). Not gated on the journal setting: the setting can be switched on later, without a restart.
     try:
