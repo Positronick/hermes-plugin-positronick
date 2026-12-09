@@ -432,7 +432,9 @@ class FailOpenTest(DigestCase):
         finally:
             holder.close()
         self.assertIsNone(answer)
-        self.assertLess(elapsed, 1.0, "a locked board costs at most the 0.2 s wait")
+        # SQLite's busy handler sleeps in steps and overshoots the 0.2 s timeout (0.5 s typical, ~1.2 s under load, measured on this Mac), so
+        # the bound only proves "a short wait, not the 120 s of stock's connect()". Stock bounds a slow pre_llm_call hook anyway.
+        self.assertLess(elapsed, 3.0, "a locked board costs a short wait, never a long one")
         self.assertEqual(len(logs.records), 1)
         # released again: the next turn works (the failed read was not remembered as "sent")
         self.assertIn("card a", self.context())

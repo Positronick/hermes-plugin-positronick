@@ -70,6 +70,12 @@ def _load_step_settings():
 step_settings = _load_step_settings()
 
 
+def _steps():
+    """The step-settings module as the plugin holds it NOW. ``__init__._refresh_helpers`` replaces helper modules after a hot update, and a
+    reference bound at import would keep reading through a stale copy (its own settings cache included)."""
+    return sys.modules.get("positronick_step_settings") or step_settings
+
+
 # -- text helpers -----------------------------------------------------------------------------------------------------
 _WHITESPACE = re.compile(r"\s+")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -275,9 +281,10 @@ def on_pre_llm_call(session_id: Any = "", parent_session_id: Any = "", **_kwargs
 
 def _on_pre_llm_call(session_id: Any) -> Optional[Dict[str, str]]:
     # Run kind first, and nothing is opened before it says "chat": a worker, a cron run or a delegated child never reaches the board here.
-    if step_settings.run_kind() != "chat":
+    steps = _steps()
+    if steps.run_kind() != "chat":
         return None
-    settings = step_settings.effective(step_settings.profile_name())
+    settings = steps.effective(steps.profile_name())
     if settings.get("digest") is not True:
         return None
     session = session_id if isinstance(session_id, str) else ""
