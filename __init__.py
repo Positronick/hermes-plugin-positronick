@@ -54,6 +54,7 @@ HELPER_MODULES = (
     ("positronick_plan_mode", "plan_mode.py"),
     ("positronick_step_settings", "step_settings.py"),
     ("positronick_board_digest", "board_digest.py"),
+    ("positronick_step_journal", "step_journal.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -189,6 +190,14 @@ def _load_board_digest():
 
 
 board_digest = _load_board_digest()
+
+
+def _load_step_journal():
+    """Load step_journal.py by path (after ticket_meta, plan_mode and step_settings, which it reuses)."""
+    return _load_helper("positronick_step_journal", "step_journal.py")
+
+
+step_journal = _load_step_journal()
 
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
@@ -555,3 +564,18 @@ def register(ctx) -> None:
         ctx.register_hook("pre_llm_call", board_digest.on_pre_llm_call)
     except Exception:  # noqa: BLE001
         pass
+
+    # Conduit CD2: the step journal. The schema is made here, never inside a hook; a failure only costs the journal (the hooks then keep
+    # steps in memory and drop them). Not gated on the journal setting: the setting can be switched on later, without a restart.
+    try:
+        step_journal.init_db()
+        step_journal.prune()
+    except Exception:  # noqa: BLE001
+        pass
+    # Each hook has its own try. pre_tool_call goes after plan mode's (its veto comes first in stock's result list), post_tool_call after the
+    # delivery watcher's. Both callbacks never raise and never block: a pre_tool_call callback that raised would block the tool on stock.
+    for hook_name, callback in (("pre_tool_call", step_journal.on_pre_tool_call), ("post_tool_call", step_journal.on_post_tool_call)):
+        try:
+            ctx.register_hook(hook_name, callback)
+        except Exception:  # noqa: BLE001
+            pass
