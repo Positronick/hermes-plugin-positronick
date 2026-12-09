@@ -23,6 +23,7 @@ import importlib.util
 import json
 import logging
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -288,6 +289,48 @@ def may_be_on(*ids: Any) -> bool:
     try:
         return any(marker_exists(i) for i in ids)
     except Exception:  # noqa: BLE001 - both reads failed: unknown is unknown
+        return True
+
+
+BOUNDED_READ_SECONDS = 0.25  # the step cap's own wait for this read (``may_be_on_bounded``)
+_BOUNDED_RETRY_SECONDS = 0.01
+
+
+def may_be_on_bounded(*ids: Any) -> bool:
+    """For the step cap: True when plan mode is on for any given id, or when that cannot be told within :data:`BOUNDED_READ_SECONDS` (0.25 s).
+    Never raises. Unlike :func:`may_be_on` it opens its OWN read-only connection (``mode=ro``, ``PRAGMA query_only=1``: no schema script, no WAL
+    switch, no marker fallback), because ``may_be_on`` goes through ``ticket_meta._open`` (busy_timeout 5 s and up to 20 WAL tries) and a ``data.db``
+    another process holds exclusively kept a tool call waiting 40 s. The wait is this function's own loop against a 0.25 s deadline, with sqlite's
+    ``timeout=0``: sqlite's busy handler overshoots its timeout (measured 0.65-0.75 s for ``timeout=0.25``), so it cannot be the bound. A locked
+    store is retried every 10 ms until the deadline. Busy past the deadline, a missing table, a file that is not a database, any other error: unknown,
+    so True (the cap treats unknown as off). No ids, or no ``data.db`` yet (no chat was ever put in plan mode): False. ``may_be_on`` and the
+    plan-mode hooks are unchanged."""
+    wanted = [i for i in ids if isinstance(i, str) and i]
+    if not wanted:
+        return False
+    deadline = time.monotonic() + BOUNDED_READ_SECONDS
+    try:
+        path = ticket_meta.db_path()
+        if not path.exists():
+            return False
+        marks = ",".join("?" for _ in wanted)
+        while True:
+            conn = None
+            try:
+                conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.0)
+                conn.execute("PRAGMA query_only = 1")
+                row = conn.execute(f'SELECT 1 FROM plan_mode WHERE "on" = 1 AND session_id IN ({marks}) LIMIT 1', wanted).fetchone()
+                return row is not None
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+                if time.monotonic() + _BOUNDED_RETRY_SECONDS >= deadline:
+                    return True  # still held at the deadline: unknown
+            finally:
+                if conn is not None:
+                    conn.close()
+            time.sleep(_BOUNDED_RETRY_SECONDS)
+    except Exception:  # noqa: BLE001 - unknown is True: plan mode's veto may apply, and the cap stays out of its way
         return True
 
 

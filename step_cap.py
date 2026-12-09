@@ -15,10 +15,11 @@ Fail-open before the decision, fail-closed after it (§5 table). The cap blocks 
 - after a positive over-limit decision the answer is ALWAYS a block with a message, never ``None``: the card's, the failure message, or a fixed
   fallback when even building the message failed.
 
-No wait inside ``pre_tool_call`` exceeds :data:`JOIN_SECONDS` (5 s) plus the cached settings read, under stock's 30 s hook timeout (a hook that
-overran would fail closed on EVERY tool of the profile and be skipped for 60 s). The hand-off runs in a daemon thread that is joined for at most
-5 s; the lock is never held while waiting. A hand-off that finishes late keeps its card (the idempotency key ``quick:<session>:<turn>`` stops a
-second one) and later calls of the turn name it.
+The cap's own waits inside ``pre_tool_call`` are the plan-mode read, bounded at 0.25 s (:func:`plan_mode.may_be_on_bounded`: its own read-only
+connection and deadline; a store it cannot read in time is plan mode unknown, so the cap is off for that call), the cached settings read (2 s
+TTL, no busy wait), and the hand-off join, at most :data:`JOIN_SECONDS` (5 s). That is under stock's 30 s hook timeout (a hook that overran would
+fail closed on EVERY tool of the profile and be skipped for 60 s). The hand-off runs in a daemon thread that is joined for at most 5 s; the lock is never held while waiting. A hand-off that finishes late
+keeps its card (the idempotency key ``quick:<session>:<turn>`` stops a second one) and later calls of the turn name it.
 
 One card per ``(session, turn)``: the turn's :class:`_Handoff` is made once under the lock (parallel over-limit calls share it) and its result
 is final for the turn, a failure too. Once a turn has a hand-off, EVERY later call of that turn is blocked, even one a refund made room for.
@@ -422,8 +423,8 @@ def _count_or_over(tool_name: Any, session_id: Any, conversation_id: Any, turn_i
     limit = settings.get("cap_steps")
     if isinstance(limit, bool) or not isinstance(limit, int):
         return None  # a limit that cannot be read is not a positive decision
-    if _plan().may_be_on(session_id, conversation_id):
-        return None  # D7: plan mode's veto is the only block there; unknown plan-mode state turns the cap off too
+    if _plan().may_be_on_bounded(session_id, conversation_id):
+        return None  # D7: plan mode's veto is the only block there; plan mode unknown (not answered within 0.25 s) turns the cap off for this call
     with _lock:
         turn = _turn(session_id, turn_id)
         if turn.handoff is None and turn.count < limit:

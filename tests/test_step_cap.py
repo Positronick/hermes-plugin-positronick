@@ -207,7 +207,7 @@ class CapOpenPathsTest(CapCase):
         for target in ("run_kind", "profile_name", "effective"):
             with mock.patch.object(self.steps, target, side_effect=RuntimeError("boom")):
                 self.assertEqual(self.over(turn=f"r-{target}"), [None] * (self.limit + 3), target)
-        with mock.patch.object(self.plan, "may_be_on", side_effect=RuntimeError("boom")):
+        with mock.patch.object(self.plan, "may_be_on_bounded", side_effect=RuntimeError("boom")):
             self.assertEqual(self.over(turn="r-plan"), [None] * (self.limit + 3))
         with mock.patch.object(self.cap, "_turn", side_effect=RuntimeError("boom")):
             self.assertEqual(self.over(turn="r-turn"), [None] * (self.limit + 3))
@@ -263,12 +263,80 @@ class PlanModeTest(CapCase):
         self.assertIsNone(read, "a read-only tool runs in plan mode, cap on and over")
 
     def test_unknown_plan_mode_state_turns_the_cap_off(self):
-        with mock.patch.object(self.plan, "is_on", side_effect=OSError("unreadable")), \
-                mock.patch.object(self.plan, "marker_exists", side_effect=OSError("unreadable")):
-            for _ in range(self.limit + 3):
-                self.assertTrue(self.plan.may_be_on("s1", "s1"))
-                self.assertIsNone(self.cap.on_pre_tool_call(tool_name="read_file", session_id="s1", conversation_id="s1", turn_id="u1", tool_call_id="x"))
+        """The cap's own bounded read cannot tell (the table is gone): unknown is plan mode possibly on, so the cap counts nothing."""
+        import sqlite3
+        with closing(sqlite3.connect(self.meta.db_path())) as conn:
+            conn.execute("DROP TABLE plan_mode")
+            conn.commit()
+        self.assertTrue(self.plan.may_be_on_bounded("s1", "s1"))
+        for _ in range(self.limit + 3):
+            self.assertIsNone(self.cap.on_pre_tool_call(tool_name="read_file", session_id="s1", conversation_id="s1", turn_id="u1", tool_call_id="x"))
         self.assertEqual(self.cards(), [])
+        self.assertIsNone(self.turn_state())
+
+    def hold_exclusive(self, seconds):
+        """Another connection holds data.db with locking_mode=EXCLUSIVE for *seconds* (the review's F4 probe). Returns the thread; it is joined by cleanup."""
+        import sqlite3
+        ready, done = threading.Event(), threading.Event()
+
+        def holder():
+            conn = sqlite3.connect(self.meta.db_path(), timeout=5.0)
+            try:
+                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("SELECT count(*) FROM plan_mode").fetchone()
+                ready.set()
+                time.sleep(seconds)
+                conn.rollback()
+            finally:
+                conn.close()
+                done.set()
+
+        thread = threading.Thread(target=holder, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, seconds + 10)
+        self.assertTrue(ready.wait(5), "the holder has the lock")
+        return thread
+
+    def test_a_locked_plan_mode_store_turns_the_cap_off_within_half_a_second(self):
+        """F4: data.db held EXCLUSIVE for 3 s. The cap's own read gives up at 0.25 s: unknown plan mode, so None, nothing counted. (Base: waited the lock out.)"""
+        self.ask()
+        self.steps.effective(self.steps.profile_name())  # warm the settings cache: the settings read is not what this test measures
+        thread = self.hold_exclusive(3.0)
+        started = time.monotonic()
+        answer = self.cap.on_pre_tool_call(tool_name="read_file", session_id="s1", conversation_id="s1", turn_id="u1", tool_call_id="c1")
+        took = time.monotonic() - started
+        sys.stderr.write(f"\nF4: on_pre_tool_call with data.db held EXCLUSIVE took {took:.2f} s\n")
+        self.assertIsNone(answer)
+        self.assertLess(took, 0.5)
+        self.assertEqual(self.turn_state()[0], 0, "plan mode unknown: the call was not counted (the record is the ask's)")
+        self.assertEqual(self.turn_state()[1], set())
+        self.assertEqual(self.cards(), [])
+        thread.join(10)
+        self.steps.reset_cache()
+        self.assertIsNone(self.cap.on_pre_tool_call(tool_name="read_file", session_id="s1", conversation_id="s1", turn_id="u1", tool_call_id="c2"))
+        self.assertEqual(self.turn_state()[0], 1, "the lock is gone: the cap counts again")
+
+    def test_the_bounded_read_answers_like_plan_mode_when_the_store_is_readable(self):
+        self.assertFalse(self.plan.may_be_on_bounded("s1", "s1"))
+        self.assertFalse(self.plan.may_be_on_bounded("", None, 7))
+        self.plan.set_mode("s1", True)
+        self.assertTrue(self.plan.may_be_on_bounded("s1"))
+        self.assertTrue(self.plan.may_be_on_bounded("other", "s1"), "any id")
+        self.assertFalse(self.plan.may_be_on_bounded("other"))
+        self.plan.set_mode("s1", False)
+        self.assertFalse(self.plan.may_be_on_bounded("s1"))
+
+    def test_the_bounded_read_never_writes_and_is_unknown_when_the_store_cannot_be_opened(self):
+        before = self.meta.db_path().stat().st_mtime_ns
+        self.plan.may_be_on_bounded("s1")
+        self.assertEqual(self.meta.db_path().stat().st_mtime_ns, before)
+        with mock.patch.object(self.meta, "db_path", side_effect=OSError("no home")):
+            self.assertTrue(self.plan.may_be_on_bounded("s1"))
+        self.meta.db_path().write_bytes(b"not a database" * 100)
+        for suffix in ("-wal", "-shm"):
+            pathlib.Path(str(self.meta.db_path()) + suffix).unlink(missing_ok=True)
+        self.assertTrue(self.plan.may_be_on_bounded("s1"))
 
     def test_plan_mode_turned_off_starts_counting_from_zero(self):
         self.plan.set_mode("s1", True)
@@ -321,6 +389,23 @@ class RefundTest(CapCase):
         self.assertEqual(self.turn_state()[0], self.limit)
         self.assertIsNotNone(self.run_tool())
         self.assertEqual(len(self.cards()), 1)
+
+
+class ClosedTurnTest(CapCase):
+    def test_a_refund_after_the_hand_off_does_not_reopen_the_turn(self):
+        """F5 (QA's P5 shape): call 3 is refunded after the hand-off on call 4, and call 5 still blocks (the ``turn.handoff is None`` guard)."""
+        self.ask()
+        self.assertIsNone(self.run_tool(call="c1"))
+        self.assertIsNone(self.run_tool(call="c2"))
+        self.pre(call="c3")  # runs (no post yet: another hook may still block it)
+        message, _ = self.pre(call="c4")
+        self.assertIsNotNone(message, "call 4 is over the limit: the hand-off")
+        self.cap.on_post_tool_call(tool_name="read_file", args={}, result="x", session_id="s1", turn_id="u1", tool_call_id="c3", status="blocked")
+        self.assertEqual(self.turn_state()[0], self.limit - 1, "the refund gave call 3's step back: there is room again")
+        message, _ = self.pre(call="c5")
+        self.assertIsNotNone(message, "the turn is closed: call 5 is blocked although a refund made room")
+        self.assertEqual(len(self.cards()), 1)
+        self.assertEqual(self.turn_state()[0], self.limit - 1, "a blocked call counts nothing")
 
 
 class TurnMemoryTest(CapCase):
