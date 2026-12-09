@@ -842,11 +842,12 @@ class RegisterTest(unittest.TestCase):
         plugin.register(ctx)
         self.addCleanup(sys.modules["positronick_delivery_watch"].stop)
         pre_llm = [callback for name, callback in ctx.hooks if name == "pre_llm_call"]
-        self.assertEqual(len(pre_llm), 2)
+        self.assertEqual(len(pre_llm), 3)
         self.assertIs(pre_llm[0], plugin.on_pre_llm_call, "plan mode first (its veto and context)")
         self.assertIs(pre_llm[1], plugin.board_digest.on_pre_llm_call)
+        self.assertIs(pre_llm[2], plugin.step_journal.on_pre_llm_call, "the earlier-run note (CD3) after the digest")
         self.assertEqual([name for name, _ in ctx.hooks],
-                         ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call", "pre_tool_call", "post_tool_call"])  # the last two: the step journal (CD2)
+                         ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call", "pre_llm_call", "pre_tool_call", "post_tool_call"])  # the last three: the step journal's note (CD3) and its two tool hooks (CD2)
 
     def test_a_hermes_that_refuses_the_digest_hook_keeps_everything_else(self):
         plugin = import_plugin_init()
@@ -863,8 +864,8 @@ class RegisterTest(unittest.TestCase):
         plugin.register(picky)
         self.addCleanup(sys.modules["positronick_delivery_watch"].stop)
         names = [name for name, _ in picky.hooks]
-        self.assertEqual(names, ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_tool_call", "post_tool_call"],
-                         "plan mode's two hooks survive, and the step journal's (CD2) two")
+        self.assertEqual(names, ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call", "pre_tool_call", "post_tool_call"],
+                         "plan mode's two hooks survive, and the step journal's (CD2) two and the earlier-run note's (CD3) one")
 
     def test_plugin_yaml_declares_pre_llm_call_and_the_digest(self):
         text = (ROOT / "plugin.yaml").read_text()
