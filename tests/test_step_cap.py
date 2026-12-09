@@ -380,6 +380,49 @@ class PlanModeTest(CapCase):
             pathlib.Path(str(self.meta.db_path()) + suffix).unlink(missing_ok=True)
         self.assertTrue(self.plan.may_be_on_bounded("s1"))
 
+    def test_the_bounded_read_takes_no_write_lock_and_makes_no_wal_file(self):
+        """M7: on a non-WAL store a writer holding ``BEGIN IMMEDIATE`` (the RESERVED lock) still lets the cap's read through at once; a read that
+        wanted a write lock (or switched the journal mode) would wait out its 0.25 s and answer \"unknown\"."""
+        import sqlite3
+        path = self.meta.db_path()
+        self.steps.reset_cache()
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(pathlib.Path(str(path) + suffix).exists(), suffix)
+        writer = sqlite3.connect(path, timeout=5.0)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            answer = self.plan.may_be_on_bounded("s1", "s1")
+            elapsed = time.monotonic() - started
+        finally:
+            writer.rollback()
+            writer.close()
+        self.assertIs(answer, False, "a writer on a rollback-journal file does not make plan mode unknown")
+        self.assertLess(elapsed, self.plan.BOUNDED_READ_SECONDS, "it did not wait for the writer")
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(pathlib.Path(str(path) + suffix).exists(), f"the read made a {suffix} file")
+
+    def test_with_no_plugin_database_the_cap_still_counts_and_blocks(self):
+        """M8: no ``data.db`` means no chat was ever put in plan mode, which is NOT unknown: the cap counts and blocks as usual. (Its settings were
+        read before the file went, and the clock is frozen so that cached answer stays: the file only matters to the plan-mode read.)"""
+        frozen = self.steps._clock()
+        self.assertTrue(self.steps.effective(self.steps.profile_name(), now=frozen)["cap"])
+        path = self.meta.db_path()
+        for suffix in ("", "-wal", "-shm"):
+            pathlib.Path(str(path) + suffix).unlink(missing_ok=True)
+        with mock.patch.object(self.steps, "_clock", return_value=frozen):
+            self.assertFalse(self.plan.may_be_on_bounded("s1", "s1"))
+            self.ask()
+            for number in range(1, self.limit + 1):
+                self.assertIsNone(self.run_tool(), f"call {number} runs and is counted")
+            self.assertEqual(self.turn_state()[0], self.limit)
+            message = self.run_tool(tool="web_search")
+        self.assertIsNotNone(message, "call n+1 is blocked, not let through")
+        self.assertIn("Step limit: this turn used its", message)
+        self.assertEqual(len(self.cards()), 1)
+
     def test_plan_mode_turned_off_starts_counting_from_zero(self):
         self.plan.set_mode("s1", True)
         for number in range(self.limit + 2):
