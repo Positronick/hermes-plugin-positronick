@@ -178,6 +178,22 @@ app_chats = _load_app_chats()
 plan_mode = _load_plan_mode()
 proxy_settings = _load_proxy_settings()
 step_settings = _load_step_settings()
+
+
+def _load_step_journal():
+    """Load step_journal.py by path, reusing sys.modules (it reuses the ticket_meta, plan_mode and step_settings modules)."""
+    name = "positronick_step_journal"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "step_journal.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+step_journal = _load_step_journal()
 memory_review = _load_memory_review()
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
@@ -591,6 +607,86 @@ def _steps_settings_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
     return JSONResponse({"ok": True, "settings": settings})
 
 
+# -- step journal (Conduit CD3): read only -----------------------------------------------------------------------------
+# The rows are the journal's own, already redacted ``args`` and nothing else. Like the memory-review routes these serve only the profile they
+# run in: an explicit ``profile`` that differs answers 400 {"error": "wrong_profile"}. A store that cannot be read answers 503 {"error"}.
+def _steps_own_profile(profile: Optional[str]) -> str:
+    """The profile these routes serve: the one the journal writes its rows under (``step_settings.profile_name()``). Raises
+    ``memory_review.WrongProfile`` for any other explicit name and ``ValueError`` for one that is not a profile name."""
+    own = step_settings.profile_name()
+    if profile is None or not profile.strip():
+        return own
+    name = memory_review.normalize_profile(profile)
+    if name != own:
+        raise memory_review.WrongProfile(f"this process serves profile {own!r} only; {name!r} is another bot's.")
+    return own
+
+
+def _steps_limit(raw: Optional[str]) -> int:
+    """``limit`` clamped to 1..200 (default 50); a value that is not a whole number is a ValueError (400)."""
+    if raw is None or not raw.strip():
+        return step_journal.ROUTE_LIMIT_DEFAULT
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError("limit must be a whole number.") from None
+    return max(1, min(step_journal.ROUTE_LIMIT_MAX, value))
+
+
+def _steps_since(raw: Optional[str]) -> float:
+    """``since`` as epoch seconds: a finite, non-negative number (default 0, everything the journal keeps); anything else is a ValueError (400)."""
+    if raw is None or not raw.strip():
+        return 0.0
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ValueError("since must be a number of seconds since the epoch.") from None
+    if not (value >= 0) or value == float("inf"):
+        raise ValueError("since must be a finite, non-negative number of seconds since the epoch.")
+    return value
+
+
+def _steps_unavailable(exc: Exception) -> JSONResponse:
+    message = f"The step journal cannot be read: {type(exc).__name__}: {exc}"
+    return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=503)
+
+
+@router.get("/steps")
+def steps_list(session: Optional[str] = None, task: Optional[str] = None, limit: Optional[str] = None,
+               profile: Optional[str] = None) -> JSONResponse:
+    try:
+        own = _steps_own_profile(profile)
+        count = _steps_limit(limit)
+        wanted_session = session.strip() if session and session.strip() else None
+        wanted_task = task.strip() if task and task.strip() else None
+        if (wanted_session is None) == (wanted_task is None):
+            raise ValueError("Give exactly one of session and task.")
+    except memory_review.WrongProfile as exc:
+        return _wrong_profile(exc)
+    except ValueError as exc:  # includes BadProfile
+        return _meta_error(str(exc))
+    try:
+        rows = step_journal.list_steps(session=wanted_session, task=wanted_task, profile=own, limit=count)
+    except (sqlite3.Error, OSError) as exc:
+        return _steps_unavailable(exc)
+    return JSONResponse({"rows": rows})
+
+
+@router.get("/steps/uncertain")
+def steps_uncertain(since: Optional[str] = None, limit: Optional[str] = None, profile: Optional[str] = None) -> JSONResponse:
+    try:
+        own = _steps_own_profile(profile)
+        count = _steps_limit(limit)
+        started = _steps_since(since)
+    except memory_review.WrongProfile as exc:
+        return _wrong_profile(exc)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    try:
+        rows = step_journal.list_uncertain(since=started, profile=own, limit=count)
+    except (sqlite3.Error, OSError) as exc:
+        return _steps_unavailable(exc)
+    return JSONResponse({"rows": rows})
 
 
 # -- memory review (v0.5) ----------------------------------------------------------------------------------------------
