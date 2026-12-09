@@ -16,7 +16,7 @@ Fail-open before the decision, fail-closed after it (§5 table). The cap blocks 
 - after a positive over-limit decision the answer is ALWAYS a block with a message, never ``None``: the card's, the failure message, or a fixed
   fallback when even building the message failed.
 
-The cap's own waits inside ``pre_tool_call`` are the plan-mode read, bounded at 0.25 s (:func:`plan_mode.may_be_on_bounded`: its own read-only
+The cap's own waits inside ``pre_tool_call`` are the plan-mode read, bounded at about 0.25 s (one try past the deadline; measured ≤ 0.32 s under load) (:func:`plan_mode.may_be_on_bounded`: its own read-only
 connection and deadline; a store it cannot read in time is plan mode unknown, so the cap is off for that call), the cached settings read (2 s
 TTL, no busy wait), and the hand-off join, at most :data:`JOIN_SECONDS` (5 s). That is under stock's 30 s hook timeout (a hook that overran would
 fail closed on EVERY tool of the profile and be skipped for 60 s). The hand-off runs in a daemon thread that is joined for at most 5 s; the lock is never held while waiting. A hand-off that finishes late
