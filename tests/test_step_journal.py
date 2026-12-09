@@ -794,8 +794,8 @@ class ThreadTest(JournalCase):
         threads = [threading.Thread(target=work, args=(i,)) for i in range(12)]
         # Thread safety, not contention: the journal is best effort and drops a step it cannot write within BUSY_SECONDS (spec §3), so a
         # loaded machine would lose rows here for the designed reason. A long busy wait keeps every call's own row. The settings read is
-        # read-only with no busy wait either (CD0b), so 12 cold reads make effective() report journal off and the row is skipped without a
-        # WARNING; the same long wait there keeps the switch readable while these threads run.
+        # read-only with no busy wait either (CD0b), so 12 cold reads could report journal off (CD0b; CD0c's retry makes it rare); the same
+        # long wait there keeps the switch readable while these threads run.
         with mock.patch.object(self.journal, "BUSY_SECONDS", 2.0), \
                 mock.patch.object(self.steps, "_READ_TIMEOUT_SECONDS", 2.0):
             for t in threads:

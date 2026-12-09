@@ -89,6 +89,9 @@ class RuntimeTest(unittest.TestCase):
         os.environ.pop("POSITRONICK_PROXY", None)
         os.environ.pop("ANTHROPIC_BASE_URL", None)
         proxy.revert()
+        # liveness probes are module state shared with every test file: a plugin.register() in an earlier case (test_pins, test_catalog_proxy,
+        # ...) leaves a probe that answers alive for good, so release() never reverts and the unload row is never written. Start clean.
+        proxy.set_alive(None)
         proxy._warned.clear()
         self.mods, self.consumer = make_stock()
         sys.modules["fake_agent.run_agent"] = self.consumer
