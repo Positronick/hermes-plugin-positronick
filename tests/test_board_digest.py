@@ -22,6 +22,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -81,6 +82,25 @@ def import_plugin_init():
 def fresh(func, *args, **kwargs):
     """Run in an empty ``contextvars.Context`` so stock's session vars read as never bound and the process env decides."""
     return contextvars.Context().run(lambda: func(*args, **kwargs))
+
+
+class DigestConn:
+    """A connection proxy for the injection test: *on_execute(sql)* runs before each statement, so a second connection can write between
+    two of the digest's reads. Everything else goes to the real connection."""
+
+    def __init__(self, real, on_execute):
+        self._real = real
+        self._on_execute = on_execute
+
+    def execute(self, sql, *params):
+        self._on_execute(sql)
+        return self._real.execute(sql, *params)
+
+    def rollback(self):
+        return self._real.rollback()
+
+    def close(self):
+        return self._real.close()
 
 
 class DigestCase(unittest.TestCase):
@@ -355,6 +375,95 @@ class InjectionTest(DigestCase):
         self.assertIn("[blocked]", text)
         self.assertIn('"needs a decision"', text)
 
+    def test_an_unblock_waits_for_the_gap(self):
+        """CD1b: a card that STOPS waiting is not a new card waiting, so block/unblock turns cost no digest inside the gap."""
+        task = self.add("waiting card", status="blocked", blocked_reason="needs a decision", age=7200)
+        self.context()  # the first digest: the card waits on a human
+        sent = 1
+        for turn in range(20):
+            when = int(self.now) + 30 * (turn + 1)
+            blocking = turn % 2 == 1
+            with closing(self.connect()) as conn:
+                conn.execute("UPDATE tasks SET status = ? WHERE id = ?", ("blocked" if blocking else "running", task))
+                conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, NULL, ?)",
+                             (task, "blocked" if blocking else "unblocked", when))
+                conn.commit()
+            with self.at(when):
+                sent += 1 if self.call() else 0
+        self.assertEqual(sent, 1, "blocking and unblocking the same card is not twenty digests in ten minutes")
+
+    def test_a_comment_on_an_older_waiting_card_waits_for_the_gap(self):
+        """CD1b: a comment that lifts an older waiting card into the shown six changes the hash but not who waits: it keeps the gap."""
+        cards = [self.add(f"waiting {i}", status="blocked", blocked_reason=f"needs a decision {i}", age=7200 + i)
+                 for i in range(10)]
+        self.context()  # the first digest shows the newest six of ten
+        sent = 1
+        for turn in range(20):
+            when = int(self.now) + 30 * (turn + 1)
+            with closing(self.connect()) as conn:
+                conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'commented', NULL, ?)",
+                             (cards[6 + turn % 4], when))
+                conn.commit()
+            with self.at(when):
+                sent += 1 if self.call() else 0
+        self.assertEqual(sent, 1, "a comment on an older waiting card is not a card newly waiting")
+
+    def test_an_event_written_during_the_read_is_shown_later(self):
+        """CD1b: the whole read is one snapshot, so an event committed between the rows and the watermark is not marked seen."""
+        card_a = self.add("card a", status="running", age=60)
+        card_b = self.add("card b", status="running", age=60)
+        with closing(self.connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")  # a writer can commit while the digest holds a read snapshot
+        self.context()  # the first digest
+        when = int(self.now) + self.gap + 1
+        with closing(self.connect()) as conn:
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'completed', NULL, ?)",
+                         (card_a, when))
+            conn.commit()
+        state = {"written": False}
+
+        def on_execute(sql):
+            if state["written"] or "ORDER BY e.created_at DESC" not in sql:
+                return
+            state["written"] = True
+            writer = sqlite3.connect(self.board_path())
+            try:
+                writer.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'completed', NULL, ?)",
+                               (card_b, when))
+                writer.commit()
+            finally:
+                writer.close()
+
+        real_open = self.digest.open_readonly
+
+        def wrapped_open(path):
+            return DigestConn(real_open(path), on_execute)
+
+        with mock.patch.object(self.digest, "open_readonly", wrapped_open):
+            with self.at(when):
+                text = self.context()
+        self.assertTrue(state["written"], "the second event was written while the digest was reading")
+        self.assertNotIn(f"- {card_b} completed", text, "a write during the read is not part of this snapshot")
+        with self.at(when + self.gap + 1):
+            later = self.context()
+        self.assertIn(f"- {card_b} completed", later, "and the next digest lists it instead of marking it seen")
+
+    def test_held_events_show_after_the_gap(self):
+        """CD1b: a held digest remembers nothing, so the events it held are all listed after the gap, with no fresh event needed."""
+        task = self.add("card a", status="running", age=60)
+        self.context()  # the first digest
+        for turn in (30, 60, 90):
+            with closing(self.connect()) as conn:
+                conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'completed', NULL, ?)",
+                             (task, int(self.now) + turn))
+                conn.commit()
+            with self.at(self.now + turn):
+                self.assertIsNone(self.call(), "inside the gap the digest is held")
+        with self.at(self.now + self.gap + 1):
+            text = self.context()  # no new event: only the three held ones
+        self.assertEqual(sum(1 for line in text.splitlines() if " completed · " in line), 3,
+                         "the held events are not marked seen by the digest that held them")
+
     def test_an_event_in_the_same_second_as_the_digest_is_not_lost(self):
         """CD1b: an event whose ``created_at`` falls in the same second as the digest is listed by the next one (ids, not times)."""
         task = self.add("card a", status="running", age=60)
@@ -501,10 +610,40 @@ class FailOpenTest(DigestCase):
         finally:
             holder.close()
         self.assertIsNone(answer)
-        self.assertLess(elapsed, 0.5, "a locked board costs a short wait, never a long one")
+        self.assertLess(elapsed, 0.3, "a locked board costs a short wait, never a long one")
         self.assertEqual(len(logs.records), 1)
         # released again: the next turn works (the failed read was not remembered as "sent")
         self.assertIn("card a", self.context())
+
+    def test_a_lock_released_after_20ms_still_gives_a_digest(self):
+        """CD1b: the retry and its sleep buy the digest when a writer lets go in time. A retry with no sleep, or none at all, loses it."""
+        self.add("card a", status="ready")
+        path = self.board_path()
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")  # a rollback journal blocks a reader for as long as the writer holds it
+        holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        released = threading.Event()
+
+        def let_go():
+            time.sleep(0.02)
+            holder.execute("ROLLBACK")
+            released.set()
+
+        started = time.monotonic()
+        try:
+            holder.execute("BEGIN EXCLUSIVE")
+            thread = threading.Thread(target=let_go, daemon=True)
+            thread.start()
+            with mock.patch.object(self.digest, "RETRY_SECONDS", 0.3):  # a retry window wide enough that a slow thread cannot outrun it
+                answer = self.call()
+            elapsed = time.monotonic() - started
+            thread.join()
+        finally:
+            holder.close()
+        self.assertTrue(released.is_set())
+        self.assertIsNotNone(answer, "a writer that lets go within the retry window still gets its digest")
+        self.assertGreaterEqual(elapsed, 0.2, "the one retry waits before it tries again")
+        self.assertIn("card a", answer["context"])
 
     def test_one_warning_per_process_not_per_turn(self):
         self.add("card a", status="ready")
