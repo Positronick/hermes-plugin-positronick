@@ -26,6 +26,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -53,6 +54,7 @@ _PROFILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 CACHE_TTL_SECONDS = 2.0
 _READ_TIMEOUT_SECONDS = 0.0  # no busy wait: a store another process holds exclusively must not stall a tool call (CD0b)
+_READ_RETRY_SECONDS = 0.005  # one short retry: a burst of parallel cold readers can trip a transient lock (CD0c)
 
 
 def _load_ticket_meta():
@@ -271,6 +273,7 @@ def list_settings() -> Dict[str, Any]:
 # seconds, which is the documented behaviour.
 _clock = time.monotonic
 _cache: Dict[Tuple[str, ...], Tuple[float, Optional[Dict[str, Optional[Dict[str, Any]]]], Optional[str]]] = {}
+_refill_lock = threading.Lock()  # single flight: one thread refills a cold/expired cache, the rest wait for its result (CD0c)
 
 
 def reset_cache() -> None:
@@ -283,8 +286,21 @@ def _read_rows(scopes: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
 
     No database file yet means nothing was ever stored (every row None). A database without the table (a v5 database that no v6
     process has migrated yet) raises: the caller treats that as "cannot read", i.e. all three features OFF. A store another process
-    holds locked raises at once: this read runs inside every tool call of every bot, so it must not wait (CD0b).
+    holds locked raises at once: this read runs inside every tool call of every bot, so it must not wait (CD0b). A burst of parallel
+    cold readers can still trip a TRANSIENT "database is locked"/"busy"; that one case sleeps :data:`_READ_RETRY_SECONDS` and reads
+    once more, with the timeout still 0 (CD0c). A second failure raises as before, so it reads as OFF.
     """
+    try:
+        return _read_rows_once(scopes)
+    except sqlite3.OperationalError as exc:
+        text = str(exc).lower()
+        if "locked" not in text and "busy" not in text:
+            raise
+        time.sleep(_READ_RETRY_SECONDS)
+        return _read_rows_once(scopes)
+
+
+def _read_rows_once(scopes: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
     path = db_path()
     if not path.exists():
         return {scope: None for scope in scopes}
@@ -300,13 +316,22 @@ def _read_rows(scopes: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
 
 
 def _cached_rows(scopes: Tuple[str, ...], stamp: float) -> Dict[str, Optional[Dict[str, Any]]]:
+    """The cached rows of *scopes*, read once when the cache is cold or expired instead of once per caller (single flight, CD0c).
+
+    Twelve tool calls arriving at once used to read the same cold key twelve times and collide ("database is locked"), and every
+    loser answered all three switches OFF. Now the first caller reads under :data:`_refill_lock` and the others wait for that one
+    read and use its result; the lock covers one read plus its one short retry, never a retry loop.
+    """
     entry = _cache.get(scopes)
     if entry is None or stamp - entry[0] >= CACHE_TTL_SECONDS:
-        try:
-            entry = (stamp, _read_rows(list(scopes)), None)
-        except Exception as exc:  # noqa: BLE001 - cached too: a locked database must not stall every hook call
-            entry = (stamp, None, _short_error(exc))
-        _cache[scopes] = entry
+        with _refill_lock:
+            entry = _cache.get(scopes)  # another thread may have refilled while this one waited
+            if entry is None or stamp - entry[0] >= CACHE_TTL_SECONDS:
+                try:
+                    entry = (stamp, _read_rows(list(scopes)), None)
+                except Exception as exc:  # noqa: BLE001 - cached too: a locked database must not stall every hook call
+                    entry = (stamp, None, _short_error(exc))
+                _cache[scopes] = entry
     if entry[1] is None:
         raise RuntimeError(entry[2])
     return entry[1]

@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing
@@ -356,6 +357,50 @@ class FailSafeTest(TempHome):
         self.assert_all_off(result)
         self.assertLess(elapsed, 0.05, f"held the hot path {elapsed * 1000:.0f} ms on a locked store")
 
+    def test_a_waiting_caller_under_an_exclusive_lock_returns_off_within_50ms(self):
+        """CD0c: a caller waiting behind another's refill does not read again, and returns promptly too."""
+        self.steps.put_settings("global", {"digest": True, "journal": True, "cap": True})
+        holder = sqlite3.connect(self.meta.db_path(), timeout=5.0)
+        original = self.steps._read_rows_once
+        calls = []
+        calls_lock = threading.Lock()
+
+        def counting(scopes):
+            with calls_lock:
+                calls.append(list(scopes))
+            return original(scopes)
+
+        threads = []
+        try:
+            holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+            holder.execute("UPDATE step_settings SET updated_at = updated_at + 1 WHERE scope = 'global'")
+            holder.commit()
+            self.steps.reset_cache()
+            self.steps._read_rows_once = counting
+            results = [None, None]
+            elapsed = [0.0, 0.0]
+            barrier = threading.Barrier(2)
+
+            def call(index):
+                barrier.wait()
+                started = time.monotonic()
+                results[index] = self.steps.effective("x")
+                elapsed[index] = time.monotonic() - started
+
+            threads = [threading.Thread(target=call, args=(index,), daemon=True) for index in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            self.steps._read_rows_once = original
+            holder.close()
+        for result in results:
+            self.assert_all_off(result)
+        self.assertEqual(len(calls), 2, f"{len(calls)} read attempts by two callers; a locked store wants exactly 2 "
+                                        "(one read plus its one retry, no second read by the waiter)")
+        self.assertLess(max(elapsed), 0.05, f"a caller waited {max(elapsed) * 1000:.0f} ms on a locked store")
+
     def test_a_v5_database_without_the_table_reads_all_off_and_a_read_does_not_migrate_it(self):
         self.meta.init_db()
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
@@ -398,6 +443,112 @@ class FailSafeTest(TempHome):
             self.assert_all_off(self.steps.effective("scout"), error_contains="RuntimeError")
         finally:
             self.steps._read_rows = original
+
+
+class ParallelColdReadTest(TempHome):
+    """CD0c: parallel tool calls on a cold cache must all see the stored setting, and must read it once."""
+
+    THREADS = 12
+    ROUNDS = 60
+
+    def burst(self):
+        """One round: reset the cache, then THREADS threads call effective() at the same instant."""
+        self.steps.reset_cache()
+        barrier = threading.Barrier(self.THREADS)
+        results = [None] * self.THREADS
+
+        def call(index):
+            barrier.wait()
+            results[index] = self.steps.effective("scout")
+
+        threads = [threading.Thread(target=call, args=(index,), daemon=True) for index in range(self.THREADS)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return results
+
+    def test_twelve_parallel_cold_reads_all_see_the_stored_setting(self):
+        """A burst of tool calls on a cold cache used to hit \"database is locked\" and answer journal off."""
+        self.steps.put_settings("bot:scout", {"journal": True})
+        results = []
+        for _ in range(self.ROUNDS):
+            results.extend(self.burst())
+        self.assertEqual(len(results), self.ROUNDS * self.THREADS)
+        missed = [result for result in results if result is None or result.get("journal") is not True]
+        self.assertFalse(
+            missed,
+            f"{len(missed)} of {len(results)} parallel cold reads answered journal off; first: {missed[0] if missed else None}",
+        )
+
+    def test_a_cold_cache_is_read_once_by_parallel_callers(self):
+        """Single flight: the first caller refills the cache, the others wait for that read and use its result."""
+        self.steps.put_settings("global", {"journal": True})
+        original = self.steps._read_rows
+        calls = []
+        calls_lock = threading.Lock()
+
+        def counting(scopes):
+            with calls_lock:
+                calls.append(list(scopes))
+            time.sleep(0.01)  # widen the window: without single flight every caller gets inside a read
+            return original(scopes)
+
+        self.steps._read_rows = counting
+        try:
+            results = self.burst()
+        finally:
+            self.steps._read_rows = original
+        self.assertEqual(len(calls), 1, f"the cold cache was read {len(calls)} times by {self.THREADS} callers")
+        self.assertTrue(all(result is not None and result["journal"] is True for result in results))
+
+
+class ReadRetryTest(TempHome):
+    """CD0c: one transient lock is retried once and reads the setting; any other read error is not retried."""
+
+    def test_a_transient_lock_is_retried_once_and_reads_the_setting(self):
+        """A burst of cold readers in another process can trip "database is locked" once; that read must not answer off."""
+        self.steps.put_settings("bot:scout", {"journal": True})
+        self.steps.reset_cache()
+        original = self.steps._read_rows_once
+        calls = []
+
+        def locked_once(scopes):
+            calls.append(list(scopes))
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return original(scopes)
+
+        self.steps._read_rows_once = locked_once
+        try:
+            result = self.steps.effective("scout")
+        finally:
+            self.steps._read_rows_once = original
+        self.assertIs(result["journal"], True, f"a transient lock answered off instead of retrying: {result}")
+        self.assertNotIn("error", result)
+        self.assertEqual(len(calls), 2, f"_read_rows_once ran {len(calls)} times; one transient lock wants exactly 2 (one retry)")
+
+    def test_an_error_that_is_not_a_lock_is_not_retried(self):
+        """Only "locked"/"busy" is transient: a missing table is a real failure, so read once and answer all off."""
+        self.steps.put_settings("global", {"digest": True, "journal": True, "cap": True})
+        self.steps.reset_cache()
+        original = self.steps._read_rows_once
+        calls = []
+
+        def no_table(scopes):
+            calls.append(list(scopes))
+            raise sqlite3.OperationalError("no such table: step_settings")
+
+        self.steps._read_rows_once = no_table
+        try:
+            result = self.steps.effective("scout")
+        finally:
+            self.steps._read_rows_once = original
+        self.assertIs(result["digest"], False)
+        self.assertIs(result["journal"], False)
+        self.assertIs(result["cap"], False)
+        self.assertIn("no such table", result.get("error") or "")
+        self.assertEqual(len(calls), 1, f"_read_rows_once ran {len(calls)} times; a non-lock error must not be retried")
 
 
 class MigrationTest(TempHome):
