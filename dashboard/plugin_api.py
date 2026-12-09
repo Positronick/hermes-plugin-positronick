@@ -21,6 +21,8 @@ Routes:
   /steps-settings/global  -> PUT the global settings (declared before the bot routes)
   /steps-settings/effective -> GET the settings one bot would use (?bot=), with their source
   /steps-settings/bot/{name} -> PUT one bot's override, DELETE it to inherit global
+  /steps                  -> GET journal rows of one session or one kanban task, newest first, each with `uncertain` (?session=|task=&limit=; Conduit CD3)
+  /steps/uncertain        -> GET uncertain rows across sessions (?since=<epoch>&limit=); both routes: 400 wrong_profile, 503 when the store cannot be read
   /memory-review/sweep    -> POST decide the staged memory changes of the profile this route runs for, at most 10, and stop calling
                              the judge after 25 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
   /memory-review/log      -> GET what the sweep decided for that profile since a time (?profile=&since=<epoch s>), without the payloads
