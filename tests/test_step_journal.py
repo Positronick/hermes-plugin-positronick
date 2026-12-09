@@ -200,7 +200,7 @@ class LocationAndSchemaTest(JournalCase):
         self.journal.init_db()
         self.assertEqual(len(self.rows()), 1)
 
-    def test_every_connection_has_200ms_busy_timeout_wal_and_normal_sync(self):
+    def test_every_connection_has_20ms_busy_timeout_wal_and_normal_sync(self):
         self.steps.effective(self.steps.profile_name())  # warm the settings cache: its own read-only connection (0.25 s) is not the journal's
         seen = []
         real_connect = sqlite3.connect
@@ -214,7 +214,7 @@ class LocationAndSchemaTest(JournalCase):
             self.post()
             conn = self.journal._connect()
         try:
-            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 200)
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 20)
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
         finally:
@@ -222,7 +222,7 @@ class LocationAndSchemaTest(JournalCase):
         self.assertEqual(len(seen), 3, seen)  # pre, post and the direct call: one connection each
         for target, kwargs in seen:
             self.assertIn("steps.db", target)
-            self.assertEqual(kwargs.get("timeout"), 0.2, (target, kwargs))
+            self.assertEqual(kwargs.get("timeout"), 0.02, (target, kwargs))
 
     def test_hot_path_never_creates_the_file(self):
         self.journal.steps_db_path().unlink()
@@ -270,10 +270,25 @@ class PairingTest(JournalCase):
         self.post(call="", tool="terminal")
         self.assertEqual(sorted(r["id"] for r in self.rows() if r["ended_at"] is not None), [1, 2])
 
-    def test_unknown_tool_call_id_falls_back_to_the_oldest_open_row_of_the_same_session_and_tool(self):
-        self.pre(call="c1")
-        self.post(call="other-id")
+    def test_a_post_whose_id_matches_no_open_row_closes_nothing(self):
+        """QA's probe2: pre c2 (still running), then a post for c1 whose row was never written. c2 must stay open: a wrong "ended" on a
+        running write would hide a half-done step from the reader of the journal."""
+        self.pre(call="c2")
+        self.post(call="c1")
+        row = self.rows()[0]
+        self.assertEqual(row["tool_call_id"], "c2")
+        self.assertIsNone(row["ended_at"])
+        self.assertIsNone(row["outcome"])
+        self.post(call="c2", status="ok")
         self.assertIsNotNone(self.rows()[0]["ended_at"])
+
+    def test_a_post_with_an_unknown_id_does_not_take_an_idless_unjournaled_step(self):
+        with mock.patch.object(self.journal, "_write_row", side_effect=sqlite3.OperationalError("disk I/O error")):
+            self.pre(call="")
+        self.assertEqual(len(self.journal.unjournaled), 1)
+        self.post(call="other-id")
+        self.assertEqual(len(self.journal.unjournaled), 1)
+        self.assertEqual(self.rows(), [])
 
     def test_post_without_a_row_writes_nothing(self):
         self.post(call="never-seen")
@@ -399,13 +414,38 @@ class RedactionTest(JournalCase):
         self.assertEqual(len(stored), 200)
 
     def test_a_secret_after_the_cut_is_redacted_before_the_cut_not_after(self):
-        """Redaction runs over the whole JSON first: a key that straddles character 200 must not survive as a 200-character prefix."""
-        args = {"pad": "p" * 170, "key": FAKE_KEY}
-        self.pre(args=args)
+        """Redaction runs before the cut. A ``password`` value that starts before character 200 and ends after it has no closing quote
+        in a cut-first text, so stock's pair pattern misses it (a cut sk-ant prefix is masked either way: it pinned nothing).
+        About 160 characters of padding put the value across character 200; the pad widths 150-199 cover every offset. The value is
+        short on purpose: stock keeps six characters of a long token (``Zq9kLm...k4mW``), a short one becomes ``***``."""
+        for pad in range(150, 200):
+            with self.subTest(pad=pad):
+                self.journal.reset()
+                self.pre(call=f"c{pad}", args={"pad": "p" * pad, "password": "Zq9kLmX7pRt2"})
+        rows = self.rows()
+        self.assertEqual(len(rows), 50)
+        for row in rows:
+            stored = row["args"]
+            self.assertLessEqual(len(stored), 200)
+            # no prefix of the value longer than 3 characters is stored
+            self.assertNotIn("Zq9", stored, stored)
+
+    def test_a_yaml_password_on_line_two_is_redacted(self):
+        """json.dumps makes a newline the two characters backslash-n; stock's ``^password: x`` pass needs a real line start."""
+        content = "db:\n  password: Zx81kq0pLmN3vB7c\n  api_secret: Qw9eR7tYuI5oP3aS\n"
+        self.pre(args={"path": "config.yaml", "content": content})
         stored = self.rows()[0]["args"]
-        self.assertLessEqual(len(stored), 200)
-        self.assertNotIn("sk-ant-api03", stored)
-        self.assertNotIn("secretMIDDLE", stored)
+        self.assertIsNotNone(stored)
+        self.assertNotIn("Zx81kq0pLmN3vB7c", stored)
+        self.assertNotIn("Qw9eR7tYuI5oP3aS", stored)
+
+    def test_a_partial_private_key_with_no_end_line_is_redacted(self):
+        body = "MHcCAQEEIKmN3pQ7rS9tU1vW5xY8zA2bC4dE6fG0hJ"
+        self.pre(args={"command": f"printf '-----BEGIN EC PRIVATE KEY-----\n{body}\n' > part1"})
+        stored = self.rows()[0]["args"]
+        self.assertIsNotNone(stored)
+        self.assertNotIn(body, stored)
+        self.assertNotIn(body[:20], stored)
 
     def test_redactor_import_failure_stores_null_args(self):
         with mock.patch.dict(sys.modules, {"agent.redact": None}):  # `from agent.redact import ...` raises ImportError
@@ -430,7 +470,22 @@ class RedactionTest(JournalCase):
             return text
         with mock.patch.dict(sys.modules, {"agent.redact": types.SimpleNamespace(redact_sensitive_text=spy)}):
             self.pre(args={"a": 1})
-        self.assertEqual(calls, [{"force": True}])
+        self.assertTrue(calls)
+        self.assertTrue(all(call == {"force": True} for call in calls), calls)  # the leaf passes and the whole-text pass, all forced
+
+    def test_a_leaf_the_redactor_raises_on_stores_null_args_for_that_row_only(self):
+        from agent.redact import redact_sensitive_text as real
+
+        def picky(text, **kwargs):
+            if "BOOM" in text:
+                raise RuntimeError("redactor choked")
+            return real(text, **kwargs)
+        with mock.patch.dict(sys.modules, {"agent.redact": types.SimpleNamespace(redact_sensitive_text=picky)}):
+            self.pre(call="c1", args={"a": "fine", "b": ["x", {"deep": "BOOM"}]})
+            self.pre(call="c2", args={"a": "fine"})
+        rows = {r["tool_call_id"]: r for r in self.rows()}
+        self.assertIsNone(rows["c1"]["args"])
+        self.assertIsNotNone(rows["c2"]["args"])
 
     def test_unserialisable_args_do_not_lose_the_row(self):
         self.pre(args={"obj": object()})

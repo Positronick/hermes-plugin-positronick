@@ -6,18 +6,19 @@ for a tool that is not read-only, is how a later card (CD3) can tell that a run 
 Rules this module keeps (spec ``design/conduit/spec.md`` §3 and Daneel's rulings on card t_9f53ae43):
 - **It never blocks or slows a tool.** On stock Hermes a ``pre_tool_call`` callback that raises or overruns blocks the tool on every
   profile (``plugins_dispatch.py`` fail-closed), so :func:`on_pre_tool_call` has one outer ``try`` and ALWAYS returns ``None``. Its only
-  waits are the cached settings read and the 0.2 s sqlite busy wait on its own connection.
+  waits are the cached settings read and the 0.02 s sqlite busy wait on its own connection (measured
+  worst case about 0.08 s per write, 77 ms in QA's run, against a file another process holds).
 - **It does nothing when the ``journal`` setting is off** (the default): no connection, no file, no row. The setting is read through the
   live ``positronick_step_settings`` module (a module bound at import goes stale after a helper reload). An unreadable settings store is
   "off" (``step_settings.effective`` answers all three switches ``False``).
-- **A step it cannot write is not lost at once.** A failed insert (busy past 0.2 s, table missing, disk full, anything) puts the step in the
+- **A step it cannot write is not lost at once.** A failed insert (busy past 0.02 s, table missing, disk full, anything) puts the step in the
   in-memory :data:`unjournaled` dict (at most :data:`UNJOURNALED_MAX`, oldest dropped first). :func:`on_post_tool_call` then tries to write
   the whole row with ``late=1``; if that fails too the step is logged at WARNING and dropped.
 - **What lands in ``args``**: the arguments as JSON, redacted with stock ``agent.redact.redact_sensitive_text(text, force=True)`` and cut to
   :data:`ARGS_MAX` characters. If the redactor cannot be imported or raises, or the JSON is longer than :data:`REDACT_INPUT_MAX` (the whole
   text must be redacted before it is cut, and a redaction pass over a megabyte would slow the tool), ``args`` is NULL. Tool output is never stored.
 - One connection per call (not per thread: stock runs every ``pre_tool_call`` callback on a fresh daemon thread, so a thread-local
-  connection would never be reused), always with ``timeout=0.2``, ``PRAGMA busy_timeout=200``, WAL and ``synchronous=NORMAL``. The hot path
+  connection would never be reused), always with ``timeout=0.02``, ``PRAGMA busy_timeout=20``, WAL and ``synchronous=NORMAL``. The hot path
   opens the file ``mode=rw``: a missing ``steps.db`` is never created from a hook, only by :func:`init_db` (called in ``register()``).
 
 Pure stdlib at module load; ``agent.redact`` is imported inside the hook.
@@ -44,7 +45,7 @@ REDACT_INPUT_MAX = 50_000
 UNJOURNALED_MAX = 1000
 PRUNE_MAX_AGE_SECONDS = 7 * 24 * 3600
 PRUNE_MAX_ROWS = 50_000
-BUSY_SECONDS = 0.2
+BUSY_SECONDS = 0.02  # QA measured 8 writers x 300 inserts: 0 s lost 1023/2400, 0.02 s lost 3/2400 (worst wait 77 ms), 0.2 s lost none but a held lock cost 0.4-0.55 s
 OUTCOME_MAX = 32
 
 _SCHEMA = """
@@ -165,15 +166,32 @@ def is_read_only(tool: Any) -> bool:
         return False
 
 
+def _redact_leaves(value: Any, redact: Any) -> Any:
+    """``value`` (plain JSON types) with every string leaf and dict key redacted on its own, so a newline is still a newline."""
+    if isinstance(value, str):
+        return redact(value, force=True)
+    if isinstance(value, list):
+        return [_redact_leaves(item, redact) for item in value]
+    if isinstance(value, dict):
+        return {redact(str(key), force=True): _redact_leaves(item, redact) for key, item in value.items()}
+    return value
+
+
 def _redacted_args(args: Any) -> Optional[str]:
-    """The arguments as redacted JSON cut to ARGS_MAX characters, or None when they cannot be made safe to keep."""
+    """The arguments as redacted JSON cut to ARGS_MAX characters, or None when they cannot be made safe to keep.
+
+    Two passes, both before the cut. First every string leaf alone: ``json.dumps`` turns a newline into the two characters ``\\n``,
+    and stock's line-anchored passes (``password: x`` on line 2 of a YAML file, a partial PEM key) only fire on a real newline.
+    Then the whole JSON text, which still sees ``"password": "x"`` pairs that a lone leaf cannot.
+    """
     try:
         text = json.dumps(args if args is not None else {}, ensure_ascii=False, default=str, sort_keys=True)
         if len(text) > REDACT_INPUT_MAX:
             return None
         from agent.redact import redact_sensitive_text  # stock's redactor; no import, no args
 
-        cleaned = redact_sensitive_text(text, force=True)
+        leaves = _redact_leaves(json.loads(text), redact_sensitive_text)
+        cleaned = redact_sensitive_text(json.dumps(leaves, ensure_ascii=False, sort_keys=True), force=True)
         return cleaned[:ARGS_MAX] if isinstance(cleaned, str) else None
     except Exception:  # noqa: BLE001 - a redactor that cannot run stores nothing rather than the raw text
         return None
@@ -217,10 +235,10 @@ def _remember(row: Dict[str, Any]) -> None:
 
 
 def _take(session_id: str, tool_call_id: str, tool: str) -> Optional[Dict[str, Any]]:
-    """Remove and return the unwritten step this post-call belongs to: by tool_call_id, else the oldest of the same session and tool."""
+    """Remove and return the unwritten step this post-call belongs to: by tool_call_id; only a post with NO id takes the oldest id-less step of the same session and tool."""
     with _lock:
-        if tool_call_id and tool_call_id in unjournaled:
-            return unjournaled.pop(tool_call_id)
+        if tool_call_id:  # an id that matches nothing closes nothing: the fallback below is for calls that have no id
+            return unjournaled.pop(tool_call_id, None)
         for key, row in unjournaled.items():
             if row["session_id"] == session_id and row["tool"] == tool and not row["tool_call_id"]:
                 return unjournaled.pop(key)
@@ -295,16 +313,15 @@ def _outcome(status: Any) -> Optional[str]:
 
 
 def _close_open_row(conn: sqlite3.Connection, session_id: str, tool_call_id: str, tool: str, ended: float, outcome: Optional[str]) -> int:
-    """Close the open row with this tool_call_id; else the oldest open row of the same session, tool and process."""
+    """Close the open row with this tool_call_id; only when the post has no id, the oldest open row of the same session, tool and process."""
     with conn:
         if tool_call_id:
             cursor = conn.execute(
                 "UPDATE steps SET ended_at = ?, outcome = ? WHERE id = (SELECT id FROM steps "
                 "WHERE tool_call_id = ? AND ended_at IS NULL ORDER BY id LIMIT 1)",
                 (ended, outcome, tool_call_id))
-            if cursor.rowcount:
-                return cursor.rowcount
-        # The same process only: an open row left by a process that died is the very signal CD3 reads, not ours to close.
+            return cursor.rowcount  # an id that matches no open row closes nothing: another call that is still running must stay open
+        # No id at all: the oldest open row of the same session, tool and process. The same process only: an open row left by a process that died is the very signal CD3 reads, not ours to close.
         cursor = conn.execute(
             "UPDATE steps SET ended_at = ?, outcome = ? WHERE id = (SELECT id FROM steps "
             "WHERE session_id = ? AND tool = ? AND pid = ? AND ended_at IS NULL ORDER BY id LIMIT 1)",
