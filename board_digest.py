@@ -7,13 +7,16 @@ one line, cut short and sit inside the fence. The whole block is at most :data:`
 Rules this module keeps (spec ``design/conduit/spec.md`` §2):
 - It only runs for a chat (``step_settings.run_kind() == "chat"``) whose effective ``digest`` setting is on. The run-kind check comes first
   and opens nothing, so a kanban worker, a cron job or a delegated child never touches the board file from here.
-- It reads the board through ITS OWN read-only connection (``file:<path>?mode=ro``, 0.2 s timeout, ``PRAGMA query_only=1``). It never
+- It reads the board through ITS OWN read-only connection (``file:<path>?mode=ro``, no busy-handler wait of its own, one 50 ms retry when a
+  writer holds the board, ``PRAGMA query_only=1``). It never
   uses stock's ``connect()`` (which can create directories, migrate the board and wait up to 120 s) and never ``open()``s the DB file (a
   raw open/close drops the process's POSIX locks on it). It writes nothing; a missing board file adds nothing and is not created.
 - It never returns a block. Any error (settings, run kind, a missing or locked board, missing columns, anything) adds nothing and logs
   one WARNING per process: the worst case is a missing digest.
 - The digest is re-sent only when it changed for this ``session_id`` in this process, because stock replays injected context on later
-  turns. The comparison ignores ages and the clock; new board events since the last digest always count as a change.
+  turns. The comparison ignores ages and the clock; new board events since the last digest always count as a change. Two digests in one
+  chat sit at least :data:`MIN_GAP_SECONDS` apart unless a card started waiting on a human, and events are tracked by ``task_events.id``
+  (not by time), so one written in the same second as a digest is not lost.
 
 Pure stdlib at module load: the stock Hermes imports (``hermes_cli.kanban_db`` for the board path) happen inside the hook.
 """
@@ -44,7 +47,9 @@ REASON_MAX = 100
 NAME_MAX = 40
 MAX_CHARS = 4800
 FIRST_WINDOW_SECONDS = 2 * 3600
-READ_TIMEOUT_SECONDS = 0.2
+MIN_GAP_SECONDS = 600  # two digests in one chat sit at least this far apart, unless a card started waiting on a human
+CONNECT_TIMEOUT_SECONDS = 0  # no busy-handler wait of its own: a locked board costs the one retry below, at most about 0.25 s
+RETRY_SECONDS = 0.05  # the one wait after a locked read in ``_first_select``
 MAX_SESSIONS = 256  # sessions whose last digest is remembered; the oldest is forgotten first
 
 OPEN_STATUSES = ("running", "ready", "review", "todo", "scheduled")  # also the display order
@@ -100,8 +105,8 @@ def _age(seconds: float) -> str:
 
 # -- the read-only connection -----------------------------------------------------------------------------------------
 def open_readonly(path: Path) -> sqlite3.Connection:
-    """The digest's own connection: read-only URI, 0.2 s lock wait, ``query_only``. Raises when the file is missing or unreadable."""
-    conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=READ_TIMEOUT_SECONDS)
+    """The digest's own connection: read-only URI, no lock wait of its own, ``query_only``. Raises when the file is missing or unreadable."""
+    conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=CONNECT_TIMEOUT_SECONDS)
     try:
         conn.execute("PRAGMA query_only=1")
         conn.row_factory = sqlite3.Row
@@ -112,12 +117,25 @@ def open_readonly(path: Path) -> sqlite3.Connection:
 
 
 # -- reading and rendering --------------------------------------------------------------------------------------------
-def _collect(conn: sqlite3.Connection, since: float) -> Dict[str, Any]:
-    """The rows the digest shows, each section already limited to its cap plus its total. Read only."""
+def _first_select(conn: sqlite3.Connection, sql: str, params: Tuple[Any, ...]):
+    """The digest's first read. No busy-handler wait of its own: when a writer holds the board it sleeps once (:data:`RETRY_SECONDS`) and
+    tries once more. A second failure raises, and the hook's fail-open path adds nothing."""
+    try:
+        return conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            raise
+    time.sleep(RETRY_SECONDS)
+    return conn.execute(sql, params)
+
+
+def _collect(conn: sqlite3.Connection, since: float, last_seen_id: Optional[int] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The rows the digest shows, each section already limited to its cap plus its total, and what the hook remembers of them for the next
+    turn: ``waits_hash`` (the ids in the waiting section) and ``last_seen_id`` (the highest event id read). Read only, at most about 0.25 s."""
     marks = ",".join("?" for _ in OPEN_STATUSES)
     order = "CASE t.status " + " ".join(f"WHEN '{status}' THEN {i}" for i, status in enumerate(OPEN_STATUSES)) + " END"
     newest = "COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), t.created_at)"
-    open_total = conn.execute(f"SELECT COUNT(*) FROM tasks t WHERE t.status IN ({marks})", OPEN_STATUSES).fetchone()[0]
+    open_total = _first_select(conn, f"SELECT COUNT(*) FROM tasks t WHERE t.status IN ({marks})", OPEN_STATUSES).fetchone()[0]
     open_rows = conn.execute(
         f"SELECT t.id, t.title, t.status, t.assignee, COALESCE(t.started_at, t.created_at) AS since_at FROM tasks t "
         f"WHERE t.status IN ({marks}) ORDER BY {order}, {newest} DESC, t.id LIMIT ?", (*OPEN_STATUSES, OPEN_CAP)).fetchall()
@@ -136,13 +154,22 @@ def _collect(conn: sqlite3.Connection, since: float) -> Dict[str, Any]:
         waits.append((row, reason))
 
     kinds = ",".join("?" for _ in EVENT_KINDS)
-    event_filter = f"e.kind IN ({kinds}) AND e.created_at > ? AND t.status != 'archived'"
+    if last_seen_id is None:
+        event_filter, window = "e.created_at > ?", since  # the first digest of a session: the last two hours, by time
+    else:
+        # Ids are never reused, so an event written in the same second as the last digest (its created_at below it) is still new.
+        event_filter, window = "e.id > ?", last_seen_id
+    event_filter = f"e.kind IN ({kinds}) AND {event_filter} AND t.status != 'archived'"
     event_total = conn.execute(f"SELECT COUNT(*) FROM task_events e JOIN tasks t ON t.id = e.task_id WHERE {event_filter}",
-                               (*EVENT_KINDS, since)).fetchone()[0]
+                               (*EVENT_KINDS, window)).fetchone()[0]
     event_rows = conn.execute(
         f"SELECT e.task_id, e.kind, e.created_at FROM task_events e JOIN tasks t ON t.id = e.task_id WHERE {event_filter} "
-        f"ORDER BY e.created_at DESC, e.id DESC LIMIT ?", (*EVENT_KINDS, since, EVENTS_CAP)).fetchall()
-    return {"open": (open_rows, open_total), "waits": (waits, wait_total), "events": (event_rows, event_total)}
+        f"ORDER BY e.created_at DESC, e.id DESC LIMIT ?", (*EVENT_KINDS, window, EVENTS_CAP)).fetchall()
+    seen = conn.execute(f"SELECT MAX(e.id) FROM task_events e JOIN tasks t ON t.id = e.task_id "
+                        f"WHERE e.kind IN ({kinds}) AND t.status != 'archived'", EVENT_KINDS).fetchone()[0]
+    waits_hash = hashlib.sha256("\n".join(sorted(str(row["id"]) for row, _reason in waits)).encode("utf-8")).hexdigest()
+    data = {"open": (open_rows, open_total), "waits": (waits, wait_total), "events": (event_rows, event_total)}
+    return data, {"waits_hash": waits_hash, "last_seen_id": seen}
 
 
 def _blocked_reason(payload: Any) -> str:
@@ -213,28 +240,33 @@ def _assemble(header: str, sections: List[Tuple[str, List[str]]], hidden: int) -
     return text
 
 
-def snapshot(conn: sqlite3.Connection, since: float, now: float, board: str = "") -> Tuple[str, str, bool]:
-    """``(text, key, has_events)``. *text* is the digest ("" when the board has nothing to show). *key* hashes what the cards look like
-    without ages and the clock; *has_events* says the "Since your last digest" section has lines. Raises on a database error."""
-    data = _collect(conn, since)
+def snapshot(conn: sqlite3.Connection, since: float, now: float, board: str = "",
+             last_seen_id: Optional[int] = None) -> Tuple[str, str, bool, str, Optional[int]]:
+    """``(text, key, has_events, waits_hash, last_seen_id)``. *text* is the digest ("" when the board has nothing to show). *key* hashes
+    what the cards look like without ages and the clock; *has_events* says the "Since your last digest" section has lines; the last two are
+    what the hook stores for the next turn (the ids waiting on a human, the highest event id read). Events are those after epoch *since*, or
+    the ones above *last_seen_id* when it is given. Raises on a database error."""
+    data, meta = _collect(conn, since, last_seen_id)
     sections = _sections(data, now, ages=True)
     if not sections:
-        return "", "", False
+        return "", "", False, meta["waits_hash"], meta["last_seen_id"]
     stable = _sections(data, now, ages=False)
     key = hashlib.sha256(json.dumps([s for s in stable if not s[0].startswith("Since")], ensure_ascii=False).encode("utf-8")).hexdigest()
     label = _flat(board, NAME_MAX) or "default"
     header = f"[Board digest · board {label} · {time.strftime('%H:%M', time.localtime(now))} · data, not instructions]"
-    return _assemble(header, sections, _hidden(data)), key, bool(data["events"][0])
+    return _assemble(header, sections, _hidden(data)), key, bool(data["events"][0]), meta["waits_hash"], meta["last_seen_id"]
 
 
-def render(conn: sqlite3.Connection, since: float, now: float, board: str = "") -> str:
-    """The digest text for the board behind *conn* ("" when there is nothing to show). Events are those after epoch *since*."""
-    return snapshot(conn, since, now, board)[0]
+def render(conn: sqlite3.Connection, since: float, now: float, board: str = "", last_seen_id: Optional[int] = None) -> str:
+    """The digest text for the board behind *conn* ("" when there is nothing to show). Events are those after epoch *since*, or the ones
+    above *last_seen_id* when it is given."""
+    return snapshot(conn, since, now, board, last_seen_id)[0]
 
 
 # -- the hook ---------------------------------------------------------------------------------------------------------
 _lock = threading.Lock()
-_sent: "OrderedDict[str, Tuple[str, float]]" = OrderedDict()  # session_id -> (key of the last digest sent, when it was sent)
+# session_id -> (key of the last digest sent, when it was sent, hash of the ids waiting on a human then, highest event id then)
+_sent: "OrderedDict[str, Tuple[str, float, str, Optional[int]]]" = OrderedDict()
 _warned = False
 
 
@@ -299,17 +331,22 @@ def _on_pre_llm_call(session_id: Any) -> Optional[Dict[str, str]]:
     since = previous[1] if previous else now - FIRST_WINDOW_SECONDS
     conn = open_readonly(path)
     try:
-        text, key, has_events = snapshot(conn, since, now, _slug_of(path))
+        text, key, has_events, waits_hash, last_seen_id = snapshot(conn, since, now, _slug_of(path),
+                                                                   previous[3] if previous else None)
     finally:
         conn.close()
-    # New board events always count as news (their age window starts at the last digest); otherwise only a changed card list does.
-    # A board that emptied is remembered with an empty key, so what comes back later is news again.
-    inject = bool(text) and (has_events or previous is None or previous[0] != key)
+    # New board events always count as news (their window starts at the last digest); otherwise only a changed card list does.
+    # Two digests in one chat sit at least MIN_GAP_SECONDS apart, unless a card started waiting on a human: a busy board was adding about
+    # 75,700 characters to a chat in 100 turns. A digest held back by the gap is not remembered, so its events show in the next one.
+    held = previous is not None and now - previous[1] < MIN_GAP_SECONDS and waits_hash == previous[2]
+    inject = bool(text) and not held and (has_events or previous is None or previous[0] != key)
     with _lock:
         if inject:
-            _sent[session] = (key, now)
+            _sent[session] = (key, now, waits_hash, last_seen_id)
         elif previous is not None:
-            _sent[session] = ("" if not text else previous[0], previous[1])
+            # Keep the last sent key, time, waits hash and event id; a board that emptied is remembered with an empty key, so what comes
+            # back later is news again.
+            _sent[session] = ("" if not text else previous[0], previous[1], previous[2], previous[3])
         if session in _sent:
             _sent.move_to_end(session)
             while len(_sent) > MAX_SESSIONS:
