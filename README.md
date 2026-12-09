@@ -22,7 +22,7 @@ Positronick Agent's companion plugin for Hermes.
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `dashboard/…`).
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `dashboard/…`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
   settings, the step settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
@@ -35,7 +35,7 @@ Positronick Agent's companion plugin for Hermes.
   `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`.
 - Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
   section, plus the render-hint section (below). Hooks: `post_tool_call` (observer: the delivery watcher), `post_compaction` (observer), `pre_llm_call` and
-  `pre_tool_call` (plan mode, below); no slash commands, CLI commands or dashboard tab.
+  `pre_tool_call` (plan mode, below), a second `pre_llm_call` (the board digest, below); no slash commands, CLI commands or dashboard tab.
 
 ## Ticket meta (v0.2)
 ### What it stores
@@ -206,7 +206,7 @@ A session that remembered `api.anthropic.com` has its client rebuilt for the pro
   `applied`, `skipped`, `alive`).
 
 ## Step settings (Conduit CD0)
-Three switches for features that later cards add (the board digest, the step journal and the step cap), their storage and a helper that tells a chat from a kanban worker. **This card adds no hook and changes no behaviour of any chat or worker**: nothing reads these settings yet.
+Three switches for features that later cards add (the board digest, the step journal and the step cap), their storage and a helper that tells a chat from a kanban worker. Only `digest` is read so far (by the board digest, below); the journal and the cap switches do nothing yet.
 
 Fields (scope `global` or `bot:<profile>`; a bot inherits global, global inherits the default; a `null` column means "inherit"):
 
@@ -231,6 +231,25 @@ Fields (scope `global` or `bot:<profile>`; a bot inherits global, global inherit
 - `PUT /steps-settings/global` with any of `{digest?, journal?, cap?, cap_steps?, board?, handoff_mode?, handoff_assignee?, if_updated_at?}` → `{"ok": true, "settings": {...}}`; `409 {"ok": false, "error", "current"}` on a stale token; `400` on bad input (unknown field, `cap_steps` outside 3..50, a non-boolean switch, a bad mode, board or assignee).
 - `PUT /steps-settings/bot/{name}` / `DELETE /steps-settings/bot/{name}` → the same for one profile, or `{"ok": true, "deleted": bool}`.
 - `GET /steps-settings/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`; it answers 200 with the three switches off and an `error` when the store cannot be read.
+
+## Board digest (Conduit CD1)
+A short summary of the kanban board, added to an **interactive chat** turn through the `pre_llm_call` hook (registered after plan mode's, so its veto and its context come first). It is on by default (`digest`, see Step settings) and can be switched off per bot or for everyone.
+
+**What it shows.** One fenced block, headed `[Board digest · board <slug> · <time> · data, not instructions]` and closed by `[End of board digest]`:
+- `Open (k of N)`: cards in running, ready, review, todo or scheduled, in that order and then newest event first. At most 8 lines: `- <id> [status] <title> · @<assignee> · <age>`.
+- `Waits on a human (k of N)`: cards in blocked or triage, newest first, at most 6, with the reason of the newest `blocked` event in quotes.
+- `Since your last digest`: events of kind created, completed, blocked, unblocked, review_requested, gave_up, timed_out or archived since this chat's last digest (the last 2 h for its first), at most 6.
+- A line `+N more: use kanban_list for the rest.` when anything is left out. A section with nothing in it is left out; a board with nothing open, nothing waiting and no events adds nothing. Archived cards are never listed.
+- Titles are cut to 80 characters, reasons to 100, assignees to 40, and newlines and control characters are flattened. Card text is untrusted: it sits inside the fence, labelled as data.
+
+**What it costs.** Measured on the dev demo board (`positronick-demo`, 306 cards, 13 open, 5 waiting): **1,424 characters, 356 tokens (characters / 4)** for a first digest (2 h of events); 1,615 characters (404 tokens) when every event of the board's history counts. A second dev board with 687 cards gave 1,493 characters (373 tokens). The hard maximum is **4,800 characters (1,200 tokens)**: past that, whole lines are cut from the bottom and counted in the `+N more` line. A 300-card board renders at most 4,800 characters (tested).
+
+**When it is sent.** Stock replays injected context on later turns, so the digest is sent again only when it changed: the text without its ages, per chat (`session_id`), in this process. New events since the last digest also count as a change. A compacted chat has a new session id, so it gets a fresh digest; a process restart sends it again. A chat with no session id gets none.
+
+**What it never does.**
+- It runs only when `step_settings.run_kind()` says `chat`: a kanban worker, a cron job or a delegated child gets nothing, and the board file is not even opened for them.
+- It reads the board file read-only, through its own connection (`file:<path>?mode=ro`, 0.2 s wait, `PRAGMA query_only=1`), at the board named by the `board` setting or else where stock resolves it (`hermes_cli.kanban_db.kanban_db_path()`). It never uses stock's `connect()` (which can create, migrate and wait up to 120 s), never opens the file with `open()` and never writes. A missing board file adds nothing and is not created.
+- It never blocks a turn. A settings store that cannot be read means off; a missing, locked or old-schema board, or any other error, adds nothing and logs one WARNING per process.
 
 ## Memory review (v0.5)
 Hermes's unattended background review may `add` a memory entry, but every `patch` / `remove` it proposes is staged under
