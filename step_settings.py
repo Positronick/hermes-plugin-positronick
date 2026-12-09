@@ -52,7 +52,7 @@ _SCOPE_RE = re.compile(r"^bot:[A-Za-z0-9_.-]{1,64}$")
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 CACHE_TTL_SECONDS = 2.0
-_READ_TIMEOUT_SECONDS = 0.25
+_READ_TIMEOUT_SECONDS = 0.0  # no busy wait: a store another process holds exclusively must not stall a tool call (CD0b)
 
 
 def _load_ticket_meta():
@@ -279,10 +279,11 @@ def reset_cache() -> None:
 
 
 def _read_rows(scopes: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
-    """The raw rows of *scopes* through a READ-ONLY connection (no schema script, no commit, a short busy timeout).
+    """The raw rows of *scopes* through a READ-ONLY connection (no schema script, no commit, no busy wait).
 
     No database file yet means nothing was ever stored (every row None). A database without the table (a v5 database that no v6
-    process has migrated yet) raises: the caller treats that as "cannot read", i.e. all three features OFF.
+    process has migrated yet) raises: the caller treats that as "cannot read", i.e. all three features OFF. A store another process
+    holds locked raises at once: this read runs inside every tool call of every bot, so it must not wait (CD0b).
     """
     path = db_path()
     if not path.exists():

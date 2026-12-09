@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 
@@ -272,8 +273,8 @@ class EffectiveTest(TempHome):
         self.assertEqual(seen, [["global", "bot:scout"], ["global", "bot:scout"]])
         self.assertEqual(self.steps.CACHE_TTL_SECONDS, 2.0)
 
-    def test_the_read_timeout_is_a_quarter_second(self):
-        self.assertEqual(self.steps._READ_TIMEOUT_SECONDS, 0.25)
+    def test_the_read_timeout_is_zero_so_a_locked_store_fails_at_once(self):
+        self.assertEqual(self.steps._READ_TIMEOUT_SECONDS, 0)
         self.steps.put_settings("global", {"journal": True})
         calls = []
         real_connect = sqlite3.connect
@@ -287,7 +288,7 @@ class EffectiveTest(TempHome):
             self.steps._read_rows(["global"])
         finally:
             sqlite3.connect = real_connect
-        self.assertEqual(calls[0]["timeout"], 0.25)
+        self.assertEqual(calls[0]["timeout"], 0)
         self.assertTrue(calls[0]["uri"])
         self.assertTrue(calls[0]["_target"].endswith("?mode=ro"), calls[0]["_target"])
 
@@ -337,6 +338,23 @@ class FailSafeTest(TempHome):
         for result in (first, again, later):
             self.assert_all_off(result, error_contains="locked")
         self.assertEqual(len(calls), 2, "the failure is cached for 2 s like a success, then read again")
+
+    def test_a_read_under_an_exclusive_lock_returns_off_within_50ms(self):
+        """CD0b: the hot path does not wait on a store another process holds exclusively (QA on CD2: 542 ms median, 647 ms worst)."""
+        self.steps.put_settings("global", {"digest": True, "journal": True, "cap": True})
+        holder = sqlite3.connect(self.meta.db_path(), timeout=5.0)
+        try:
+            holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+            holder.execute("UPDATE step_settings SET updated_at = updated_at + 1 WHERE scope = 'global'")
+            holder.commit()
+            self.steps.reset_cache()
+            started = time.monotonic()
+            result = self.steps.effective("x")
+            elapsed = time.monotonic() - started
+        finally:
+            holder.close()
+        self.assert_all_off(result)
+        self.assertLess(elapsed, 0.05, f"held the hot path {elapsed * 1000:.0f} ms on a locked store")
 
     def test_a_v5_database_without_the_table_reads_all_off_and_a_read_does_not_migrate_it(self):
         self.meta.init_db()
