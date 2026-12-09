@@ -408,6 +408,50 @@ class InjectionTest(DigestCase):
                 sent += 1 if self.call() else 0
         self.assertEqual(sent, 1, "a comment on an older waiting card is not a card newly waiting")
 
+    def test_an_empty_event_log_stores_watermark_zero(self):
+        """CD1c: no tracked event at all is watermarked 0, never None (an ``e.id <= NULL`` filter would hide every later event)."""
+        self.add("card a", status="ready")
+        marks = ",".join("?" for _ in self.digest.EVENT_KINDS)
+        with closing(self.connect()) as conn:
+            conn.execute(f"DELETE FROM task_events WHERE kind IN ({marks})", self.digest.EVENT_KINDS)
+            conn.commit()
+            left = conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0]
+        self.assertEqual(left, 0, "the board has no event of a kind the digest tracks")
+        with self.at(self.now):
+            answer = self.call(session="s1")
+        self.assertIsNotNone(answer, "the open card is still shown")
+        self.assertIn("card a", answer["context"])
+        watermark = self.digest._sent["s1"][3]
+        self.assertEqual(watermark, 0, "an empty event log stores the watermark 0, not None")
+        self.assertIsNotNone(watermark)
+
+    def test_the_waits_set_counts_every_waiting_card(self):
+        """CD1c: a card that NEWLY waits skips the gap even when it is the ninth and its old event keeps it off the shown six."""
+        for i in range(8):
+            self.add(f"waiting {i}", status="blocked", blocked_reason=f"needs a decision {i}", age=7200 + i)
+        with self.at(self.now):
+            self.assertIsNotNone(self.call(session="s1"), "the first digest lists the eight waiting cards")
+        late = self.add("late waiting card", status="blocked", blocked_reason="needs a decision late", age=9000)
+        late_id = "t_zzzzzzzz"  # sorts after every stock id, which is ``t_`` plus hex
+        with closing(self.connect()) as conn:
+            conn.execute("UPDATE tasks SET id = ? WHERE id = ?", (late_id, late))
+            conn.execute("UPDATE task_events SET task_id = ? WHERE task_id = ?", (late_id, late))
+            ids = [row[0] for row in conn.execute("SELECT id FROM tasks WHERE id != ?", (late_id,)).fetchall()]
+            conn.commit()
+        self.assertTrue(all(other < late_id for other in ids), "the ninth card's id sorts after all the others")
+        with self.at(self.now + 30):
+            answer = self.call(session="s1")
+        self.assertIsNotNone(answer, "a newly waiting card skips the gap even when it is off the shown six")
+        lines = answer["context"].splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("Waits on a human (6 of 9):"))
+        shown = []
+        for line in lines[start + 1:]:
+            if not line.startswith("- "):
+                break
+            shown.append(line)
+        self.assertEqual(len(shown), 6)
+        self.assertFalse(any(late_id in line for line in shown), "its blocked event is older than the eight: it is not among the six shown")
+
     def test_an_event_written_during_the_read_is_shown_later(self):
         """CD1b: the whole read is one snapshot, so an event committed between the rows and the watermark is not marked seen."""
         card_a = self.add("card a", status="running", age=60)
