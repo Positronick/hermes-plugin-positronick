@@ -460,9 +460,13 @@ def _fetch(conn: sqlite3.Connection, sql: str, params: Tuple[Any, ...]) -> List[
     return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
 def _flat(value: Any, limit: int) -> str:
-    """One line: every run of whitespace (newlines too) becomes one space; cut to ``limit`` characters."""
-    text = re.sub(r"\s+", " ", value if isinstance(value, str) else str(value)).strip()
+    """One line: C0 control characters dropped (like ``board_digest._flat``), every run of whitespace (newlines too) becomes one space;
+    cut to ``limit`` characters."""
+    text = re.sub(r"\s+", " ", _CONTROL.sub("", value if isinstance(value, str) else str(value))).strip()
     return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
 
 
