@@ -50,6 +50,7 @@ class CapCase(StockDispatchCase):
     switch_on = False
     cap_on = True
     limit = 3
+    board = "default"  # CD7: the hand-off needs a board chosen; the board these tests read back is the default one (None = none chosen)
 
     def setUp(self):
         super().setUp()
@@ -65,7 +66,7 @@ class CapCase(StockDispatchCase):
         self.cap.reset()
         self.addCleanup(self.cap.reset)
         if self.cap_on:
-            self.put(cap=True, cap_steps=self.limit)
+            self.put(cap=True, cap_steps=self.limit, board=self.board)
 
     # -- fixtures
     def ask(self, text="check the three config files and summarise them", session="s1", turn="u1"):
@@ -168,6 +169,47 @@ class CapBlocksTest(CapCase):
         self.assertEqual(second, first.replace("so read_file did not run", "so terminal did not run"))
         self.assertEqual(third, first)
         self.assertEqual(len(self.cards()), 1, "no second card for a later call of the same turn")
+
+
+class NoBoardCase(CapCase):
+    board = None  # CD7: no board chosen for this bot
+
+
+class NoBoardTest(NoBoardCase):
+    def test_cap_with_no_board_blocks_with_the_failure_message_and_makes_no_card(self):
+        """CD7: the over-limit answer is still a block with the failure message, its reason is the missing board, and no kanban connection opens."""
+        self.ask()
+        for _ in range(self.limit):
+            self.assertIsNone(self.run_tool(), "the cap counts as before")
+        with mock.patch("hermes_cli.kanban_db_connect.connect", side_effect=AssertionError("connect called")) as connect, \
+                mock.patch.object(self.kb, "create_task", side_effect=AssertionError("card made")) as made, \
+                mock.patch.object(self.kb, "kanban_db_path", side_effect=AssertionError("board resolved")) as resolved:
+            message = self.run_tool(tool="web_search")
+            again = self.run_tool(tool="terminal")  # a later call of the turn: the same final answer
+        connect.assert_not_called()
+        made.assert_not_called()
+        resolved.assert_not_called()
+        self.assertEqual(message, self.cap.FAILED_MESSAGE.format(n=self.limit, tool="web_search", reason="no board chosen for this bot"))
+        self.assertIn("The plugin could not create a hand-off card (no board chosen for this bot).", message)
+        self.assertEqual(again, message.replace("so web_search did not run", "so terminal did not run"))
+        self.assertEqual(self.cards(), [], "no card on stock's current board")
+
+    def test_an_empty_board_is_no_board(self):
+        self.put(board="")
+        self.ask()
+        for _ in range(self.limit):
+            self.run_tool()
+        self.assertIn("no board chosen for this bot", self.run_tool())
+        self.assertEqual(self.cards(), [])
+
+    def test_a_board_chosen_for_the_bot_alone_makes_the_card(self):
+        self.steps.put_settings(f"bot:{self.steps.profile_name()}", {"board": "default"})
+        self.steps.reset_cache()
+        self.ask()
+        for _ in range(self.limit):
+            self.run_tool()
+        self.assertIn("(board default)", self.run_tool())
+        self.assertEqual(len(self.cards()), 1)
 
 
 class CapOpenPathsTest(CapCase):

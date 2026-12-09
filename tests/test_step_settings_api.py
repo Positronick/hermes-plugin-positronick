@@ -104,6 +104,18 @@ class RoutesTest(unittest.TestCase):
         self.assertIs(after["cap"], False)
         self.assertEqual(after["source"]["cap"], "default")
 
+    def test_effective_settings_say_digest_active(self):
+        """CD7: the effective payload carries the derived ``digest_active`` and the list/PUT payloads do not."""
+        idle = self.http.get(f"{self.base}/effective").json()["effective"]
+        self.assertIs(idle["digest"], True)
+        self.assertIs(idle["digest_active"], False)
+        response = self.put_global({"board": "team"})
+        self.assertNotIn("digest_active", response.json()["settings"])
+        self.steps.reset_cache()
+        self.assertIs(self.http.get(f"{self.base}/effective").json()["effective"]["digest_active"], True)
+        self.assertEqual(self.put_global({"digest_active": True}).status_code, 400, "read-only: it cannot be written")
+        self.assertNotIn("digest_active", self.http.get(self.base).json()["global"])
+
     def test_effective_without_a_bot_is_global_and_defaults(self):
         self.put_global({"digest": False})
         self.steps.reset_cache()

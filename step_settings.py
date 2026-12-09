@@ -349,7 +349,13 @@ def _off(error: str) -> Dict[str, Any]:
         result[field] = False
     result["source"] = {field: "default" for field in _PUBLIC_FIELDS}
     result["error"] = error
+    result["digest_active"] = False
     return result
+
+
+def _digest_active(settings: Dict[str, Any]) -> bool:
+    """CD7: the board digest runs for a bot only with its switch on AND a board chosen. Derived, never stored."""
+    return settings.get("digest") is True and bool(settings.get("board"))
 
 
 def effective(profile: Optional[str] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
@@ -358,7 +364,8 @@ def effective(profile: Optional[str] = None, *, now: Optional[float] = None) -> 
     ``source`` says where each field came from. A ``false`` that global set on ``digest``, ``journal`` or ``cap`` is a kill switch: a
     bot row with ``true`` cannot switch it back on. A bot can still opt out when global is on, and can opt in over a built-in ``false``.
     On any error the three switches are ``False`` and a short ``error`` is added. A profile name that is not a valid scope has no row of
-    its own; it simply gets the global settings.
+    its own; it simply gets the global settings. ``digest_active`` (CD7, derived, never stored) is ``digest`` and a chosen ``board``: with
+    no board the digest is idle even when ``digest`` is true.
     """
     try:
         stamp = _clock() if now is None else float(now)
@@ -386,6 +393,7 @@ def effective(profile: Optional[str] = None, *, now: Optional[float] = None) -> 
             result[field] = value
             source[field] = origin
         result["source"] = source
+        result["digest_active"] = _digest_active(result)
         return result
     except Exception as exc:  # noqa: BLE001 - a settings read must never break a hook, and must never mean "on"
         return _off(_short_error(exc))
