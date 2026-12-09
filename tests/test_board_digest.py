@@ -414,8 +414,9 @@ class InjectionTest(DigestCase):
         card_b = self.add("card b", status="running", age=60)
         with closing(self.connect()) as conn:
             conn.execute("PRAGMA journal_mode=WAL")  # a writer can commit while the digest holds a read snapshot
-        self.context()  # the first digest
-        when = int(self.now) + self.gap + 1
+        with self.at(self.now):
+            self.context()  # the first digest, sent at a known time, so the gap below is exact
+        when = self.now + self.gap + 1
         with closing(self.connect()) as conn:
             conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'completed', NULL, ?)",
                          (card_a, when))
@@ -451,7 +452,8 @@ class InjectionTest(DigestCase):
     def test_held_events_show_after_the_gap(self):
         """CD1b: a held digest remembers nothing, so the events it held are all listed after the gap, with no fresh event needed."""
         task = self.add("card a", status="running", age=60)
-        self.context()  # the first digest
+        with self.at(self.now):
+            self.context()  # the first digest, sent at a known time, so the gap below is exact
         for turn in (30, 60, 90):
             with closing(self.connect()) as conn:
                 conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'completed', NULL, ?)",
