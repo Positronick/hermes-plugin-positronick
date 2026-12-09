@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing
@@ -398,6 +399,64 @@ class FailSafeTest(TempHome):
             self.assert_all_off(self.steps.effective("scout"), error_contains="RuntimeError")
         finally:
             self.steps._read_rows = original
+
+
+class ParallelColdReadTest(TempHome):
+    """CD0c: parallel tool calls on a cold cache must all see the stored setting, and must read it once."""
+
+    THREADS = 12
+    ROUNDS = 60
+
+    def burst(self):
+        """One round: reset the cache, then THREADS threads call effective() at the same instant."""
+        self.steps.reset_cache()
+        barrier = threading.Barrier(self.THREADS)
+        results = [None] * self.THREADS
+
+        def call(index):
+            barrier.wait()
+            results[index] = self.steps.effective("scout")
+
+        threads = [threading.Thread(target=call, args=(index,), daemon=True) for index in range(self.THREADS)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return results
+
+    def test_twelve_parallel_cold_reads_all_see_the_stored_setting(self):
+        """A burst of tool calls on a cold cache used to hit \"database is locked\" and answer journal off."""
+        self.steps.put_settings("bot:scout", {"journal": True})
+        results = []
+        for _ in range(self.ROUNDS):
+            results.extend(self.burst())
+        self.assertEqual(len(results), self.ROUNDS * self.THREADS)
+        missed = [result for result in results if result is None or result.get("journal") is not True]
+        self.assertFalse(
+            missed,
+            f"{len(missed)} of {len(results)} parallel cold reads answered journal off; first: {missed[0] if missed else None}",
+        )
+
+    def test_a_cold_cache_is_read_once_by_parallel_callers(self):
+        """Single flight: the first caller refills the cache, the others wait for that read and use its result."""
+        self.steps.put_settings("global", {"journal": True})
+        original = self.steps._read_rows
+        calls = []
+        calls_lock = threading.Lock()
+
+        def counting(scopes):
+            with calls_lock:
+                calls.append(list(scopes))
+            time.sleep(0.01)  # widen the window: without single flight every caller gets inside a read
+            return original(scopes)
+
+        self.steps._read_rows = counting
+        try:
+            results = self.burst()
+        finally:
+            self.steps._read_rows = original
+        self.assertEqual(len(calls), 1, f"the cold cache was read {len(calls)} times by {self.THREADS} callers")
+        self.assertTrue(all(result is not None and result["journal"] is True for result in results))
 
 
 class MigrationTest(TempHome):
