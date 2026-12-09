@@ -52,6 +52,7 @@ HELPER_MODULES = (
     ("positronick_delivery_watch", "delivery_watch.py"),
     ("positronick_app_chats", "app_chats.py"),
     ("positronick_plan_mode", "plan_mode.py"),
+    ("positronick_step_settings", "step_settings.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -172,6 +173,14 @@ def _load_plan_mode():
 
 plan_mode = _load_plan_mode()
 
+
+def _load_step_settings():
+    """Load step_settings.py by path (same module name and path as dashboard/plugin_api.py)."""
+    return _load_helper("positronick_step_settings", "step_settings.py")
+
+
+step_settings = _load_step_settings()
+
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
 RENDER_SECTION_MAX_CHARS = 2000
@@ -269,21 +278,11 @@ def _board(args: Dict[str, Any]) -> str:
 
 
 def _updated_by() -> str:
-    """The bot's profile: the dispatcher's env when it says, else the session's own home (<root>/profiles/<name>).
+    """The bot's profile name (``step_settings.profile_name``: the dispatcher's env, else the session's own home).
 
-    A chat session on the attached gateway has no HERMES_PROFILE* env (found in the dev rehearsal), but its Hermes home is the
-    profile's directory. The plain root home is the default profile.
+    An unreadable name is labelled ``"bot"`` here (a write's author label); ``step_settings.profile_name()`` itself answers ``""``.
     """
-    named = _env("HERMES_PROFILE_NAME") or _env("HERMES_PROFILE")
-    if named:
-        return named
-    try:
-        from hermes_constants import get_hermes_home  # lazy: the one documented helper, no Hermes import at module load
-
-        home = Path(get_hermes_home())
-    except Exception:  # noqa: BLE001 - a name is nice to have, never a reason to refuse a write
-        return "bot"
-    return home.name if home.parent.name == "profiles" else "default"
+    return step_settings.profile_name() or "bot"
 
 
 def _not_found_reason(task_id: str, raw: Any) -> Optional[str]:

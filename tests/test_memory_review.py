@@ -774,7 +774,7 @@ class LogAndRoutesTest(ReviewCase):
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertLessEqual({"memory_review_log", "memory_review_claim"}, tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
             with self.assertRaises(sqlite3.IntegrityError):  # verdict is one of applied / rejected / failed
                 conn.execute("INSERT INTO memory_review_log (decision_id, profile, pending_id, target, decided_at, verdict, "

@@ -22,7 +22,7 @@ os.environ.setdefault("POSITRONICK_PROXY", "off")  # nothing here may patch the 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime",
-           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode")  # = HELPER_MODULES of __init__.py
+           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode", "positronick_step_settings")  # = HELPER_MODULES of __init__.py
 _counter = [0]
 
 
@@ -102,7 +102,7 @@ class HotLoadTest(unittest.TestCase):
         import_plugin_init()
         for name in HELPERS[:3]:
             self.assertIsNot(sys.modules[name], stale[name], f"{name} still the v0.3 module")
-        self.assertEqual(sys.modules["positronick_ticket_meta"].SCHEMA_VERSION, 5, "the fresh ticket_meta knows the proxy and memory-review tables")
+        self.assertEqual(sys.modules["positronick_ticket_meta"].SCHEMA_VERSION, 6, "the fresh ticket_meta knows the proxy and memory-review tables")
         self.assertTrue(hasattr(sys.modules["positronick_proxy_settings"], "effective"))
 
     def test_the_previous_versions_wrappers_are_reverted_before_the_new_modules_load(self):

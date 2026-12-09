@@ -231,14 +231,14 @@ class SchemaV5Test(BudgetCase):
                 INSERT INTO memory_review_log SELECT decision_id, profile, pending_id, target, created_at, decided_at,
                     verdict, rule, reason, payload_json, before_json, after_json, undone_at FROM v5_log;
                 DROP TABLE v5_log;
-                DELETE FROM schema_version WHERE v = 5;
+                DELETE FROM schema_version WHERE v >= 5;  -- v6 (step settings) too: MAX(v) must drop below 5 for the v5 step to run again
             """)
             conn.commit()
         self.meta.init_db()
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(memory_review_log)")}
             self.assertIn("hold_hash", columns)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM memory_review_log").fetchone()[0], 1, "the row survived")
         self.assertIsNone(self.rows()[0]["hold_hash"])
         self.mr.sweep("bot")

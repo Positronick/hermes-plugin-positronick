@@ -527,7 +527,7 @@ class MigrationTest(TempHome):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("proxy_settings", tables)
             self.assertIn("proxy_runtime", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM pins").fetchone()[0], 1)
         self.assertEqual(self.meta.get_items("scout")["t1"]["size"], "M")

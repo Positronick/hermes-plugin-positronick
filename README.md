@@ -22,16 +22,16 @@ Positronick Agent's companion plugin for Hermes.
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `dashboard/…`).
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `dashboard/…`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
-  settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
+  settings, the step settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
   plugins remove positronick` deletes the code, not this data.
 - `positronick` in `plugins.enabled` of the config of the profile it was enabled for (Hermes does this, `--enable`).
 - REST routes under `/api/plugins/positronick/` (behind Hermes's normal dashboard auth):
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
-  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/memory-review/sweep`, `/memory-review/log`,
+  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/steps-settings`, `/steps-settings/global`, `/steps-settings/effective`, `/steps-settings/bot/{name}`, `/memory-review/sweep`, `/memory-review/log`,
   `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`.
 - Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
   section, plus the render-hint section (below). Hooks: `post_tool_call` (observer: the delivery watcher), `post_compaction` (observer), `pre_llm_call` and
@@ -204,6 +204,33 @@ A session that remembered `api.anthropic.com` has its client rebuilt for the pro
 - `GET /proxy/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`.
 - `GET /proxy/status` → what each Hermes process did with the runtime patches (`pid`, `role`, `hermes`, `started_at`,
   `applied`, `skipped`, `alive`).
+
+## Step settings (Conduit CD0)
+Three switches for features that later cards add (the board digest, the step journal and the step cap), their storage and a helper that tells a chat from a kanban worker. **This card adds no hook and changes no behaviour of any chat or worker**: nothing reads these settings yet.
+
+Fields (scope `global` or `bot:<profile>`; a bot inherits global, global inherits the default; a `null` column means "inherit"):
+
+| field | type | default | meaning |
+|---|---|---|---|
+| `digest` | bool | `true` | add the board digest to interactive chats |
+| `journal` | bool | `false` | write the step journal (chats and worker runs) |
+| `cap` | bool | `false` | cap tool steps per chat turn |
+| `cap_steps` | int 3..50 | `12` | steps per turn before the hand-off |
+| `board` | slug or null | `null` | board the digest reads and the hand-off writes (`null` = stock resolution) |
+| `handoff_mode` | `park` \| `triage` \| `start` | `park` | how the hand-off card is made. `park` = blocked until a human unblocks it; `triage` = in Triage (a Hermes with `kanban.auto_decompose` on, which is stock's default, gives a triage card an assignee and starts it, so `park` is the default); `start` = ready for its assignee, so a bot starts |
+| `handoff_assignee` | profile or null | `null` | who the card is for (`null` = this bot's own profile) |
+
+- **Kill switch.** A `false` that the *global* row sets on `digest`, `journal` or `cap` cannot be switched back on by a bot row. A bot can switch a feature off when global has it on, and can switch on a feature that is only off by default.
+- **Unreadable means off.** `effective()` reads through a read-only connection (0.25 s timeout), caches the answer or the failure for 2 s, never raises and writes nothing. If the table cannot be read (locked, corrupt, a v5 database no v6 process has opened yet) all three switches are `false` and an `error` text is added, which is stock Hermes behaviour. No database file yet means the defaults.
+- **Run kind.** `step_settings.run_kind()` answers `"chat"` only when `HERMES_KANBAN_TASK` is empty, the session source is not `kanban`, `HERMES_CRON_SESSION` is not truthy and the run is not a `delegate_task` child. Otherwise, and whenever any of those cannot be read (an ImportError included), it answers `"worker"`. A worker run is never digested and never capped.
+- **Profile name.** `step_settings.profile_name()` is the old `_updated_by()` of `__init__.py`, moved: `HERMES_PROFILE_NAME`, else `HERMES_PROFILE`, else the profile directory of `HERMES_HOME` (`default` for the root home). If the name cannot be read it answers `""`, which means no bot row: only the global settings apply (`_updated_by` still labels such a write `bot`).
+- **Storage.** Table `step_settings` in `data.db`, schema v6 (additive: v5 databases keep every row).
+
+### REST (step settings)
+- `GET /steps-settings` → `{"global": row|null, "bots": {name: row}, "defaults": {...}}`; 503 `{"ok": false, "error"}` when the store cannot be read.
+- `PUT /steps-settings/global` with any of `{digest?, journal?, cap?, cap_steps?, board?, handoff_mode?, handoff_assignee?, if_updated_at?}` → `{"ok": true, "settings": {...}}`; `409 {"ok": false, "error", "current"}` on a stale token; `400` on bad input (unknown field, `cap_steps` outside 3..50, a non-boolean switch, a bad mode, board or assignee).
+- `PUT /steps-settings/bot/{name}` / `DELETE /steps-settings/bot/{name}` → the same for one profile, or `{"ok": true, "deleted": bool}`.
+- `GET /steps-settings/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`; it answers 200 with the three switches off and an `error` when the store cannot be read.
 
 ## Memory review (v0.5)
 Hermes's unattended background review may `add` a memory entry, but every `patch` / `remove` it proposes is staged under
