@@ -453,7 +453,7 @@ class HotRefreshTest(unittest.TestCase):
         plugin.delivery_watch.set_alive(None)  # other test files leave probes of their own registrations in the shared module
         ctx = FakeCtx()
         plugin.register(ctx)
-        self.assertEqual([name for name, _ in ctx.hooks], ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call"])
+        self.assertEqual([name for name, _ in ctx.hooks], ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call"])
         self.assertIs(ctx.hooks[0][1], plugin.delivery_watch.on_post_tool_call)
         watch = plugin.delivery_watch
         watch._ensure_thread = lambda: None
