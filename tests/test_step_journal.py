@@ -604,7 +604,7 @@ class StockDispatchTest(StockDispatchCase):
         self.assertLess(elapsed, 1.0)
         self.assertIn("c-locked", self.journal.unjournaled)
 
-    def test_locked_database_alone_costs_at_most_the_busy_wait(self):
+    def test_locked_database_alone_is_bounded_by_the_busy_wait_not_a_block(self):
         release = self.lock_db()
         try:
             started = time.monotonic()
