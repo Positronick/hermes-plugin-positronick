@@ -55,6 +55,7 @@ HELPER_MODULES = (
     ("positronick_step_settings", "step_settings.py"),
     ("positronick_board_digest", "board_digest.py"),
     ("positronick_step_journal", "step_journal.py"),
+    ("positronick_step_cap", "step_cap.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -198,6 +199,14 @@ def _load_step_journal():
 
 
 step_journal = _load_step_journal()
+
+
+def _load_step_cap():
+    """Load step_cap.py by path (after step_settings, plan_mode, board_digest and step_journal, which it reuses)."""
+    return _load_helper("positronick_step_cap", "step_cap.py")
+
+
+step_cap = _load_step_cap()
 
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
@@ -582,6 +591,17 @@ def register(ctx) -> None:
     # Each hook has its own try. pre_tool_call goes after plan mode's (its veto comes first in stock's result list), post_tool_call after the
     # delivery watcher's. Both callbacks never raise and never block: a pre_tool_call callback that raised would block the tool on stock.
     for hook_name, callback in (("pre_tool_call", step_journal.on_pre_tool_call), ("post_tool_call", step_journal.on_post_tool_call)):
+        try:
+            ctx.register_hook(hook_name, callback)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Conduit CD4: the step cap, LAST in every hook (D6): pre_llm_call after the earlier-run note (it only keeps the ask and returns None),
+    # pre_tool_call after the journal's (stock calls every callback and returns the FIRST block in result order, so plan mode's message wins
+    # over the cap's), post_tool_call after the journal's (it gives back a step another hook blocked). Each in its own try, so a Hermes
+    # without one of the hooks keeps the rest. The cap is off by default; its pre_tool_call returns None on every path before an over-limit decision.
+    for hook_name, callback in (("pre_llm_call", step_cap.on_pre_llm_call), ("pre_tool_call", step_cap.on_pre_tool_call),
+                                ("post_tool_call", step_cap.on_post_tool_call)):
         try:
             ctx.register_hook(hook_name, callback)
         except Exception:  # noqa: BLE001

@@ -634,8 +634,8 @@ class StockDispatchTest(StockDispatchCase):
     def test_hooks_are_registered_after_plan_mode_and_delivery_watch(self):
         pre_callbacks = [cb for name, cb in self.ctx.hooks if name == "pre_tool_call"]
         post_callbacks = [cb for name, cb in self.ctx.hooks if name == "post_tool_call"]
-        self.assertEqual(pre_callbacks, [self.plugin.on_pre_tool_call, self.journal.on_pre_tool_call])  # plan mode's first, the journal's second
-        self.assertEqual(post_callbacks, [self.plugin.delivery_watch.on_post_tool_call, self.journal.on_post_tool_call])
+        self.assertEqual(pre_callbacks, [self.plugin.on_pre_tool_call, self.journal.on_pre_tool_call, self.plugin.step_cap.on_pre_tool_call])  # plan mode's first, the journal's second, the cap's last
+        self.assertEqual(post_callbacks, [self.plugin.delivery_watch.on_post_tool_call, self.journal.on_post_tool_call, self.plugin.step_cap.on_post_tool_call])
 
     def test_register_creates_the_schema_and_prunes(self):
         self.journal.steps_db_path().unlink()
@@ -653,8 +653,8 @@ class StockDispatchTest(StockDispatchCase):
         ctx = FakeCtx()
         with mock.patch.object(self.journal, "init_db", side_effect=OSError("read-only file system")):
             self.plugin.register(ctx)
-        self.assertEqual([n for n, _ in ctx.hooks].count("pre_tool_call"), 2)
-        self.assertEqual([n for n, _ in ctx.hooks].count("post_tool_call"), 2)
+        self.assertEqual([n for n, _ in ctx.hooks].count("pre_tool_call"), 3)  # plan mode's, the journal's, the cap's
+        self.assertEqual([n for n, _ in ctx.hooks].count("post_tool_call"), 3)
 
     def test_register_survives_a_hermes_that_refuses_the_journal_hooks(self):
         class Refusing(FakeCtx):
@@ -665,7 +665,7 @@ class StockDispatchTest(StockDispatchCase):
         ctx = Refusing()
         ctx.journal = self.journal
         self.plugin.register(ctx)
-        self.assertEqual([n for n, _ in ctx.hooks].count("pre_tool_call"), 1)  # plan mode's stays
+        self.assertEqual([n for n, _ in ctx.hooks].count("pre_tool_call"), 2)  # plan mode's and the cap's stay
 
     def test_pre_then_post_through_stock_dispatch_closes_the_row(self):
         self.assertEqual(self.dispatch_pre(call="c1"), (None, None))

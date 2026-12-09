@@ -550,12 +550,12 @@ class RulingsTest(ReadCase):
 class RegisterTest(StockDispatchCase):
     def test_the_note_registers_after_the_digest_as_a_third_pre_llm_call(self):
         pre_llm = [callback for name, callback in self.ctx.hooks if name == "pre_llm_call"]
-        self.assertEqual(len(pre_llm), 3)
+        self.assertEqual(len(pre_llm), 4)
         self.assertIs(pre_llm[0], self.plugin.on_pre_llm_call, "plan mode first")
         self.assertIs(pre_llm[1], self.plugin.board_digest.on_pre_llm_call, "then the board digest")
         self.assertIs(pre_llm[2], self.plugin.step_journal.on_pre_llm_call, "then the earlier-run note")
         self.assertEqual([name for name, _ in self.ctx.hooks], ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call",
-                                                                "pre_llm_call", "pre_tool_call", "post_tool_call"])
+                                                                "pre_llm_call", "pre_tool_call", "post_tool_call", "pre_llm_call", "pre_tool_call", "post_tool_call"])
 
     def test_a_hermes_that_refuses_the_note_hook_keeps_everything_else(self):
         plugin = self.plugin
@@ -570,7 +570,7 @@ class RegisterTest(StockDispatchCase):
         picky = Picky()
         plugin.register(picky)
         self.assertEqual([name for name, _ in picky.hooks], ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call",
-                                                              "pre_tool_call", "post_tool_call"])
+                                                              "pre_tool_call", "post_tool_call", "pre_llm_call", "pre_tool_call", "post_tool_call"])
 
     def test_through_stock_dispatch_the_note_arrives_as_context_and_never_blocks(self):
         row = {"session_id": "s1", "turn_id": "u", "tool_call_id": "c", "tool": "write_file", "args": '{"path": "out.txt"}', "read_only": 0,
