@@ -104,7 +104,10 @@ class DigestConn:
 
 
 class DigestCase(unittest.TestCase):
-    """A temp home, a stock-made board in it, and the env restored afterwards."""
+    """A temp home, a stock-made board in it, and the env restored afterwards. CD7: the digest needs a board chosen, so the global setting names
+    ``default`` (the board these fixtures fill) unless a test sets ``board = None``."""
+
+    board = "default"
 
     def setUp(self):
         self._saved = {key: os.environ.get(key) for key in ENV_KEYS}
@@ -123,6 +126,8 @@ class DigestCase(unittest.TestCase):
         self.connect = kanban_db_connect.connect
         self.now = time.time()
         self.assertTrue(str(self.board_path()).startswith(os.path.realpath(self.home)) or str(self.board_path()).startswith(self.home))
+        if self.board:
+            self.put("global", board=self.board)
 
     def tearDown(self):
         for key, value in self._saved.items():
@@ -619,6 +624,36 @@ class GateTest(DigestCase):
             self.assertIsNone(self.call())
         opened.assert_not_called()
 
+    def test_no_board_means_no_digest_and_no_kanban_read(self):
+        """CD7: with ``board`` unset the digest adds nothing and resolves, opens and connects to no kanban file, whatever stock's current board is."""
+        self.add("card a", status="ready")
+        self.put("global", board=None)
+        os.environ["HERMES_PROFILE_NAME"] = "hb-one"
+        self.put("bot:hb-one", board="")  # an empty board is no board either
+        for scope_board in (None, ""):
+            self.put("bot:hb-one", board=scope_board)
+            with mock.patch("hermes_cli.kanban_db_connect.connect", side_effect=AssertionError("connect called")) as connect, \
+                    mock.patch.object(self.digest, "open_readonly") as opened, \
+                    mock.patch.object(self.digest, "_board_path", side_effect=AssertionError("board resolved")) as resolved:
+                self.assertIsNone(self.call(session=f"s-{scope_board!r}"))
+            connect.assert_not_called()
+            opened.assert_not_called()
+            resolved.assert_not_called()
+
+    def test_a_board_set_shows_the_digest(self):
+        """CD7: choosing a board is the only step that turns the digest on (``digest`` stays true by default); ``digest: false`` still turns it off."""
+        self.add("card a", status="ready")
+        self.assertIs(self.steps.DEFAULTS["digest"], True)
+        self.assertIn("card a", self.context())
+        self.assertIs(self.steps.effective("hb-one")["digest_active"], True, "the settings say the digest is active")
+        self.put("global", digest=False)
+        self.assertIsNone(self.call(session="s2"), "a board set and digest false: off")
+        self.put("global", digest=None)
+        self.put("global", board=None)
+        self.put("bot:hb-one", board="default")
+        os.environ["HERMES_PROFILE_NAME"] = "hb-one"
+        self.assertIn("card a", self.context(session="s3"), "a board chosen for the bot alone is enough")
+
     def test_settings_board_is_used_when_named(self):
         self.add("default board card", status="ready")
         other = pathlib.Path(self.home) / "kanban" / "boards" / "side" / "kanban.db"
@@ -635,6 +670,8 @@ class GateTest(DigestCase):
 
 class FailOpenTest(DigestCase):
     def test_missing_board_not_created(self):
+        self.steps.effective("hb-one")  # the settings store's own WAL files appear on its first read (setUp wrote it): not the board's concern
+        self.steps.reset_cache()
         before = sorted(str(p) for p in pathlib.Path(self.home).rglob("*"))
         self.assertIsNone(self.call())
         self.assertFalse(self.board_path().exists(), "reading never creates the board file")

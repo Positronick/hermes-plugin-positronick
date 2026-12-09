@@ -227,6 +227,25 @@ class EffectiveTest(TempHome):
         self.assertIs(other["cap"], False)
         self.assertEqual(other["cap_steps"], 20)
 
+    def test_effective_settings_say_digest_active(self):
+        """CD7: ``digest_active`` is ``digest`` and a chosen ``board``: derived, read-only, never stored."""
+        self.assertIs(self.steps.effective("scout")["digest_active"], False, "the default digest is on but no board is chosen")
+        self.steps.put_settings("global", {"board": "team"})
+        self.steps.reset_cache()
+        self.assertIs(self.steps.effective("scout")["digest_active"], True)
+        self.steps.put_settings("bot:scout", {"digest": False})
+        self.steps.reset_cache()
+        self.assertIs(self.steps.effective("scout")["digest_active"], False, "a board and the switch off")
+        self.assertIs(self.steps.effective("other")["digest_active"], True)
+        self.steps.put_settings("bot:scout", {"digest": True, "board": None})
+        self.steps.reset_cache()
+        self.assertIs(self.steps.effective("scout")["digest_active"], True, "a null bot board inherits global")
+        self.assertNotIn("digest_active", self.steps.get_settings("global"), "the schema is unchanged: nothing is stored")
+        self.assertNotIn("digest_active", self.steps.DEFAULTS)
+        with self.assertRaises(ValueError):
+            self.steps.put_settings("global", {"digest_active": True})
+        self.steps.reset_cache()
+
     def test_global_false_beats_bot_true(self):
         for field in ("digest", "journal", "cap"):
             self.steps.reset_cache()
@@ -315,6 +334,7 @@ class FailSafeTest(TempHome):
         self.assertIs(result["journal"], False)
         self.assertIs(result["cap"], False)
         self.assertIn("error", result)
+        self.assertIs(result["digest_active"], False)
         if error_contains:
             self.assertIn(error_contains, result["error"])
         self.assertEqual(result["cap_steps"], 12)

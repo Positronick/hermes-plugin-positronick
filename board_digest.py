@@ -5,8 +5,9 @@ human, and up to 6 board events since this session's last digest. Card titles an
 one line, cut short and sit inside the fence. The whole block is at most :data:`MAX_CHARS` characters (about 1,200 tokens).
 
 Rules this module keeps (spec ``design/conduit/spec.md`` §2):
-- It only runs for a chat (``step_settings.run_kind() == "chat"``) whose effective ``digest`` setting is on. The run-kind check comes first
-  and opens nothing, so a kanban worker, a cron job or a delegated child never touches the board file from here.
+- It only runs for a chat (``step_settings.run_kind() == "chat"``) whose effective ``digest`` setting is on AND for which a ``board`` is chosen
+  (CD7: with ``board`` unset it adds nothing and opens no kanban path, because stock's current board can belong to another project). The
+  run-kind check comes first and opens nothing, so a kanban worker, a cron job or a delegated child never touches the board file from here.
 - It reads the board through ITS OWN read-only connection (``file:<path>?mode=ro``, no busy-handler wait of its own, one 50 ms retry when a
   writer holds the board, ``PRAGMA query_only=1``) and in ONE read transaction (``BEGIN`` … ``ROLLBACK``), so every statement sees one
   snapshot and an event written while the digest reads is never marked seen. It never
@@ -307,7 +308,7 @@ def _warn_once(reason: str) -> None:
 
 
 def _board_path(board: Optional[str]) -> Path:
-    """Stock's own resolution (``HERMES_KANBAN_DB`` pin, else the current board, else *board* when the settings name one)."""
+    """Stock's own resolution of the board the settings chose (a ``HERMES_KANBAN_DB`` pin still wins). The hook only calls it with a board named."""
     kanban_db = importlib.import_module("hermes_cli.kanban_db")
     return Path(kanban_db.kanban_db_path(board) if board else kanban_db.kanban_db_path())
 
@@ -338,6 +339,8 @@ def _on_pre_llm_call(session_id: Any) -> Optional[Dict[str, str]]:
     settings = steps.effective(steps.profile_name())
     if settings.get("digest") is not True:
         return None
+    if not settings.get("board"):
+        return None  # CD7: no board chosen for this bot: stock's current board is not ours to read, so nothing is resolved or opened
     session = session_id if isinstance(session_id, str) else ""
     if not session.strip():
         return None  # no id to remember what was sent under: adding it every turn would pile up in the history
