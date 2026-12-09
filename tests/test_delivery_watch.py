@@ -23,7 +23,7 @@ os.environ.setdefault("POSITRONICK_PROXY", "off")  # importing __init__.py must 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime",
-           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode")  # = HELPER_MODULES of __init__.py
+           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode", "positronick_step_settings")  # = HELPER_MODULES of __init__.py
 D1 = "a" * 32
 D2 = "b" * 40
 SECRET_KEYS = ("message", "reply", "principal_id", "profile_home", "admission_id", "operator")

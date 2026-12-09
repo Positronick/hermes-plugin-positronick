@@ -17,6 +17,10 @@ Routes:
   /proxy/effective        -> GET the settings one bot would use, with their source
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
+  /steps-settings         -> GET global settings, every bot override and the defaults of the digest, journal and cap (Conduit CD0)
+  /steps-settings/global  -> PUT the global settings (declared before the bot routes)
+  /steps-settings/effective -> GET the settings one bot would use (?bot=), with their source
+  /steps-settings/bot/{name} -> PUT one bot's override, DELETE it to inherit global
   /memory-review/sweep    -> POST decide the staged memory changes of the profile this route runs for, at most 10, and stop calling
                              the judge after 25 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
   /memory-review/log      -> GET what the sweep decided for that profile since a time (?profile=&since=<epoch s>), without the payloads
@@ -155,11 +159,25 @@ def _load_plan_mode():
     return module
 
 
+def _load_step_settings():
+    """Load step_settings.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
+    name = "positronick_step_settings"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "step_settings.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 ticket_meta = _load_ticket_meta()
 pins = _load_pins()
 app_chats = _load_app_chats()
 plan_mode = _load_plan_mode()
 proxy_settings = _load_proxy_settings()
+step_settings = _load_step_settings()
 memory_review = _load_memory_review()
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
@@ -515,6 +533,57 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
         settings = proxy_settings.put_settings(scope, payload, if_updated_at=if_updated_at,
                                                updated_by="app")
     except proxy_settings.ConflictError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "detail": exc.message, "current": exc.current},
+                            status_code=409)
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True, "settings": settings})
+
+
+# -- step settings (Conduit CD0) ---------------------------------------------------------------------------------------
+# Same shape as the proxy routes. Literal routes are declared before /steps-settings/bot/{name}. The settings are only read by the
+# digest, journal and cap of later cards; nothing reads them yet.
+@router.get("/steps-settings")
+def steps_settings_get() -> JSONResponse:
+    try:
+        listed = step_settings.list_settings()
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    except sqlite3.Error as exc:
+        return _meta_error(f"The step settings cannot be read: {exc}", 503)
+    return JSONResponse({**listed, "defaults": step_settings.DEFAULTS})
+
+
+@router.put("/steps-settings/global")
+def steps_settings_put_global(body: Dict[str, Any]) -> JSONResponse:
+    return _steps_settings_put("global", body)
+
+
+@router.get("/steps-settings/effective")
+def steps_settings_effective(bot: Optional[str] = None) -> JSONResponse:
+    return JSONResponse({"effective": step_settings.effective(bot)})
+
+
+@router.put("/steps-settings/bot/{name}")
+def steps_settings_put_bot(name: str, body: Dict[str, Any]) -> JSONResponse:
+    return _steps_settings_put(f"bot:{name}", body)
+
+
+@router.delete("/steps-settings/bot/{name}")
+def steps_settings_delete_bot(name: str) -> JSONResponse:
+    try:
+        deleted = step_settings.delete_settings(f"bot:{name}")
+    except ValueError as exc:
+        return _meta_error(str(exc))
+    return JSONResponse({"ok": True, "deleted": deleted})
+
+
+def _steps_settings_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
+    payload = dict(body)
+    if_updated_at = payload.pop("if_updated_at", None)
+    try:
+        settings = step_settings.put_settings(scope, payload, if_updated_at=if_updated_at, updated_by="app")
+    except step_settings.ConflictError as exc:
         return JSONResponse({"ok": False, "error": exc.message, "detail": exc.message, "current": exc.current},
                             status_code=409)
     except ValueError as exc:

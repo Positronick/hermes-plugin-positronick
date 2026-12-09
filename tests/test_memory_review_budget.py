@@ -238,7 +238,7 @@ class SchemaV5Test(BudgetCase):
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(memory_review_log)")}
             self.assertIn("hold_hash", columns)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM memory_review_log").fetchone()[0], 1, "the row survived")
         self.assertIsNone(self.rows()[0]["hold_hash"])
         self.mr.sweep("bot")

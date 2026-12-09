@@ -494,10 +494,10 @@ class MigrationTest(TempHome):
             self.assertIn("proxy_settings", tables)
             self.assertIn("proxy_runtime", tables)
             self.assertIn("schema_version", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
         self.meta.init_db()  # idempotent
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 6)
 
 
 if __name__ == "__main__":
