@@ -14,9 +14,9 @@ Rules this module keeps (spec ``design/conduit/spec.md`` §3 and Daneel's ruling
 - **A step it cannot write is not lost at once.** A failed insert (busy past 0.02 s, table missing, disk full, anything) puts the step in the
   in-memory :data:`unjournaled` dict (at most :data:`UNJOURNALED_MAX`, oldest dropped first). :func:`on_post_tool_call` then tries to write
   the whole row with ``late=1``; if that fails too the step is logged at WARNING and dropped.
-- **What lands in ``args``**: the arguments as JSON, redacted with stock ``agent.redact.redact_sensitive_text(text, force=True)`` and cut to
-  :data:`ARGS_MAX` characters. If the redactor cannot be imported or raises, or the JSON is longer than :data:`REDACT_INPUT_MAX` (the whole
-  text must be redacted before it is cut, and a redaction pass over a megabyte would slow the tool), ``args`` is NULL. Tool output is never stored.
+- **What lands in ``args``**: the arguments as JSON, redacted in two passes with stock ``agent.redact.redact_sensitive_text(..., force=True)`` (every string leaf and
+  dict key alone, then the whole JSON text) and only then cut to :data:`ARGS_MAX` characters. If the redactor cannot be imported or raises, or the JSON is longer than :data:`REDACT_INPUT_MAX` (8,000: the whole
+  text must be redacted before it is cut, and two passes over a large input would slow the tool), ``args`` is NULL. Tool output is never stored.
 - One connection per call (not per thread: stock runs every ``pre_tool_call`` callback on a fresh daemon thread, so a thread-local
   connection would never be reused), always with ``timeout=0.02``, ``PRAGMA busy_timeout=20``, WAL and ``synchronous=NORMAL``. The hot path
   opens the file ``mode=rw``: a missing ``steps.db`` is never created from a hook, only by :func:`init_db` (called in ``register()``).
@@ -41,7 +41,7 @@ LOG = logging.getLogger("positronick.step_journal")
 
 USER_VERSION = 1
 ARGS_MAX = 200
-REDACT_INPUT_MAX = 50_000
+REDACT_INPUT_MAX = 8_000  # QA: at 50,000 one pre_tool_call cost up to 472 ms; at 8,000 every shape costs under 15 ms CPU
 UNJOURNALED_MAX = 1000
 PRUNE_MAX_AGE_SECONDS = 7 * 24 * 3600
 PRUNE_MAX_ROWS = 50_000

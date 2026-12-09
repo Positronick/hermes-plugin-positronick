@@ -439,6 +439,12 @@ class RedactionTest(JournalCase):
         self.assertNotIn("Zx81kq0pLmN3vB7c", stored)
         self.assertNotIn("Qw9eR7tYuI5oP3aS", stored)
 
+    def test_a_yaml_password_nested_in_a_list_is_redacted(self):
+        self.pre(args={"files": [{"content": "a: 1\npassword: Zx81kq0pLmN3vB7c"}]})
+        stored = self.rows()[0]["args"]
+        self.assertIsNotNone(stored)
+        self.assertNotIn("Zx81kq0pLmN3vB7c", stored)
+
     def test_a_partial_private_key_with_no_end_line_is_redacted(self):
         body = "MHcCAQEEIKmN3pQ7rS9tU1vW5xY8zA2bC4dE6fG0hJ"
         self.pre(args={"command": f"printf '-----BEGIN EC PRIVATE KEY-----\n{body}\n' > part1"})
@@ -462,6 +468,15 @@ class RedactionTest(JournalCase):
             self.pre(args={"command": "x"})
         self.assertIsNone(self.rows()[0]["args"])
 
+    def test_redaction_is_forced_even_with_redact_secrets_off(self):
+        """A string leaf is redacted with force=True: stock's own switch (``redact_secrets`` off) must not let a secret through."""
+        import agent.redact as stock
+        with mock.patch.object(stock, "_REDACT_ENABLED", False, create=True):
+            self.pre(args={"c": "a: 1\npassword: Zx81kq0pLmN3vB7c"})
+        stored = self.rows()[0]["args"]
+        self.assertIsNotNone(stored)
+        self.assertNotIn("Zx81kq0pLmN3vB7c", stored)
+
     def test_redaction_is_forced(self):
         calls = []
 
@@ -469,7 +484,7 @@ class RedactionTest(JournalCase):
             calls.append(kwargs)
             return text
         with mock.patch.dict(sys.modules, {"agent.redact": types.SimpleNamespace(redact_sensitive_text=spy)}):
-            self.pre(args={"a": 1})
+            self.pre(args={"a": 1, "c": "a: 1\npassword: x"})
         self.assertTrue(calls)
         self.assertTrue(all(call == {"force": True} for call in calls), calls)  # the leaf passes and the whole-text pass, all forced
 
@@ -490,6 +505,34 @@ class RedactionTest(JournalCase):
     def test_unserialisable_args_do_not_lose_the_row(self):
         self.pre(args={"obj": object()})
         self.assertEqual(len(self.rows()), 1)
+
+    def test_args_over_8000_json_characters_store_null(self):
+        self.assertEqual(self.journal.REDACT_INPUT_MAX, 8_000)
+        overhead = len(json.dumps({"b": ""}, sort_keys=True))
+        self.pre(call="c-over", args={"b": "y" * (8_001 - overhead)})
+        self.pre(call="c-under", args={"b": "y" * (7_990 - overhead)})
+        rows = {r["tool_call_id"]: r for r in self.rows()}
+        self.assertEqual(len(json.dumps({"b": "y" * (8_001 - overhead)}, sort_keys=True)), 8_001)
+        self.assertIsNone(rows["c-over"]["args"])
+        self.assertEqual(len(rows["c-under"]["args"]), 200)
+        self.assertEqual(len(rows["c-over"]["tool"]), len("terminal"))  # the row is still written
+
+    def test_an_8kb_secret_bearing_write_costs_under_30ms_cpu(self):
+        """Loose on purpose: guards against a return to a 50 KB cap, where this shape cost 80-160 ms CPU."""
+        lines = ["export API_KEY=Zx81kq0pLmN3vB7c", "password: Qw9eR7tYuI5oP3aS", "curl https://a:hunter2pw@example.com/x"]
+        content = ""
+        while len(content) < 7_500:
+            content += "\n".join(lines) + "\n"
+        args = {"path": ".env", "content": content}
+        self.assertLessEqual(len(json.dumps(args, sort_keys=True)), self.journal.REDACT_INPUT_MAX)
+        self.assertIsNotNone(self.journal._redacted_args(args))  # inside the cap: really redacted, not skipped
+        samples = []
+        for _ in range(5):
+            t0 = time.process_time()
+            self.journal._redacted_args(args)
+            samples.append(time.process_time() - t0)
+        samples.sort()
+        self.assertLess(samples[2], 0.030, samples)
 
     def test_a_huge_args_blob_is_not_redacted_and_stores_null(self):
         spy = mock.Mock(side_effect=AssertionError("redactor ran on a huge input"))
