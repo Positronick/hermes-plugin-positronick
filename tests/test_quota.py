@@ -123,6 +123,8 @@ class QuotaCase(unittest.TestCase):
         self.creds_calls = []
         self.creds = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}
         self.model_cfg = {}
+        self.present = {}  # provider -> {name: bool}: the stub of the local credential presence check (a fingerprint of booleans)
+        self.presence_calls = []
         self.warn = {}  # provider -> number | Exception | None (the stub of the stock policy lookup)
         self.patches = {
             "_clock": self.clock,
@@ -132,6 +134,7 @@ class QuotaCase(unittest.TestCase):
             "_xai_headers": lambda: {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"},
             "_read_config": lambda: self.model_cfg,
             "_warn_percent": self._warn_percent,
+            "_presence": self._presence,
         }
         for name, value in self.patches.items():
             old = getattr(self.quota, name)
@@ -159,6 +162,10 @@ class QuotaCase(unittest.TestCase):
 
     def claude_calls(self):
         return [c for c in self.usage_calls if c == "anthropic"]
+
+    def _presence(self, provider):
+        self.presence_calls.append(provider)
+        return dict(self.present.get(provider, {}))
 
     def _warn_percent(self, provider):
         answer = self.warn.get(provider)

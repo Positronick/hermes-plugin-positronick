@@ -418,8 +418,11 @@ origin (2 s, no key, no redirect), read in the same call as `/teamclaude/quota`:
 Anthropic pool and `get_provider_auth_state("anthropic")` are never touched there (stock would read Claude Code's own login, another account). A config that
 cannot be read is `unknown`. Other routes read Hermes's stored state. **Limit:** Hermes stores no expiry for Codex and xAI logins, so those rows are
 never `expiring`, only `relogin` after Hermes or the provider has refused them. The pool and auth-state reads are local files and run on every poll; a
-`not_connected` row makes no upstream call, so it is checked again on the next poll (a login made a minute ago shows at once), while an upstream read still
-never comes sooner than 300 s after the last one.
+`not_connected` row re-checks local credentials only: inside the 300 s floor it looks at the presence of a credential (pool rows, a stored token, an env
+key or the profile's `.env`, Claude Code's credentials file; file reads, never a resolver, never a refresh) and calls the usage fetcher again only when one
+appeared that was not there at the last read (a login made a minute ago shows at once). Stock's resolvers behind a "no login" can refresh (Claude Code's
+token POST, Codex's `select()`), so a poll that merely repeats it would break the floor. SuperGrok's "no login" has no refresh behind it and is re-checked
+on every poll. An upstream read never comes sooner than 300 s after the last one otherwise.
 
 ### The ToS line
 Claude's `/api/oauth/usage` (through Hermes), Codex's `wham/usage` (through Hermes) and SuperGrok's billing are undocumented consumer-plan endpoints

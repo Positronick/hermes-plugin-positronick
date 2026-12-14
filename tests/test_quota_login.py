@@ -320,6 +320,126 @@ class NotConnectedRecheckTest(LoginCase):
         self.assertEqual(self.net.requests, [])
 
 
+class NotConnectedFloorTest(LoginCase):
+    """A not_connected Claude (Hermes route) or Codex row is NOT local: stock's resolvers behind a ``None`` can refresh (Claude Code's token POST,
+    ``load_pool().select()``). So the fetcher runs again inside the 300 s floor only when a local presence check finds a credential that was not there."""
+    def polls(self, n=10, step=6, **params):
+        for _ in range(n):
+            self.get(**params)
+            self.clock.advance(step)
+
+    def test_claude_not_connected_polled_10_times_in_60_s_with_refresh_calls_the_fetcher_once(self):
+        self.usage["anthropic"] = None
+        self.polls(refresh=1)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_codex_not_connected_polled_10_times_in_60_s_with_refresh_calls_the_fetcher_once(self):
+        self.usage["openai-codex"] = None
+        self.polls(refresh=1)
+        self.assertEqual(self.usage_calls.count("openai-codex"), 1)
+
+    def test_claude_not_connected_then_a_pool_entry_at_10_s_then_refresh_at_11_s_is_connected_with_two_fetcher_calls(self):
+        self.usage["anthropic"] = None
+        self.assertEqual(self.row(self.get(), "anthropic")["state"], "not_connected")
+        self.clock.advance(10)
+        self.present["anthropic"] = {"pool": True}
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 20.0)])
+        self.clock.advance(1)
+        row = self.row(self.get(refresh=1), "anthropic")
+        self.assertEqual((row["state"], row["connected"], row["login"]["state"]), ("ok", True, "ok"))
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_codex_not_connected_then_a_stored_token_appears_is_read_again_once(self):
+        self.usage["openai-codex"] = None
+        self.get()
+        self.clock.advance(10)
+        self.present["openai-codex"] = {"token": True}
+        self.usage["openai-codex"] = snapshot("openai-codex", [window("Weekly", 10.0)])
+        row = self.row(self.get(refresh=1), "openai-codex")
+        self.assertEqual(row["state"], "ok")
+        self.assertEqual(self.usage_calls.count("openai-codex"), 2)
+
+    def test_a_credential_that_was_already_there_at_the_last_read_does_not_reopen_the_floor(self):
+        self.present["anthropic"] = {"env": True}  # an env key that stock found unusable: not_connected, and present at that read
+        self.usage["anthropic"] = None
+        self.polls(refresh=1)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_the_presence_check_never_calls_the_fetcher_or_a_resolver(self):
+        self.usage["anthropic"] = None
+        self.get()
+        before = len(self.usage_calls)
+        self.polls(5, refresh=1)
+        self.assertEqual(len(self.usage_calls), before)
+        self.assertIn("anthropic", self.presence_calls)
+
+    def test_a_presence_check_that_raises_keeps_the_floor(self):
+        self.usage["anthropic"] = None
+        self.get()
+        self.quota._presence = lambda pid: (_ for _ in ()).throw(RuntimeError("boom " + TOKEN))
+        self.clock.advance(10)
+        response = self.get(refresh=1)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertNotIn(TOKEN, response.text)
+
+    def test_a_good_read_is_never_presence_checked(self):
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 20.0)])
+        self.get()
+        self.presence_calls.clear()
+        self.get(refresh=1)
+        self.assertNotIn("anthropic", self.presence_calls)
+
+    def test_a_teamclaude_route_never_reads_the_anthropic_presence_sources(self):
+        self.tc({"accounts": [account()]})
+        self.get()
+        self.assertNotIn("anthropic", self.pool_calls + self.state_calls + self.presence_calls)
+
+
+class DefaultPresenceTest(unittest.TestCase):
+    """The real presence check on a temp home: booleans only, files and environment only."""
+    def setUp(self):
+        import tempfile
+        from test_quota import load_api
+        self.quota = load_api().quota
+        self.tmp = tempfile.mkdtemp(prefix="hq-presence-", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        keys = ("HERMES_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+        saved = {k: os.environ.get(k) for k in keys}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in saved.items()])
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ["HERMES_HOME"] = self.tmp
+        os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.tmp, "claude")
+        for name, stub in (("_pool_entries", lambda pid: []), ("_auth_state", lambda pid: None)):
+            old = getattr(self.quota, name)
+            setattr(self.quota, name, stub)
+            self.addCleanup(setattr, self.quota, name, old)
+
+    def test_nothing_present(self):
+        self.assertEqual(self.quota._default_presence("anthropic"), {"pool": False, "env": False, "claude_file": False})
+        self.assertEqual(self.quota._default_presence("openai-codex"), {"pool": False, "token": False})
+        self.assertEqual(self.quota._default_presence("xai-oauth"), {})
+
+    def test_env_dotenv_and_claude_file_count_and_only_as_booleans(self):
+        os.environ["ANTHROPIC_API_KEY"] = TOKEN
+        self.assertTrue(self.quota._default_presence("anthropic")["env"])
+        del os.environ["ANTHROPIC_API_KEY"]
+        with open(os.path.join(self.tmp, ".env"), "w") as handle:
+            handle.write("ANTHROPIC_TOKEN=\"\"\nOTHER=1\nexport CLAUDE_CODE_OAUTH_TOKEN=abc\n")
+        self.assertTrue(self.quota._default_presence("anthropic")["env"])
+        os.makedirs(os.path.join(self.tmp, "claude"))
+        with open(os.path.join(self.tmp, "claude", ".credentials.json"), "w") as handle:
+            handle.write("{ not json, never parsed " + TOKEN)
+        found = self.quota._default_presence("anthropic")
+        self.assertTrue(found["claude_file"])
+        self.assertTrue(all(isinstance(v, bool) for v in found.values()))
+
+    def test_an_empty_dotenv_value_is_not_a_credential(self):
+        with open(os.path.join(self.tmp, ".env"), "w") as handle:
+            handle.write("ANTHROPIC_API_KEY=\nANTHROPIC_TOKEN=''\n")
+        self.assertFalse(self.quota._default_presence("anthropic")["env"])
+
+
 class NoWriteAndNoLeakTest(LoginCase):
     def _arm(self):
         """Every stock function that writes, refreshes or picks a credential raises; ``called`` records the attempt."""
