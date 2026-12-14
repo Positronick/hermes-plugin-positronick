@@ -24,8 +24,11 @@ Login health (Q2, spec D8): every row's ``login`` object. Read only, never a wri
 the source, as for the numbers. A TeamClaude loopback route: ONLY TeamClaude's ``GET <origin>/teamclaude/status``, read inside the same call (so the same
 300 s floor and the same cache entry) as ``/teamclaude/quota``; the Anthropic pool and ``get_provider_auth_state("anthropic")`` are never touched there,
 and a config that cannot be read is ``unknown``. Every other row: the persisted pool rows' ``last_status``, the auth store's ``last_auth_error`` and Q1's
-recorded 401/403. Those two are local file reads, made on every poll. A ``not_connected`` row made no upstream call, so it is read again on the next poll;
-an upstream read still never comes sooner than 300 s after the last one.
+recorded 401/403. Those two are local file reads, made on every poll. A ``not_connected`` row is NOT local for Claude (Hermes route) and Codex: stock's resolvers behind
+a ``None`` can refresh (Claude Code's token POST, ``load_pool().select()``). So inside the 300 s floor such a row re-checks only the PRESENCE of a
+credential (pool rows, a stored token, an env key, Claude Code's credentials file: file reads, never a resolver, never a refresh) and calls the fetcher
+again only when one appeared that was not there at the last read; SuperGrok's row has no refresh behind it and is re-checked every poll. An upstream
+read never comes sooner than 300 s after the last one otherwise.
 
 Never raises into the route: a reader that blows up is one row of ``unknown``.
 """
@@ -188,6 +191,50 @@ _read_config: Callable[[], Any] = _default_read_config
 _warn_percent: Callable[[str], Optional[float]] = _default_warn_percent
 _pool_entries: Callable[[str], Any] = _default_pool_entries
 _auth_state: Callable[[str], Any] = _default_auth_state
+
+
+def _env_key_present(names: Tuple[str, ...]) -> bool:
+    """Is one of ``names`` set (non-empty) in the process environment or in the profile's ``.env``? Only a yes/no: the value is never kept."""
+    if any((os.environ.get(name) or "").strip() for name in names):
+        return True
+    home = (os.environ.get("HERMES_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
+    try:
+        with open(os.path.join(home, ".env"), encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.removeprefix("export ").strip() in names and value.strip().strip("\"'"):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _default_presence(pid: str) -> Dict[str, bool]:
+    """Which local credentials exist for ``pid`` (booleans only; no value is read into the answer). Every source is a file or the environment: NEVER a
+    stock resolver (those refresh) and never the fetcher. Used only to decide whether a ``not_connected`` row may skip the 300 s floor."""
+    if pid == "xai-oauth":
+        return {}
+    found: Dict[str, bool] = {}
+    try:
+        found["pool"] = bool(_pool_entries(pid))
+    except Exception:  # noqa: BLE001
+        found["pool"] = False
+    if pid == "anthropic":
+        found["env"] = _env_key_present(("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"))
+        override = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()  # same path as stock's claude_code_credentials_path(); existence only, never parsed
+        root = os.path.expanduser(override) if override else os.path.join(os.path.expanduser("~"), ".claude")
+        found["claude_file"] = os.path.exists(os.path.join(root, ".credentials.json"))
+    else:
+        try:
+            state = _auth_state(pid)
+            tokens = state.get("tokens") if isinstance(state, dict) else None
+            found["token"] = any(isinstance(box, dict) and bool(box.get("access_token") or box.get("refresh_token")) for box in (tokens, state))
+        except Exception:  # noqa: BLE001
+            found["token"] = False
+    return found
+
+
+_presence: Callable[[str], Dict[str, bool]] = _default_presence
 
 
 # -- small helpers -----------------------------------------------------------------------------------------------------------------
@@ -616,7 +663,7 @@ def read_login(profile: str, pid: str, result: Dict[str, Any], failure: Optional
 
 # -- the cache ---------------------------------------------------------------------------------------------------------------------
 class _Entry:
-    __slots__ = ("result", "last_attempt", "good", "good_at", "failure", "denied_since")
+    __slots__ = ("result", "last_attempt", "good", "good_at", "failure", "denied_since", "presence")
 
     def __init__(self) -> None:
         self.result: Optional[Dict[str, Any]] = None
@@ -624,6 +671,7 @@ class _Entry:
         self.good: Optional[Dict[str, Any]] = None
         self.good_at = 0.0
         self.failure: Optional[Dict[str, Any]] = None
+        self.presence: Dict[str, bool] = {}  # which local credentials existed when the fetcher was last called (booleans; see ``_default_presence``)
         self.denied_since: Optional[str] = None  # when the first poll of an unbroken run of 401/403 answers saw one (login health ``since``)
 
 
@@ -646,10 +694,29 @@ def last_failure(profile: str, pid: str) -> Optional[Dict[str, Any]]:
         return dict(entry.failure) if entry is not None and entry.failure is not None else None
 
 
-def _reusable(entry: _Entry, now: float, refresh: bool) -> bool:
-    """May the last attempt be served instead of asking upstream? A clock that moved back makes the age negative: read again."""
-    if entry.result is None or entry.result["state"] == "not_connected":
-        return False  # "not connected" made no upstream call (the credentials resolve locally): a login made since is seen on the next poll, floor or not
+def _appeared(before: Dict[str, bool], now: Dict[str, bool]) -> bool:
+    """Is some local credential present now that was not at the last read?"""
+    return any(present and not before.get(name) for name, present in now.items())
+
+
+def _safe_presence(pid: str) -> Dict[str, bool]:
+    try:
+        found = _presence(pid)
+        return {str(k): bool(v) for k, v in found.items()} if isinstance(found, dict) else {}
+    except Exception:  # noqa: BLE001 - an unreadable source says nothing
+        return {}
+
+
+def _reusable(entry: _Entry, now: float, refresh: bool, presence: Optional[Dict[str, bool]] = None) -> bool:
+    """May the last attempt be served instead of asking upstream? A clock that moved back makes the age negative: read again.
+    A ``not_connected`` row may skip the floor in two cases only. SuperGrok: its "no login" comes from a local resolve that never refreshes, so it is read
+    on every poll. Claude (Hermes route) and Codex: stock's resolvers behind a ``None`` can refresh (a token POST, ``select()``), so the floor stands
+    unless a local presence check (``presence``, file reads only) finds a credential that was not there at the last read."""
+    if entry.result is None:
+        return False
+    if entry.result["state"] == "not_connected":
+        if entry.result["id"] == "xai-oauth" or (presence is not None and _appeared(entry.presence, presence)):
+            return False
     age = now - entry.last_attempt
     if age < 0:
         return False
@@ -708,11 +775,16 @@ def _provider(profile: str, pid: str, refresh: bool) -> Dict[str, Any]:
         lock = _key_locks.setdefault(key, threading.Lock())
     with lock:  # one read of a provider at a time: a second caller waits and then finds it cached
         now = _clock()
-        if not _reusable(entry, now, refresh):
+        gone = entry.result is not None and entry.result["state"] == "not_connected" and pid != "xai-oauth"
+        if not _reusable(entry, now, refresh, _safe_presence(pid) if gone else None):
             result = _safe_read(pid)
+            # Only a not_connected row needs the fingerprint, and only then is a local presence read made (never on a TeamClaude route: the Anthropic
+            # pool is not touched there).
+            seen = _safe_presence(pid) if result["state"] == "not_connected" else {}
             now = _clock()
             with _guard:
                 _settle(entry, result, now)
+                entry.presence = seen
         with _guard:
             row = _row(entry, now)
             result, failure, denied_since = entry.result, dict(entry.failure) if entry.failure else None, entry.denied_since
