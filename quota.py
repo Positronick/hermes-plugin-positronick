@@ -369,7 +369,7 @@ def read_anthropic() -> Dict[str, Any]:
     if found is None:
         return stock
     team = _read_teamclaude(*found)
-    if team["state"] != "ok" and stock["reason"] and team["reason"]:  # spec Q1b: unknown with stock's reason beside TeamClaude's
+    if team["state"] != "ok" and stock["reason"] and not stock["failed"] and team["reason"]:  # spec Q1b: unknown with stock's reason (an API key's) beside TeamClaude's
         team["reason"] = f"{stock['reason']}; {team['reason']}"
     return team
 
