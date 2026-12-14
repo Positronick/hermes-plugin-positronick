@@ -122,7 +122,8 @@ def _default_read_config() -> Any:
     return cfg
 
 
-# Our row id -> stock's provider-profile name where they differ (stock 1.0.3 providers/__init__.py:292: SuperGrok's profile is ``xai``).
+# Our row id -> stock's provider-profile name where they differ. Stock 1.0.3 has no profile ``xai-oauth`` (providers/__init__.py:292 lists it among the ids
+# without one); SuperGrok's profile is named ``xai`` (plugins/model-providers/xai/__init__.py:8).
 _PROFILE_NAMES = {"xai-oauth": "xai"}
 
 
