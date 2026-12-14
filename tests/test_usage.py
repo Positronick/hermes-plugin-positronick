@@ -737,6 +737,38 @@ class ReadOnlyTest(UsageCase):
         finally:
             conn.close()
 
+    def test_the_store_is_opened_by_a_mode_ro_uri_and_query_only_is_set_before_any_read(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        self.add()
+        seen = []
+        real = sqlite3.connect
+
+        class Spy:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def execute(self, sql, *args):
+                seen.append(sql)
+                return self.conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        def connect(target, *args, **kwargs):
+            seen.append(("connect", target, kwargs.get("uri")))
+            return Spy(real(target, *args, **kwargs))
+
+        with mock.patch.object(self.usage.sqlite3, "connect", connect):
+            self.ok()
+        opened = [item for item in seen if isinstance(item, tuple)]
+        self.assertEqual(len(opened), 1)
+        _tag, uri, is_uri = opened[0]
+        self.assertTrue(is_uri and uri.startswith("file:"), uri)
+        self.assertRegex(uri, r"[?&]mode=ro(&|$)")
+        self.assertNotRegex(uri, r"mode=rw")
+        statements = [item for item in seen if isinstance(item, str)]
+        self.assertEqual(statements[0], "PRAGMA query_only=1")
+
     def test_a_cold_store_is_unchanged_in_bytes_and_mtime_and_gets_no_side_file(self):
         os.environ["ANTHROPIC_API_KEY"] = API_KEY
         self.add()
