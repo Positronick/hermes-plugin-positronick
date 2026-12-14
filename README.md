@@ -350,8 +350,7 @@ providers, always all three in this order: `anthropic` (Claude), `xai-oauth` (Su
       "as_of", "state": "ok"|"stale"|"unknown"|"not_connected", "reason", "login": {"state": "unknown", ...},
       "warn_used_percent": number 0..100 | null}]}
 
-Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and for Codex `session` / `week`. `login.state` is always `unknown` in v0.7.0
-(login health is the next card). `warn_used_percent` (Q1b, an optional field: no api bump) is the warn threshold of that provider's
+Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and for Codex `session` / `week`. Each row's `login` is the login health (v0.7.1, see "Login health"). `warn_used_percent` (Q1b, an optional field: no api bump) is the warn threshold of that provider's
 `account_usage_policy()` run through stock `agent.account_usage.normalize_account_usage_policy`, and only when its `display_mode` is `persistent`;
 otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when the lookup raises. It is read when the answer is built, not cached. The answer carries no token, no upstream body, no header and no URL; the app needs no secret. `/health` lists `quota`
 (`api` 6). An explicit `profile` that is not the one this route runs in answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read
@@ -398,6 +397,30 @@ exception's class name, after `"<Provider> usage not readable: "`. An upstream b
 the answer or the log. The HTTP status of the last failed read of each provider is kept in memory (`quota.last_failure(profile, id)`: `{status, detail,
 at}`; `status` is null for a transport error; a good read clears it) for the login-health card to read.
 
+### Login health (v0.7.1)
+Every row carries `login: {state, since, code, why, expires_at, command}`; `state` is `ok`, `expiring`, `relogin` or `unknown`. It is read only: no
+`select()`, no refresh, no auth-store save, and no upstream call beyond the two TeamClaude reads below. `why` is a fixed text; `code` is kept only when it is
+a short snake_case word; no token, refresh token, preview or upstream body is ever in the object. `command` is `hermes auth add <id>`, with
+`hermes -p <profile> ` in front for a profile that is not the default one.
+
+`relogin` comes from one of four signals:
+1. a persisted pool row of the provider with `last_status == "dead"` (read from auth.json by `read_credential_pool`, as an attribute, never via `select()`);
+2. `get_provider_auth_state(id)["last_auth_error"]` with `relogin_required: true` (`code`, `at` = `since`); ignored when the same state still holds a token
+   (a later login leaves the marker behind);
+3. the 401 or 403 that the usage or billing read of the quota itself got (`code` `http_401` / `http_403`, `since` = the first poll of the run);
+4. TeamClaude's `GET /teamclaude/status` with every Claude account in `error` or `subscriptionLost`. TeamClaude's `remedy` becomes `command` only when it
+   matches `teamclaude [a-z -]+`, else `teamclaude login`.
+
+`expiring` is a TeamClaude `refreshTokenExpiresAt` within 72 h (of an account that is still alive). Otherwise `ok` when the row is connected, `unknown` when not.
+
+**The route decides Claude's source.** On a TeamClaude loopback route Claude's login health comes ONLY from `/teamclaude/status` on the same `127.0.0.1`
+origin (2 s, no key, no redirect), read in the same call as `/teamclaude/quota`: one poll is one read, under the same 300 s floor and cache entry. The
+Anthropic pool and `get_provider_auth_state("anthropic")` are never touched there (stock would read Claude Code's own login, another account). A config that
+cannot be read is `unknown`. Other routes read Hermes's stored state. **Limit:** Hermes stores no expiry for Codex and xAI logins, so those rows are
+never `expiring`, only `relogin` after Hermes or the provider has refused them. The pool and auth-state reads are local files and run on every poll; a
+`not_connected` row makes no upstream call, so it is checked again on the next poll (a login made a minute ago shows at once), while an upstream read still
+never comes sooner than 300 s after the last one.
+
 ### The ToS line
 Claude's `/api/oauth/usage` (through Hermes), Codex's `wham/usage` (through Hermes) and SuperGrok's billing are undocumented consumer-plan endpoints
 with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: medium (Claude, Codex already called by Hermes on `/usage`), medium-high
@@ -421,7 +444,7 @@ tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`;
   `{delivery_id, status, from, to, updated_at}` to the bot that sent the delivery (the receipt's `author.id` is exactly `bot:<name>`).
   A bad id, an unknown id, another bot's delivery, a bad `bot` and an unreadable receipt all answer `200 {delivery_id, status: null}`,
   so they cannot be told apart. It is read-only and has no auth code of its own: it sits behind the dashboard's normal auth like
-  every plugin route. `GET /health` shows `version` 0.7.0, `api` 6 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode, quota` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
+  every plugin route. `GET /health` shows `version` 0.7.1, `api` 6 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode, quota` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
 - Never sent, by the event or the endpoint: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
 - Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
 - Needs Hermes `>=0.23`: the event uses only `broadcast_plugin_event` (in v0.23.0). v0.23.1 has no session-scoped event, so the event goes to every client of the process.
