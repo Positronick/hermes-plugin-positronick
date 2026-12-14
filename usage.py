@@ -8,9 +8,9 @@ Pure stdlib plus the sibling ``quota.py`` (loaded by path, like every helper her
 READ ONLY, by construction:
 * ``state.db`` is opened through a ``sqlite3`` URI with ``mode=ro`` plus ``PRAGMA query_only=1``, and the read is one deferred transaction that is
   rolled back and closed before the function returns: no ``VACUUM``, no WAL checkpoint, no lock held past the read.
-* When the store has no ``-wal``, ``-shm`` or ``-journal`` file (nothing has it open), the URI also says ``immutable=1``: SQLite then makes no side file.
-  Without it, SQLite creates an empty ``-shm`` and ``-wal`` even for a read-only WAL reader. With a live writer the files exist and the read goes
-  through them; the db file and the ``-wal`` are never changed (``-shm`` is SQLite's own read-lock index: any WAL reader, stock's too, updates it).
+* Never ``immutable=1``: it tells SQLite the file cannot change, and a Hermes writer that opens the store mid-read would then give a torn answer (old and
+  new pages mixed) that is cached for 60 s. With ``mode=ro`` alone the read is a consistent snapshot. The db file and the ``-wal`` are never changed;
+  SQLite may create or update the ``-shm`` read-lock index (any WAL reader, stock's too, does).
 
 Billing of a row (D14, with the rules of Quota Q1b and Q2's reviews; nothing here calls a stock resolver, ``select()`` or a refresh):
 1. ``subscription``: ``cost_status == "included"``, or ``billing_mode == "subscription_included"``, or provider ``openai-codex`` / ``xai-oauth``.
@@ -41,7 +41,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 CACHE_SECONDS = 60.0
-PROBE_FLOOR_SECONDS = 300.0   # Q1's floor: one TeamClaude probe per origin per 5 minutes
 TOP_CHATS = 20
 MAX_ANCESTOR_ROUNDS = 64      # a parent chain this long is not a chat: stop walking
 CHUNK = 500
@@ -51,8 +50,8 @@ ANTHROPIC_ENV = ("ANTHROPIC_TOKEN", "ANTHROPIC_API_KEY")  # the order of stock's
 
 # What the answer needs from the store (spec U1 "Schema check"); a missing one is named as ``table.column``.
 REQUIRED: Dict[str, Tuple[str, ...]] = {
-    "sessions": ("id", "source", "parent_session_id", "started_at", "ended_at", "end_reason", "title", "archived", "last_activity_at",
-                 "input_tokens", "output_tokens", "cache_read_tokens", "billing_provider", "billing_base_url", "billing_mode",
+    "sessions": ("id", "source", "parent_session_id", "started_at", "ended_at", "end_reason", "title", "archived", "last_activity_at", "model", "api_call_count",
+                 "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "billing_provider", "billing_base_url", "billing_mode",
                  "estimated_cost_usd", "actual_cost_usd", "cost_status"),
     "session_model_usage": ("session_id", "model", "billing_provider", "billing_base_url", "billing_mode", "task", "api_call_count",
                             "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
@@ -178,15 +177,20 @@ def _env_value(name: str) -> str:
 def credential_kind() -> Optional[str]:
     """What the profile's current Anthropic credential is: ``subscription``, ``api`` or None. Local, non-refreshing reads only."""
     for name in ANTHROPIC_ENV:
-        kind = _prefix_kind(_env_value(name))
-        if kind is not None:
-            return kind
+        value = _env_value(name)
+        if value:
+            # The first variable that is set decides. A key with no known prefix (TeamClaude's ``cc-`` proxy key, any other proxy key) is NOT classified
+            # and does NOT fall through to the pool: stock seeds ``env:<NAME>`` pool rows for every env key with a default ``auth_type`` of ``api_key``.
+            return _prefix_kind(value)
     try:
         rows = _pool_entries("anthropic")
     except Exception:  # noqa: BLE001 - an unreadable pool says nothing
         return None
     kinds = set()
     for row in rows if isinstance(rows, (list, tuple)) else ():
+        source = _text(row.get("source") if isinstance(row, dict) else getattr(row, "source", None))
+        if source.startswith("env:"):  # stock's default for an env key (credential_pool.py :2634-2637), not a type that was recorded
+            continue
         auth = _text(row.get("auth_type") if isinstance(row, dict) else getattr(row, "auth_type", None))
         if auth == "oauth":
             kinds.add("subscription")
@@ -196,10 +200,6 @@ def credential_kind() -> Optional[str]:
 
 
 # -- TeamClaude (rule 2) -----------------------------------------------------------------------------------------------------------
-_probes: Dict[str, Tuple[float, bool]] = {}  # origin -> (when, is TeamClaude)
-_guard = threading.Lock()
-
-
 def _probe_teamclaude(origin: str) -> bool:
     """One ``GET <origin>/teamclaude/quota`` through Q1's reader (2 s, no key, no redirect). True only for a 200 with an ``aggregate`` object."""
     try:
@@ -211,21 +211,20 @@ def _probe_teamclaude(origin: str) -> bool:
 
 def teamclaude_confirmed(profile: str, base_url: Any) -> bool:
     """Is ``base_url`` a TeamClaude origin? Only the literal ``127.0.0.1`` is ever asked (Q1's ``_loopback_origin``: ``localhost``, ``::1``, any other
-    host and userinfo give None, with no request). Q1's cached good read of that origin answers first; else one probe per origin per 300 s."""
+    host and userinfo give None, with no request). Q1's cached good read of that origin answers first. Else the ONE 300 s floor per origin that ``/quota``
+    and ``/usage`` share (``quota.claim_teamclaude_attempt``, success or failure): inside it no request is made and the last attempt's answer stands
+    (``unknown`` when it was not a good one); outside it one probe."""
     found = quota._loopback_origin(base_url)
     if found is None:
         return False
     origin, hostport = found
     if quota.teamclaude_confirmed(profile, hostport):
         return True
-    now = _clock()
-    with _guard:
-        cached = _probes.get(origin)
-        if cached is not None and 0 <= now - cached[0] < PROBE_FLOOR_SECONDS:
-            return cached[1]
+    claimed, last_answer = quota.claim_teamclaude_attempt(origin)
+    if not claimed:
+        return last_answer is True
     answer = _probe_teamclaude(origin)
-    with _guard:
-        _probes[origin] = (_clock(), answer)
+    quota.note_teamclaude_result(origin, answer)
     return answer
 
 
@@ -278,8 +277,7 @@ def _connect(path: str) -> sqlite3.Connection:
     """The one way ``state.db`` is opened: read only (see the module text). Raises StateUnavailable without a path or SQLite text."""
     if not os.path.isfile(path):
         raise StateUnavailable("no state.db")
-    cold = not any(os.path.exists(path + suffix) for suffix in ("-wal", "-shm", "-journal"))
-    uri = Path(path).resolve().as_uri() + ("?mode=ro&immutable=1" if cold else "?mode=ro")
+    uri = Path(path).resolve().as_uri() + "?mode=ro"  # never ``immutable=1``: a writer that starts mid-read would give a torn answer (old and new pages mixed)
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None)
         conn.execute("PRAGMA query_only=1")
@@ -305,11 +303,23 @@ WHERE s.started_at > ? AND u.task = ''
 GROUP BY 1, u.model, u.billing_provider, u.billing_base_url, u.billing_mode, u.cost_status
 """
 
+# A session with no usage row of its own (task '', written before the table existed, or by a store that never filled it) is counted from its own columns,
+# so the totals equal stock's analytics (``FROM sessions WHERE started_at > ?``) for any ``days``. Same shape as ``_ROUTE_SQL``.
+_LEGACY_SQL = """
+SELECT date(s.started_at, 'unixepoch', 'localtime'), s.model, s.billing_provider, s.billing_base_url, s.billing_mode, s.cost_status,
+       SUM(s.input_tokens), SUM(s.output_tokens), SUM(s.cache_read_tokens), SUM(s.cache_write_tokens), SUM(s.reasoning_tokens),
+       SUM(s.api_call_count), COUNT(DISTINCT s.id), SUM(s.estimated_cost_usd), SUM(s.actual_cost_usd)
+FROM sessions s
+WHERE s.started_at > ? AND NOT EXISTS (SELECT 1 FROM session_model_usage u WHERE u.session_id = s.id AND u.task = '')
+GROUP BY 1, s.model, s.billing_provider, s.billing_base_url, s.billing_mode, s.cost_status
+"""
+
 
 def _by_route_and_day(conn: sqlite3.Connection, cutoff: float, judge: _Judge) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     routes: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     days: Dict[str, Dict[str, Any]] = {}
-    for (day, model, provider, base_url, mode, status, t_in, t_out, t_cache, t_cw, t_reason, calls, sessions, est, act) in conn.execute(_ROUTE_SQL, (cutoff,)):
+    rows = list(conn.execute(_ROUTE_SQL, (cutoff,))) + list(conn.execute(_LEGACY_SQL, (cutoff,)))
+    for (day, model, provider, base_url, mode, status, t_in, t_out, t_cache, t_cw, t_reason, calls, sessions, est, act) in rows:
         billing = judge.billing(provider, base_url, mode, status)
         cost, kind = _money(billing, status, est, act)
         tokens = _int(t_in) + _int(t_out)
@@ -474,8 +484,6 @@ _build_lock = threading.Lock()
 
 def reset() -> None:
     """Forget everything (tests)."""
-    with _guard:
-        _probes.clear()
     with _build_lock:
         _cache.clear()
 

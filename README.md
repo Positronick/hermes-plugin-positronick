@@ -447,7 +447,8 @@ stock's tokens); a store that cannot be opened or read answers `503 {"ok": false
 ### The answer
 `{ok, profile, days, fetched_at, by_route[], by_day[], top_chats[]}`; `days` counts back from now, by the session's start time, as stock's analytics do.
 - **`by_route[]`**: the `session_model_usage` rows with `task == ''` (the main agent; auxiliary calls are not counted, as stock's own totals do not),
-  of sessions started in the window, summed per (`model`, `provider`, `billing`): `tokens {input, output, cache_read, cache_write, reasoning}`, `api_calls`,
+  of sessions started in the window (**plus, from their own `sessions` columns, every session that has no such row**, e.g. one started before the usage table existed, so the totals equal stock's
+  `/api/analytics/usage` for any `days`; its billing is judged by its own `billing_provider` / `billing_base_url` / `cost_status`), summed per (`model`, `provider`, `billing`): `tokens {input, output, cache_read, cache_write, reasoning}`, `api_calls`,
   `sessions`, `cost_usd` and `cost_kind` (`actual`, `estimated`, or `null`), and `host_kind`: `default` (no base URL, or api.anthropic.com), `loopback` or
   `other`. **No base URL, key, key prefix or file path is ever in an answer.** Sorted by input + output tokens.
 - **`by_day[]`**: per local day of session start (stock's `date(started_at, 'unixepoch', 'localtime')`): `api_cost_usd`, `subscription_tokens`, `api_tokens`,
@@ -464,12 +465,15 @@ First match wins; per `session_model_usage` row:
 1. **subscription**: `cost_status == "included"`, or `billing_mode == "subscription_included"`, or provider `openai-codex` or `xai-oauth`.
 2. **Anthropic on a loopback base URL**: **subscription** when that origin is TeamClaude, else **unknown**. Q1's cached good read of that origin (`quota.py`) answers
    first, with no request; otherwise one `GET <origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect), **only on the literal `127.0.0.1`**, at most once per 300 s
-   per origin. `localhost`, `::1`, `127.0.0.2` and every other host are never asked; a loopback that is not TeamClaude, or does not answer, is `unknown`.
+   per origin, **one floor shared with `/quota`** (any attempt, good or failed, stamps the origin: inside 300 s `/usage` makes no request and uses the last answer, `unknown` when it was
+   not a good one). `localhost`, `::1`, `127.0.0.2` and every other host are never asked; a loopback that is not TeamClaude, or does not answer, is `unknown`.
    Any other provider on a loopback URL (a local model server) is `unknown`.
 3. **Anthropic with no base URL or api.anthropic.com**: the profile's **current** credential, by **local, non-refreshing reads and by prefix only**:
    `ANTHROPIC_TOKEN` then `ANTHROPIC_API_KEY`, from the environment or the profile's `.env` (`sk-ant-oat` is **subscription**, `sk-ant-api` is **api**); else the
-   persisted credential pool (`hermes_cli.auth.read_credential_pool("anthropic")`, a file read) by its recorded `auth_type` (`oauth` is subscription, `api_key` is api; two kinds
-   or none is unknown); else **unknown**. It never calls stock's `resolve_anthropic_token()` (which counts TeamClaude's `cc-` proxy key as OAuth, and with no env key reads and can
+   persisted credential pool (`hermes_cli.auth.read_credential_pool("anthropic")`, a file read), **skipping every `env:*` source**, by its recorded `auth_type` (`oauth` is subscription,
+   `api_key` is api; two kinds or none is unknown); else **unknown**. When `ANTHROPIC_TOKEN` or `ANTHROPIC_API_KEY` is set but has neither prefix (TeamClaude's `cc-` proxy key, any other
+   proxy key) the answer is **unknown** and the pool is not asked: stock seeds an `env:ANTHROPIC_API_KEY` pool row with a default `auth_type: api_key` for every env key
+   (`agent/credential_pool.py` :2634-2637), which is not a recorded type. It never calls stock's `resolve_anthropic_token()` (which counts TeamClaude's `cc-` proxy key as OAuth, and with no env key reads and can
    refresh Claude Code's own login), never reads Claude Code's credentials file, and never calls a refresh, `select()` or an auth-store save. The value of a key
    never leaves a local variable.
    **Limit:** Hermes does not record which credential a session used, so this applies today's credential to past rows. A profile that switched from an API key to a plan
@@ -482,9 +486,9 @@ app shows "included" and "-". The credential and each origin are judged once per
 
 ### Read only
 `state.db` is opened with a `sqlite3` URI `mode=ro` plus `PRAGMA query_only=1`; the three lists are read in one deferred transaction that is rolled back and closed before the
-function returns. Never `VACUUM`, never a WAL checkpoint, never a lock held past the read. When the store has no `-wal`, `-shm` or `-journal` file (nothing has it open) the URI also says
-`immutable=1`, so SQLite creates no side file and the db file is byte-for-byte and mtime unchanged; with a live writer the read goes through the `-wal`, and the db file and the
-`-wal` stay unchanged (the `-shm` read-lock index is updated by any WAL reader, stock's too). Tests prove both (`tests/test_usage.py`, `ReadOnlyTest`).
+function returns. Never `VACUUM`, never a WAL checkpoint, never a lock held past the read. **Never `immutable=1`**: it tells SQLite the file cannot change, and a Hermes writer that opens the
+store mid-read would then give a torn answer (old and new pages mixed, cached for 60 s); with `mode=ro` alone the read is a consistent snapshot. The db file is byte-for-byte and mtime
+unchanged, and so is the `-wal` of a live writer; SQLite may create or update the `-shm` read-lock index (any WAL reader, stock's too, does). Tests prove it (`tests/test_usage.py`, `ReadOnlyTest`).
 
 ### What it relies on in stock Hermes (v0.23.6 and v1.0.3)
 Columns of `sessions` (`persistence/sqlite/_schema_ddl.py` :139 in v0.23.6, :189 in v1.0.3): `id, source, parent_session_id, started_at, ended_at, end_reason, title, archived, last_activity_at,
