@@ -437,9 +437,9 @@ class RoutesTest(TempHome):
     def test_health_reports_api_5_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 5)
-        self.assertEqual(body["version"], "0.6.0")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode"])
+        self.assertEqual(body["api"], 6)
+        self.assertEqual(body["version"], "0.7.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota"])
 
     def test_put_and_get_round_trip(self):
         response = self.put(pid(1), pin_fields(row_id=2, note="n"))

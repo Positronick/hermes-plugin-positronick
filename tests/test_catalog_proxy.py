@@ -75,7 +75,7 @@ class CatalogProxyTest(unittest.TestCase):
     def test_health_says_what_is_running(self):
         body = self.http.get("/api/plugins/positronick/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 5)  # v0.5 raises the API version; /deliveries arrived with it
+        self.assertEqual(body["api"], 6)  # v0.7 raises it to 6: /quota arrived with it
         self.assertRegex(body["version"], r"^\d+\.\d+\.\d+")
         self.assertIn("hermes", body)  # the Hermes version, or "unknown" when it cannot be read: never an error
         self.assertEqual(self.upstream.requests, [], "health must not touch the network")

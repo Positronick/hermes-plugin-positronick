@@ -1,0 +1,583 @@
+"""Quota Q1 (spec t_8e347a6f section 7): GET /quota answers the subscription numbers of Claude, SuperGrok and ChatGPT/Codex.
+
+Nothing here reaches the network or uses a login: every upstream is the stub of ``fetch_account_usage`` / ``resolve_xai_http_credentials`` or an
+httpx mock transport that fails the test on any URL it was not told about. The clock is a fake one.
+
+Run: HERMES_HOME=<temp> PYTHONPATH=~/.hermes/hermes-agent <hermes python> -m unittest discover -s tests -p 'test_quota.py' -v
+"""
+
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+os.environ.setdefault("POSITRONICK_PROXY", "off")
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BASE = "/api/plugins/positronick"
+TOKEN = "xai-STUB-TOKEN-0123456789-do-not-leak"
+CODEX_TOKEN = "codex-STUB-TOKEN-do-not-leak"
+BODY_MARK = "UPSTREAM-BODY-SECRET-TEXT"
+
+GROK_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+TC_URL = "http://127.0.0.1:3456/teamclaude/quota"
+
+# The shape of pi-supergrok-usage's samples/grok-billing.json as the spec describes it (config.creditUsagePercent, config.currentPeriod,
+# productUsage, prepaidBalance). Rebuilt from the spec, not copied: that repo was not reachable from this card.
+GROK_BILLING = {
+    "config": {
+        "creditUsagePercent": 1,
+        "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-08-17T17:33:48Z", "end": "2026-08-24T17:33:48Z"},
+    },
+    "productUsage": [{"product": "GROK_BUILD", "usagePercent": 1}],
+    "prepaidBalance": {"amount": "0"},
+}
+
+
+def load_api():
+    name = "positronick_plugin_api"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, ROOT / "dashboard" / "plugin_api.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def snapshot(provider="openai-codex", windows=(), plan=None, identity=None, unavailable_reason=None):
+    """What agent.account_usage.AccountUsageSnapshot carries, as far as the plugin reads it."""
+    return SimpleNamespace(provider=provider, source="stub", plan=plan, identity=identity, unavailable_reason=unavailable_reason,
+                           windows=tuple(windows), details=(), raw={"token": CODEX_TOKEN})
+
+
+def window(label, used, reset=None, scope="account"):
+    return SimpleNamespace(label=label, used_percent=used, reset_at=reset, scope=scope, detail=None)
+
+
+class FakeClock:
+    def __init__(self, start=1_797_000_000.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class Net:
+    """An httpx mock transport that records every request and fails the test on an URL nobody registered."""
+
+    def __init__(self):
+        self.routes = {}
+        self.requests = []
+
+    def handler(self, request):
+        self.requests.append(request)
+        key = str(request.url)
+        if key not in self.routes:
+            raise AssertionError(f"unexpected upstream call: {key}")
+        answer = self.routes[key]
+        return answer(request) if callable(answer) else answer
+
+    def factory(self):
+        return httpx.Client(transport=httpx.MockTransport(self.handler), follow_redirects=False)
+
+    def calls(self, url=None):
+        return [r for r in self.requests if url is None or str(r.url) == url]
+
+
+def json_response(payload, status=200):
+    return httpx.Response(status, json=payload)
+
+
+class QuotaCase(unittest.TestCase):
+    def setUp(self):
+        self._env = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
+        os.environ["HERMES_PROFILE_NAME"] = "default"  # the profile this route serves, whatever the runner's own env says
+        os.environ.pop("HERMES_PROFILE", None)
+        self.addCleanup(self._restore_env)
+        self.api = load_api()
+        self.quota = self.api.quota
+        self.addCleanup(self.quota.reset)
+        self.quota.reset()
+        self.clock = FakeClock()
+        self.net = Net()
+        self.usage_calls = []
+        self.usage = {}  # provider -> snapshot | Exception | None
+        self.creds_calls = []
+        self.creds = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}
+        self.model_cfg = {}
+        self.patches = {
+            "_clock": self.clock,
+            "_client_factory": self.net.factory,
+            "_usage_fetcher": self._fetch,
+            "_xai_credentials": self._xai,
+            "_xai_headers": lambda: {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"},
+            "_read_config": lambda: self.model_cfg,
+        }
+        for name, value in self.patches.items():
+            old = getattr(self.quota, name)
+            setattr(self.quota, name, value)
+            self.addCleanup(setattr, self.quota, name, old)
+        app = FastAPI()
+        app.include_router(self.api.router, prefix=BASE)
+        self.http = TestClient(app)
+
+    def _restore_env(self):
+        for key, value in self._env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    # stubs -------------------------------------------------------------------------------------------------------------
+    def _fetch(self, provider, on_error):
+        self.usage_calls.append(provider)
+        answer = self.usage.get(provider)
+        if isinstance(answer, Exception):
+            on_error(answer)
+            return None
+        return answer
+
+    def _xai(self):
+        self.creds_calls.append(1)
+        answer = self.creds
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def login_xai(self):
+        self.creds = {"provider": "xai-oauth", "api_key": TOKEN, "base_url": "https://cli-chat-proxy.grok.com/v1"}
+
+    def get(self, **params):
+        return self.http.get(f"{BASE}/quota", params=params)
+
+    def row(self, response, provider_id):
+        self.assertEqual(response.status_code, 200, response.text)
+        rows = {row["id"]: row for row in response.json()["providers"]}
+        return rows[provider_id]
+
+
+class ShapeTest(QuotaCase):
+    def test_always_three_providers_in_fixed_order_with_the_d4_keys(self):
+        body = self.get().json()
+        self.assertEqual([p["id"] for p in body["providers"]], ["anthropic", "xai-oauth", "openai-codex"])
+        self.assertEqual([p["label"] for p in body["providers"]], ["Claude", "SuperGrok", "ChatGPT / Codex"])
+        self.assertEqual(set(body), {"profile", "fetched_at", "providers"})
+        self.assertRegex(body["fetched_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        for p in body["providers"]:
+            self.assertEqual(set(p), {"id", "label", "connected", "source", "account_key", "plan", "windows", "as_of", "state", "reason", "login"})
+            self.assertEqual(p["login"], {"state": "unknown", "since": None, "code": None, "why": None, "expires_at": None, "command": None})
+
+    def test_nothing_connected_means_not_connected_and_no_windows(self):
+        for p in self.get().json()["providers"]:
+            self.assertEqual((p["connected"], p["state"], p["windows"], p["source"], p["as_of"]), (False, "not_connected", [], None, None))
+        self.assertEqual(self.net.requests, [])
+
+    def test_profile_is_the_one_the_route_serves(self):
+        self.assertEqual(self.get().json()["profile"], "default")
+
+
+class ClaudeTest(QuotaCase):
+    def tc(self, payload=None, status=200):
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "http://127.0.0.1:3456"}}
+        self.net.routes[TC_URL] = json_response(payload, status) if payload is not None else httpx.Response(status, text="nope")
+
+    def test_teamclaude_aggregate_gives_one_week_window_and_no_five_hour(self):
+        self.tc({"accounts": [], "aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}})
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual(row["windows"], [{"id": "week", "label": "Week", "used_percent": 24.0, "resets_at": "2026-12-17T09:00:00Z", "scope": "account"}])
+        self.assertEqual((row["state"], row["connected"], row["source"], row["account_key"]), ("ok", True, "teamclaude", "teamclaude@127.0.0.1:3456"))
+        self.assertNotIn("anthropic", self.usage_calls, "TeamClaude answered, so Hermes's own Anthropic fetcher is not called")
+        self.assertEqual([str(r.url) for r in self.net.requests], [TC_URL])
+        request = self.net.requests[0]
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(set(request.headers) - {"host", "accept", "accept-encoding", "connection", "user-agent"}, set(), "no key, no cookie")
+
+    def test_teamclaude_model_windows_are_model_scoped_and_ordered(self):
+        self.tc({"aggregate": {"fiveHour": {"utilization": 0.5, "nextResetAt": 1797498000000}, "weeklyShared": {"utilization": 1.5},
+                               "weeklySonnet": {"utilization": 0.1}, "weeklyFable": {"utilization": 0}, "weeklyOpus": {"utilization": 0.9}}})
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual([(w["id"], w["used_percent"], w["scope"]) for w in row["windows"]],
+                         [("five_hour", 50.0, "account"), ("week", 100.0, "account"), ("sonnet_week", 10.0, "model"), ("fable_week", 0.0, "model")])
+        self.assertIsNone(row["windows"][1]["resets_at"])
+
+    def test_teamclaude_down_or_wrong_falls_back_to_hermes(self):
+        for tc in ({"nothing": 1}, {"aggregate": "x"}):
+            self.quota.reset()
+            self.usage.clear()
+            self.usage_calls.clear()
+            self.tc(tc)
+            self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 30.0)], plan="Max")
+            row = self.row(self.get(), "anthropic")
+            self.assertEqual((row["source"], row["state"], row["plan"], row["windows"][0]["used_percent"]), ("hermes", "ok", "Max", 30.0))
+            self.assertEqual(self.usage_calls.count("anthropic"), 1)
+        self.quota.reset()
+        self.tc(None, status=500)
+        self.usage["anthropic"] = None
+        self.assertEqual(self.row(self.get(), "anthropic")["state"], "not_connected")
+
+    def test_only_the_literal_loopback_is_ever_asked(self):
+        for url in ("http://localhost:3456", "http://[::1]:3456", "https://api.anthropic.com", "http://10.0.0.5:3456",
+                    "http://127.0.0.1.evil.example:3456", "http://user:pw@127.0.0.1:3456", "ftp://127.0.0.1:3456", "", None, 5):
+            self.quota.reset()
+            self.model_cfg = {"model": {"provider": "anthropic", "base_url": url}}
+            self.get()
+        self.assertEqual(self.net.requests, [])
+
+    def test_a_non_anthropic_route_is_not_asked(self):
+        self.model_cfg = {"model": {"provider": "xai-oauth", "base_url": "http://127.0.0.1:3456"}}
+        self.get()
+        self.assertEqual(self.net.requests, [])
+
+    def test_unreadable_config_means_no_teamclaude_not_an_error(self):
+        def boom():
+            raise RuntimeError("config broke")
+        self.quota._read_config = boom
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current session", 12.0)])
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["windows"][0]["id"]), ("ok", "five_hour"))
+
+    def test_api_key_is_unknown_with_the_reason(self):
+        self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason="Anthropic account limits are only available for OAuth-backed Claude accounts.")
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["connected"], row["reason"], row["windows"]), ("unknown", True, "API key, no plan limits", []))
+
+    def test_hermes_windows_map_to_wire_ids_and_scopes(self):
+        reset = datetime(2026, 12, 20, 8, 30, 15, tzinfo=timezone.utc)
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current session", 7.0), window("Current week", 40.5, reset),
+                                                         window("Opus week", 90.0, scope="model"), window("Sonnet week", 5.0, scope="model")])
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual([(w["id"], w["used_percent"], w["scope"]) for w in row["windows"]],
+                         [("five_hour", 7.0, "account"), ("week", 40.5, "account"), ("opus_week", 90.0, "model"), ("sonnet_week", 5.0, "model")])
+        self.assertEqual(row["windows"][1]["resets_at"], "2026-12-20T08:30:15Z")
+
+    def test_percent_is_clamped_and_bad_numbers_are_dropped(self):
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current session", 140.0), window("Current week", -3.0),
+                                                         window("Opus week", float("nan")), window("Sonnet week", None)])
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual([(w["id"], w["used_percent"]) for w in row["windows"]], [("five_hour", 100.0), ("week", 0.0)])
+
+
+class CodexTest(QuotaCase):
+    def test_session_and_weekly_windows(self):
+        self.usage["openai-codex"] = snapshot("openai-codex", [window("Session", 88.0), window("Weekly", 42.0)], plan="Plus", identity="codex:acct:sub")
+        row = self.row(self.get(), "openai-codex")
+        self.assertEqual([(w["id"], w["label"], w["used_percent"]) for w in row["windows"]], [("session", "Session", 88.0), ("week", "Week", 42.0)])
+        self.assertEqual((row["state"], row["source"], row["plan"], row["account_key"], row["connected"]), ("ok", "hermes", "Plus", "codex:acct:sub", True))
+
+    def test_no_login_is_not_connected(self):
+        self.usage["openai-codex"] = None
+        row = self.row(self.get(), "openai-codex")
+        self.assertEqual((row["state"], row["connected"]), ("not_connected", False))
+
+    def test_snapshot_without_windows_is_unknown_not_ok(self):
+        self.usage["openai-codex"] = snapshot("openai-codex", [])
+        row = self.row(self.get(), "openai-codex")
+        self.assertEqual((row["state"], row["windows"]), ("unknown", []))
+        self.assertTrue(row["reason"])
+
+    def test_the_raw_payload_never_reaches_the_answer(self):
+        self.usage["openai-codex"] = snapshot("openai-codex", [window("Weekly", 1.0)])
+        self.assertNotIn(CODEX_TOKEN, self.get().text)
+
+
+class SuperGrokTest(QuotaCase):
+    def billing(self, answer):
+        self.net.routes[GROK_URL] = answer
+
+    def test_pi_sample_gives_week_one_percent_resetting_when_the_period_ends(self):
+        self.login_xai()
+        self.billing(json_response(GROK_BILLING))
+        row = self.row(self.get(), "xai-oauth")
+        self.assertEqual(row["windows"], [{"id": "week", "label": "Week", "used_percent": 1.0, "resets_at": "2026-08-24T17:33:48Z", "scope": "account"}])
+        self.assertEqual((row["state"], row["source"], row["connected"], row["reason"]), ("ok", "grok-billing", True, None))
+
+    def test_request_is_the_fixed_get_with_bearer_and_the_two_grok_headers_and_no_redirects(self):
+        self.login_xai()
+        self.billing(json_response(GROK_BILLING))
+        self.get()
+        (request,) = self.net.requests
+        self.assertEqual((request.method, str(request.url)), ("GET", GROK_URL))
+        self.assertEqual(request.headers["authorization"], f"Bearer {TOKEN}")
+        self.assertEqual((request.headers["x-grok-client-mode"], request.headers["x-grok-client-version"]), ("cli", "1.0.4"))
+        self.assertEqual(request.extensions.get("timeout", {}).get("read"), 8.0)
+
+    def test_api_key_only_or_no_login_makes_no_call_and_is_not_connected(self):
+        for creds in ({"provider": "xai", "api_key": "xai-api-key", "base_url": "https://api.x.ai/v1"},
+                      {"provider": "xai", "api_key": "", "base_url": ""}, {}):
+            self.quota.reset()
+            self.creds = creds
+            self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
+        self.assertEqual(self.net.requests, [])
+
+    def test_failures_are_unknown_with_fixed_text_and_never_the_upstream_body(self):
+        cases = {
+            "302": httpx.Response(302, headers={"location": "https://evil.example/x"}, text=BODY_MARK),
+            "500": httpx.Response(500, text=BODY_MARK),
+            "401": httpx.Response(401, json={"error": BODY_MARK}),
+            "non-json": httpx.Response(200, text=f"<html>{BODY_MARK}</html>"),
+            "list": json_response([BODY_MARK]),
+            "no percent, no period": json_response({"config": {"seats": 3}, "note": BODY_MARK}),
+            "no percent, no period end": json_response({"config": {"currentPeriod": {"type": "x"}}, "note": BODY_MARK}),
+            "bool percent": json_response({"config": {"creditUsagePercent": True}}),
+            "string percent": json_response({"config": {"creditUsagePercent": BODY_MARK}}),
+            "nan": httpx.Response(200, content=b'{"config": {"creditUsagePercent": NaN}}'),
+            "too large": httpx.Response(200, content=b'{"config": {"pad": "' + b"x" * 70_000 + b'"}}'),
+        }
+        self.login_xai()
+        for name, answer in cases.items():
+            with self.subTest(name):
+                self.quota.reset()
+                self.billing(answer)
+                response = self.get()
+                row = self.row(response, "xai-oauth")
+                self.assertEqual((row["state"], row["windows"]), ("unknown", []))
+                self.assertTrue(row["reason"].startswith("SuperGrok"), row["reason"])
+                self.assertNotIn(BODY_MARK, response.text)
+                self.assertNotIn("evil.example", response.text)
+                self.assertNotIn(TOKEN, response.text)
+
+    def test_reason_names_the_status_and_phrase(self):
+        self.login_xai()
+        self.billing(httpx.Response(500, text=BODY_MARK))
+        self.assertIn("HTTP 500 Internal Server Error", self.row(self.get(), "xai-oauth")["reason"])
+        self.quota.reset()
+        self.billing(httpx.Response(302, text=""))
+        self.assertIn("HTTP 302 Found", self.row(self.get(), "xai-oauth")["reason"])
+
+    def test_a_transport_error_is_named_by_its_class_only(self):
+        self.login_xai()
+
+        def boom(request):
+            raise httpx.ConnectError(f"{BODY_MARK} {TOKEN}")
+        self.billing(boom)
+        response = self.get()
+        self.assertIn("ConnectError", self.row(response, "xai-oauth")["reason"])
+        self.assertNotIn(BODY_MARK, response.text)
+        self.assertNotIn(TOKEN, response.text)
+
+    def test_a_missing_percent_next_to_a_current_period_is_zero_percent(self):
+        self.login_xai()
+        self.billing(json_response({"config": {"currentPeriod": {"end": "2026-08-24T17:33:48Z"}}}))
+        window_ = self.row(self.get(), "xai-oauth")["windows"][0]
+        self.assertEqual((window_["used_percent"], window_["resets_at"]), (0.0, "2026-08-24T17:33:48Z"))
+
+    def test_the_reset_falls_back_to_billingPeriodEnd_and_a_missing_end_is_a_null_reset(self):
+        self.login_xai()
+        self.billing(json_response({"config": {"creditUsagePercent": 12.5, "billingPeriodEnd": "2026-09-01T00:00:00.775Z"}}))
+        self.assertEqual(self.row(self.get(), "xai-oauth")["windows"][0]["resets_at"], "2026-09-01T00:00:00Z")
+        self.quota.reset()
+        self.billing(json_response({"config": {"creditUsagePercent": 250}}))
+        window_ = self.row(self.get(), "xai-oauth")["windows"][0]
+        self.assertEqual((window_["used_percent"], window_["resets_at"]), (100.0, None))
+
+    def test_credentials_that_cannot_be_resolved_are_unknown_not_a_500(self):
+        self.creds = RuntimeError(f"{TOKEN} broke")
+        response = self.get()
+        row = self.row(response, "xai-oauth")
+        self.assertEqual(row["state"], "unknown")
+        self.assertNotIn(TOKEN, response.text)
+
+    def test_a_hermes_without_the_credentials_function_says_so(self):
+        def missing():
+            raise ImportError("no resolve_xai_http_credentials")
+        self.quota._xai_credentials = missing
+        row = self.row(self.get(), "xai-oauth")
+        self.assertEqual((row["state"], row["reason"]), ("unknown", "this Hermes cannot read SuperGrok usage"))
+        self.assertEqual(self.net.requests, [])
+
+
+class CacheTest(QuotaCase):
+    def setUp(self):
+        super().setUp()
+        self.login_xai()
+        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
+
+    def grok_calls(self):
+        return len(self.net.calls(GROK_URL))
+
+    def test_fresh_for_five_minutes_then_read_again(self):
+        self.get()
+        self.clock.advance(299)
+        self.get()
+        self.assertEqual(self.grok_calls(), 1)
+        self.clock.advance(2)
+        self.get()
+        self.assertEqual(self.grok_calls(), 2)
+
+    def test_refresh_within_sixty_seconds_makes_no_upstream_call(self):
+        self.get()
+        self.clock.advance(59)
+        self.get(refresh=1)
+        self.assertEqual(self.grok_calls(), 1)
+        self.assertEqual(sorted(self.usage_calls), ["anthropic", "openai-codex"], "the refresh read no provider again")
+        self.clock.advance(1)
+        self.get(refresh=1)
+        self.assertEqual(self.grok_calls(), 2)
+
+    def test_refresh_after_sixty_seconds_reads_again_for_every_provider(self):
+        self.get()
+        first = list(self.usage_calls)
+        self.clock.advance(61)
+        self.get(refresh=1)
+        self.assertEqual(len(self.usage_calls), 2 * len(first))
+
+    def test_a_failed_read_after_a_good_one_is_stale_with_the_old_numbers(self):
+        first = self.row(self.get(), "xai-oauth")
+        self.clock.advance(301)
+        self.net.routes[GROK_URL] = httpx.Response(500, text=BODY_MARK)
+        second = self.row(self.get(), "xai-oauth")
+        self.assertEqual((second["state"], second["windows"], second["as_of"]), ("stale", first["windows"], first["as_of"]))
+        self.assertIn("HTTP 500 Internal Server Error", second["reason"])
+        self.assertTrue(second["connected"])
+        self.assertNotIn(BODY_MARK, json.dumps(second))
+
+    def test_a_failure_is_retried_after_sixty_seconds_not_five_minutes(self):
+        self.net.routes[GROK_URL] = httpx.Response(500, text="")
+        self.get()
+        self.clock.advance(30)
+        self.get()
+        self.assertEqual(self.grok_calls(), 1)
+        self.clock.advance(31)
+        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
+        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
+        self.assertEqual(self.grok_calls(), 2)
+
+    def test_stale_numbers_are_dropped_after_six_hours(self):
+        self.get()
+        self.net.routes[GROK_URL] = httpx.Response(500, text="")
+        self.clock.advance(6 * 3600 - 60)
+        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "stale")
+        self.clock.advance(61)
+        row = self.row(self.get(), "xai-oauth")
+        self.assertEqual((row["state"], row["windows"], row["as_of"]), ("unknown", [], None))
+
+    def test_a_recovered_read_replaces_the_stale_one(self):
+        self.get()
+        self.clock.advance(301)
+        self.net.routes[GROK_URL] = httpx.Response(500, text="")
+        self.get()
+        self.clock.advance(61)
+        self.net.routes[GROK_URL] = json_response({"config": {"creditUsagePercent": 9}})
+        row = self.row(self.get(), "xai-oauth")
+        self.assertEqual((row["state"], row["windows"][0]["used_percent"]), ("ok", 9.0))
+
+    def test_logging_out_clears_the_good_copy(self):
+        self.get()
+        self.clock.advance(301)
+        self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
+        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
+
+    def test_a_clock_that_moves_back_does_not_freeze_the_cache(self):
+        self.get()
+        self.clock.advance(-3600)
+        self.get(refresh=1)
+        self.assertEqual(self.grok_calls(), 2)
+
+    def test_as_of_is_when_the_numbers_were_read(self):
+        self.assertEqual(self.row(self.get(), "xai-oauth")["as_of"], "2026-12-11T14:40:00Z")
+        self.clock.advance(120)
+        self.assertEqual(self.row(self.get(), "xai-oauth")["as_of"], "2026-12-11T14:40:00Z")
+
+    def test_a_reader_that_raises_something_odd_does_not_break_the_other_providers(self):
+        self.usage["anthropic"] = KeyError("boom " + TOKEN)
+        self.usage["openai-codex"] = snapshot("openai-codex", [window("Weekly", 3.0)])
+        response = self.get()
+        self.assertEqual(self.row(response, "openai-codex")["state"], "ok")
+        self.assertEqual(self.row(response, "anthropic")["state"], "unknown")
+        self.assertNotIn(TOKEN, response.text)
+
+    def test_the_last_failed_http_status_is_recorded_per_provider_for_q2(self):
+        self.get()
+        self.assertIsNone(self.quota.last_failure("default", "xai-oauth"))
+        self.clock.advance(301)
+        self.net.routes[GROK_URL] = httpx.Response(401, text="")
+        self.get()
+        failure = self.quota.last_failure("default", "xai-oauth")
+        self.assertEqual(failure["status"], 401)
+        self.assertEqual(sorted(failure), ["at", "detail", "status"])
+        self.assertIsNone(self.quota.last_failure("default", "anthropic"))
+        self.clock.advance(61)
+        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
+        self.get()
+        self.assertIsNone(self.quota.last_failure("default", "xai-oauth"), "a good read clears it")
+
+    def test_a_failure_without_an_http_status_records_none(self):
+        def boom(request):
+            raise httpx.ReadTimeout("slow")
+        self.net.routes[GROK_URL] = boom
+        self.get()
+        self.assertEqual(self.quota.last_failure("default", "xai-oauth")["status"], None)
+        self.assertEqual(self.quota.last_failure("default", "xai-oauth")["detail"], "ReadTimeout")
+
+    def test_hermes_http_errors_are_named_by_status_and_phrase(self):
+        request = httpx.Request("GET", "https://example.invalid/")
+        self.usage["openai-codex"] = httpx.HTTPStatusError(f"{BODY_MARK}", request=request, response=httpx.Response(403, request=request, text=BODY_MARK))
+        response = self.get()
+        row = self.row(response, "openai-codex")
+        self.assertIn("HTTP 403 Forbidden", row["reason"])
+        self.assertEqual(self.quota.last_failure("default", "openai-codex")["status"], 403)
+        self.assertNotIn(BODY_MARK, response.text)
+
+
+class RouteTest(QuotaCase):
+    def test_another_profile_is_a_400_before_any_upstream_call(self):
+        self.login_xai()
+        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
+        response = self.get(profile="other", refresh=1)
+        self.assertEqual(response.status_code, 400)
+        body = response.json()
+        self.assertEqual((body["ok"], body["error"]), (False, "wrong_profile"))
+        self.assertEqual((self.net.requests, self.usage_calls, self.creds_calls), ([], [], []))
+
+    def test_the_own_profile_and_an_empty_one_are_served(self):
+        self.assertEqual(self.get(profile="default").status_code, 200)
+        self.assertEqual(self.get(profile="DEFAULT").status_code, 200)
+        self.assertEqual(self.get(profile="").status_code, 200)
+        self.assertEqual(self.get(profile="  ").status_code, 200)
+
+    def test_a_malformed_profile_is_wrong_profile_too(self):
+        for bad in ("../x", "a b", "x" * 200):
+            self.assertEqual(self.get(profile=bad).status_code, 400)
+        self.assertEqual((self.net.requests, self.usage_calls), ([], []))
+
+    def test_no_secret_in_the_answer_on_any_path(self):
+        self.login_xai()
+        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
+        self.usage["openai-codex"] = snapshot("openai-codex", [window("Weekly", 1.0)])
+        self.assertNotIn(TOKEN, self.get().text)
+        self.assertNotIn(CODEX_TOKEN, self.get().text)
+        self.net.routes[GROK_URL] = httpx.Response(500, text=TOKEN)
+        self.clock.advance(400)
+        self.assertNotIn(TOKEN, self.get().text)
+
+    def test_the_route_is_get_only(self):
+        self.assertEqual(self.http.post(f"{BASE}/quota").status_code, 405)
+
+    def test_health_says_api_6_plugin_0_7_0_and_lists_quota(self):
+        body = self.http.get(f"{BASE}/health").json()
+        self.assertEqual((body["version"], body["api"]), ("0.7.0", 6))
+        self.assertIn("quota", body["features"])
+        self.assertEqual(body["features"][-1], "quota")
+
+    def test_plugin_yaml_and_manifest_say_0_7_0(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.7\.0$")
+
+
+if __name__ == "__main__":
+    unittest.main()

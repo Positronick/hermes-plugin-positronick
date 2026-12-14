@@ -193,11 +193,11 @@ class RoutesTest(unittest.TestCase):
         with closing(sqlite3.connect(path)) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM step_settings").fetchone()[0], 1)
 
-    def test_health_is_unchanged(self):
+    def test_health_is_the_v0_7_answer(self):
         body = self.http.get("/api/plugins/positronick/health").json()
-        self.assertEqual(body["api"], 5)
+        self.assertEqual(body["api"], 6)
         self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery",
-                                            "app_chats", "plan_mode"])
+                                            "app_chats", "plan_mode", "quota"])
 
 
 if __name__ == "__main__":

@@ -36,6 +36,8 @@ Routes:
   /deliveries/{id}?bot=   -> GET how one message_agent send is getting on, for the bot that sent it (v0.5)
   /app-chats/{session_id} -> PUT marks a chat as made by the Positronick app, GET {marked} (D-C8; the prompt hint keys on it)
   /plan-mode/{session_id} -> PUT {on} switches plan mode for a chat, GET {on, since} (D-C2; the pre_tool_call hook keys on it)
+  /quota                  -> GET the subscription numbers of Claude, SuperGrok and ChatGPT/Codex for the profile this route runs in (?profile=&refresh=1;
+                             400 wrong_profile; cached 5 min, an upstream read at most once a minute) (v0.7)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -63,11 +65,11 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.6.0"
-API_VERSION = 5
+PLUGIN_VERSION = "0.7.0"
+API_VERSION = 6
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota"]
 
 
 def _load_ticket_meta():
@@ -196,6 +198,22 @@ def _load_step_journal():
 
 
 step_journal = _load_step_journal()
+
+
+def _load_quota():
+    """Load quota.py by path, reusing sys.modules (pure stdlib + httpx; it reaches Hermes only through lazy imports inside its readers)."""
+    name = "positronick_quota"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "quota.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+quota = _load_quota()
 memory_review = _load_memory_review()
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
@@ -689,6 +707,23 @@ def steps_uncertain(since: Optional[str] = None, limit: Optional[str] = None, pr
     except (sqlite3.Error, OSError) as exc:
         return _steps_unavailable(exc)
     return JSONResponse({"rows": rows})
+
+
+# -- quota (v0.7) -------------------------------------------------------------------------------------------------------
+@router.get("/quota")
+def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONResponse:
+    """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in (spec D4). Hermes logins are per
+    profile, so an explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before anything is read or called. ``refresh=1``
+    asks for new numbers but never makes an upstream call less than 60 s after the last one. Q1 leaves ``login.state`` at ``unknown``."""
+    own = step_settings.profile_name() or "default"
+    if profile is not None and profile.strip():
+        try:
+            wanted = memory_review.normalize_profile(profile)
+        except ValueError:  # not even a profile name: it is not this one either
+            wanted = None
+        if wanted is None or wanted != (own.strip().lower() if own.strip().lower() != "default" else "default"):
+            return _wrong_profile(memory_review.WrongProfile(f"this process serves profile {own!r} only."))
+    return JSONResponse(quota.build_answer(own, refresh=refresh))
 
 
 # -- memory review (v0.5) ----------------------------------------------------------------------------------------------
