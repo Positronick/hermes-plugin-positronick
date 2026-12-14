@@ -371,7 +371,7 @@ Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and f
   (xAI leaves it out at zero); any other shape is `unknown`. Source `grok-billing`.
 
 ### The identity decision (D2), and its limit
-This is a decision against the letter of this plugin's "no client impersonation" line, and it needs Nick's yes before an install on a real Hermes.
+This is a decision against the letter of this plugin's "no client impersonation" line. Nick said yes to the ToS risk of the undocumented SuperGrok and ChatGPT endpoints on 14 Dec 2026, read only and at most every 5 minutes; an install on a real Hermes still needs a safety review and his OK.
 The billing endpoint is undocumented and answers Grok Build's own client. The plugin sends the headers Hermes sends to that same host, taken from
 `hermes_cli.auth_xai.xai_grok_proxy_headers_for("https://cli-chat-proxy.grok.com/v1")` when this Hermes has it (v1.0.3 and later). **On Hermes 0.23.6 and
 1.0.0 that function does not exist and they send chats to `api.x.ai`, not to this host**, so there the plugin is the first caller of the host and sends
@@ -380,7 +380,7 @@ the live endpoint with a real login: no test and no rehearsal here reaches the n
 
 ### The cache
 Per profile and provider. A good read is served for 5 minutes. After a read that failed (or answered "not connected") the next one is allowed after 60 s.
-No upstream is read less than 60 s after the last read of that provider, even with `refresh=1` (so a client cannot make the plugin hammer an
+No upstream is read less than 60 s after the last read of that provider, even with `refresh=1` (a client's polling stays at 5 minutes; only a person pressing Refresh can reach the 60 s floor) (so a client cannot make the plugin hammer an
 undocumented endpoint). A read that fails after a good one answers `state: "stale"` with the old numbers, the old `as_of` and a fixed `reason`, for up to
 6 hours; after that it is `unknown` with no windows. A login that is gone (`not_connected`, API key) drops the old numbers at once. The three providers are
 read at the same time. The cache is in this process's memory only and is lost on a restart.
