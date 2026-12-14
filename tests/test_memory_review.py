@@ -754,14 +754,14 @@ class LogAndRoutesTest(ReviewCase):
 
     def test_health_names_the_feature_and_the_version(self):
         body = self.http.get("/api/plugins/positronick/health").json()
-        self.assertEqual(body["version"], "0.7.1")
+        self.assertEqual(body["version"], "0.8.0")
         self.assertIn("memory_review", body["features"])
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"])
 
     def test_versions_agree(self):
         text = (ROOT / "plugin.yaml").read_text()
-        self.assertIn("version: 0.7.1", text)
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.1")
+        self.assertIn("version: 0.8.0", text)
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.0")
 
     def test_schema_v4_is_additive_over_a_v3_database(self):
         self.meta.init_db()
