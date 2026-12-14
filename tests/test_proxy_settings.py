@@ -635,12 +635,12 @@ class RoutesTest(TempHome):
     def put_bot(self, name, body):
         return self.http.put(f"{self.base}/proxy/bot/{name}", json=body)
 
-    def test_health_reports_api_5_and_the_features(self):
+    def test_health_reports_api_7_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 6)
-        self.assertEqual(body["version"], "0.7.1")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota"])
+        self.assertEqual(body["api"], 7)
+        self.assertEqual(body["version"], "0.8.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"])
 
     def test_get_proxy_is_empty_before_anything_is_set(self):
         body = self.http.get(f"{self.base}/proxy").json()

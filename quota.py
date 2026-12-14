@@ -372,6 +372,29 @@ def _loopback_origin(base_url: Any) -> Optional[Tuple[str, str]]:
     return f"{parts.scheme}://{hostport}", hostport
 
 
+_tc_attempts: Dict[str, Tuple[float, Optional[bool]]] = {}  # origin -> (when the last request to it started, did TeamClaude answer well; None until known)
+
+
+def claim_teamclaude_attempt(origin: str) -> Tuple[bool, Optional[bool]]:
+    """The ONE 300 s floor per TeamClaude origin, shared by ``/quota`` and ``/usage``: ``(True, None)`` and the origin is stamped now when nobody has asked
+    it in the last ``MIN_INTERVAL_SECONDS`` (success or failure); else ``(False, answer of that last attempt)`` and the caller makes NO request."""
+    with _guard:
+        now = _clock()
+        last = _tc_attempts.get(origin)
+        if last is not None and 0 <= now - last[0] < MIN_INTERVAL_SECONDS:
+            return False, last[1]
+        _tc_attempts[origin] = (now, None)
+        return True, None
+
+
+def note_teamclaude_result(origin: str, ok: bool) -> None:
+    """Record whether the attempt that ``claim_teamclaude_attempt`` just granted found TeamClaude (a good ``/teamclaude/quota`` answer)."""
+    with _guard:
+        last = _tc_attempts.get(origin)
+        if last is not None:
+            _tc_attempts[origin] = (last[0], bool(ok))
+
+
 def _teamclaude_windows(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
     windows = []
     for key, wid, scope in _TEAMCLAUDE_BUCKETS:
@@ -439,7 +462,13 @@ def _read_teamclaude_status(origin: str) -> Optional[List[Dict[str, Any]]]:
 def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
     """The TeamClaude result for a loopback route (asked after Hermes, see ``read_anthropic``). A read that fails is a FAILED read: the stale rule
     keeps the last good numbers. The login-health read (``/teamclaude/status``) belongs to this same call: one poll is one read of TeamClaude for the cache's
-    floor, and it is made whether or not the numbers could be read (a dead login is when the numbers fail)."""
+    floor, and it is made whether or not the numbers could be read (a dead login is when the numbers fail). The origin's attempt stamp is shared with ``/usage``
+    (``claim_teamclaude_attempt``): when ``/usage`` asked this origin less than 300 s ago, no request is made here and the read is a failed one."""
+    claimed, _last = claim_teamclaude_attempt(origin)
+    if not claimed:
+        result = _failed("anthropic", _Unreadable("TeamClaude was asked a moment ago"))
+        result["route"], result["tc_accounts"] = "teamclaude", None
+        return result
     accounts = _read_teamclaude_status(origin)
     try:
         payload = _get_json(origin + "/teamclaude/quota", {"Accept": "application/json"}, TEAMCLAUDE_TIMEOUT, TEAMCLAUDE_MAX_BYTES)
@@ -453,6 +482,7 @@ def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
         result = _failed("anthropic", exc)
     else:
         result = _result("anthropic", "ok", connected=True, source="teamclaude", account_key=f"teamclaude@{hostport}", windows=windows)
+    note_teamclaude_result(origin, result["state"] == "ok")
     result["route"], result["tc_accounts"] = "teamclaude", accounts
     return result
 
@@ -685,6 +715,7 @@ def reset() -> None:
     with _guard:
         _entries.clear()
         _key_locks.clear()
+        _tc_attempts.clear()
 
 
 def last_failure(profile: str, pid: str) -> Optional[Dict[str, Any]]:
@@ -692,6 +723,16 @@ def last_failure(profile: str, pid: str) -> Optional[Dict[str, Any]]:
     with _guard:
         entry = _entries.get((profile, pid))
         return dict(entry.failure) if entry is not None and entry.failure is not None else None
+
+
+def teamclaude_confirmed(profile: str, hostport: str) -> bool:
+    """Does Q1's cache hold a good TeamClaude read of ``hostport`` (e.g. ``127.0.0.1:3456``) for this profile, under 6 h old? A read of the cache only: no
+    request, no config read. ``usage.py`` asks it before it probes an origin itself (U1)."""
+    with _guard:
+        entry = _entries.get((profile, "anthropic"))
+        good = entry.good if entry is not None else None
+        fresh = entry is not None and good is not None and 0 <= _clock() - entry.good_at < STALE_KEEP_SECONDS
+        return bool(fresh and good["source"] == "teamclaude" and good["account_key"] == f"teamclaude@{hostport}")
 
 
 def _appeared(before: Dict[str, bool], now: Dict[str, bool]) -> bool:

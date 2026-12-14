@@ -953,15 +953,15 @@ class RouteTest(QuotaCase):
     def test_the_route_is_get_only(self):
         self.assertEqual(self.http.post(f"{BASE}/quota").status_code, 405)
 
-    def test_health_says_api_6_plugin_0_7_1_and_lists_quota(self):
+    def test_health_says_api_7_plugin_0_8_0_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.7.1", 6))
+        self.assertEqual((body["version"], body["api"]), ("0.8.0", 7))
         self.assertIn("quota", body["features"])
-        self.assertEqual(body["features"][-1], "quota")
+        self.assertEqual(body["features"][-2:], ["quota", "usage"])  # U1 appends usage after quota
 
-    def test_plugin_yaml_and_manifest_say_0_7_1(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.1")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.7\.1$")
+    def test_plugin_yaml_and_manifest_say_0_8_0(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.0$")
 
 
 if __name__ == "__main__":

@@ -38,6 +38,8 @@ Routes:
   /plan-mode/{session_id} -> PUT {on} switches plan mode for a chat, GET {on, since} (D-C2; the pre_tool_call hook keys on it)
   /quota                  -> GET the subscription numbers of Claude, SuperGrok and ChatGPT/Codex for the profile this route runs in (?profile=&refresh=1;
                              400 wrong_profile; cached 5 min, an upstream read at most once per 5 minutes) (v0.7)
+  /usage                  -> GET the subscription / API cost split per route and per day, and the top 20 chats, from this profile's state.db opened read only
+                             (?profile=&days=1..365, default 30; 400 wrong_profile; 200 unsupported_schema; 503 state_unavailable; cached 60 s) (v0.8)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -65,11 +67,11 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.7.1"
-API_VERSION = 6
+PLUGIN_VERSION = "0.8.0"
+API_VERSION = 7
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"]
 
 
 def _load_ticket_meta():
@@ -214,6 +216,22 @@ def _load_quota():
 
 
 quota = _load_quota()
+
+
+def _load_usage():
+    """Load usage.py by path, reusing sys.modules (it reuses the quota module loaded above for its TeamClaude read and cache)."""
+    name = "positronick_usage"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "usage.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+usage = _load_usage()
 memory_review = _load_memory_review()
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
@@ -724,6 +742,27 @@ def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONRespo
         if wanted is None or wanted != (own.strip().lower() if own.strip().lower() != "default" else "default"):
             return _wrong_profile(memory_review.WrongProfile(f"this process serves profile {own!r} only."))
     return JSONResponse(quota.build_answer(own, refresh=refresh))
+
+
+# -- usage (v0.8) -------------------------------------------------------------------------------------------------------
+@router.get("/usage")
+def get_usage(profile: Optional[str] = None, days: int = Query(30, ge=1, le=365)) -> JSONResponse:
+    """The subscription / API split per route, per day, and the top chats of the profile this route runs in (spec U1, D14, D15). ``state.db`` is opened
+    read only (see usage.py). An explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before the store is touched. A schema
+    that lacks a column answers 200 ``{"ok": false, "error": "unsupported_schema", "missing": [...]}``; a store that cannot be read answers 503
+    ``{"ok": false, "error": "state_unavailable"}`` (no path, no SQLite text). Cached 60 s per (profile, days)."""
+    own = step_settings.profile_name() or "default"
+    if profile is not None and profile.strip():
+        try:
+            wanted = memory_review.normalize_profile(profile)
+        except ValueError:
+            wanted = None
+        if wanted is None or wanted != (own.strip().lower() if own.strip().lower() != "default" else "default"):
+            return _wrong_profile(memory_review.WrongProfile(f"this process serves profile {own!r} only."))
+    try:
+        return JSONResponse(usage.build_answer(own, days))
+    except usage.StateUnavailable:
+        return JSONResponse({"ok": False, "error": "state_unavailable"}, status_code=503)
 
 
 # -- memory review (v0.5) ----------------------------------------------------------------------------------------------

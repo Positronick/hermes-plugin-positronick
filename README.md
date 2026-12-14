@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.7)
+# hermes-plugin-positronick (v0.8)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -20,6 +20,8 @@ Positronick Agent's companion plugin for Hermes.
   for them) and switches plan mode per chat, which blocks every tool outside a read-only allowlist. Two REST routes, one bot tool
   (`propose_plan`) and three hooks. See "App chats and the render hint" and "Plan mode" (with its Limits).
 - **v0.7** adds **quota**: `GET /quota`, the subscription numbers of Claude, SuperGrok and ChatGPT / Codex in one answer. See "Quota (v0.7)".
+- **v0.8** adds **usage**: `GET /usage`, the subscription / API cost split per route and per day, and the top chats, read from the profile's own
+  `state.db`. See "Usage (v0.8)".
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
@@ -434,6 +436,68 @@ with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: mediu
 `agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`; the `on_error` argument is newer than v0.23.0, and without it a failed fetch reads as `not_connected`, not `unknown`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
 `hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
 
+## Usage (v0.8)
+`GET /api/plugins/positronick/usage?days=30` (spec U1; `days` 1 to 365, default 30, anything else is 422). Stock's analytics add up Hermes's price for every
+call, so a Claude Max or Codex subscription looks like API spend (about $8,500 a month on Nick's profiles). This route says, per route, whether the traffic
+was **subscription**, **api** or **unknown**, and ranks chats, which stock cannot do (`GET /api/sessions` pages at most 100). It serves the profile it runs in only:
+an explicit `?profile=` that is not that profile answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read. Cached 60 s per (profile, days).
+A schema without a column it needs answers `200 {"ok": false, "error": "unsupported_schema", "missing": ["sessions.cost_status", ...]}` (the app falls back to
+stock's tokens); a store that cannot be opened or read answers `503 {"ok": false, "error": "state_unavailable"}` (no path, no SQLite text, never cached).
+
+### The answer
+`{ok, profile, days, fetched_at, by_route[], by_day[], top_chats[]}`; `days` counts back from now, by the session's start time, as stock's analytics do.
+- **`by_route[]`**: the `session_model_usage` rows with `task == ''` (the main agent; auxiliary calls are not counted, as stock's own totals do not),
+  of sessions started in the window (**plus, from their own `sessions` columns, every session that has no such row**, e.g. one started before the usage table existed, so the totals equal stock's
+  `/api/analytics/usage` for any `days`; its billing is judged by its own `billing_provider` / `billing_base_url` / `cost_status`), summed per (`model`, `provider`, `billing`): `tokens {input, output, cache_read, cache_write, reasoning}`, `api_calls`,
+  `sessions`, `cost_usd` and `cost_kind` (`actual`, `estimated`, or `null`), and `host_kind`: `default` (no base URL, or api.anthropic.com), `loopback` or
+  `other`. **No base URL, key, key prefix or file path is ever in an answer.** Sorted by input + output tokens.
+- **`by_day[]`**: per local day of session start (stock's `date(started_at, 'unixepoch', 'localtime')`): `api_cost_usd`, `subscription_tokens`, `api_tokens`,
+  `unknown_tokens` (input + output). A chat counts on the day it started, as in stock.
+- **`top_chats[]`** (top 20 by input + output tokens; cache reads are shown, never ranked): `{id, title, source, tokens_in, tokens_out, cache_read, helpers,
+  billing (the one with most tokens), cost_usd|null, started_at, last_active_at, archived}`. A chat is a **compression chain** summed to its root id: stock's rule
+  (`hermes_cli/web_routers/sessions.py` `_is_compression_edge`, :304-311 in v0.23.6, :392-399 in v1.0.3) says a session continues its parent when the parent ended with
+  `end_reason == "compression"` and the session started at or after that. A `subagent` session counts toward the chat of its parent (`helpers` counts them); a cron run
+  is a chat of its own (`source: "cron"`). The root is looked up even when it started before the window, so a long chat keeps its id (its older tokens are outside
+  the window and are not counted).
+
+### How a route is classified (D14)
+First match wins; per `session_model_usage` row:
+1. **subscription**: `cost_status == "included"`, or `billing_mode == "subscription_included"`, or provider `openai-codex` or `xai-oauth`.
+2. **Anthropic on a loopback base URL**: **subscription** when that origin is TeamClaude, else **unknown**. Q1's cached good read of that origin (`quota.py`) answers
+   first, with no request; otherwise one `GET <origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect), **only on the literal `127.0.0.1`**, at most once per 300 s
+   per origin, **one floor shared with `/quota`** (any attempt, good or failed, stamps the origin: inside 300 s `/usage` makes no request and uses the last answer, `unknown` when it was
+   not a good one). `localhost`, `::1`, `127.0.0.2` and every other host are never asked; a loopback that is not TeamClaude, or does not answer, is `unknown`.
+   Any other provider on a loopback URL (a local model server) is `unknown`.
+3. **Anthropic with no base URL or api.anthropic.com**: the profile's **current** credential, by **local, non-refreshing reads and by prefix only**:
+   `ANTHROPIC_TOKEN` then `ANTHROPIC_API_KEY`, from the environment or the profile's `.env` (`sk-ant-oat` is **subscription**, `sk-ant-api` is **api**); else the
+   persisted credential pool (`hermes_cli.auth.read_credential_pool("anthropic")`, a file read), **skipping every `env:*` source**, by its recorded `auth_type` (`oauth` is subscription,
+   `api_key` is api; two kinds or none is unknown); else **unknown**. When `ANTHROPIC_TOKEN` or `ANTHROPIC_API_KEY` is set but has neither prefix (TeamClaude's `cc-` proxy key, any other
+   proxy key) the answer is **unknown** and the pool is not asked: stock seeds an `env:ANTHROPIC_API_KEY` pool row with a default `auth_type: api_key` for every env key
+   (`agent/credential_pool.py` :2634-2637), which is not a recorded type. It never calls stock's `resolve_anthropic_token()` (which counts TeamClaude's `cc-` proxy key as OAuth, and with no env key reads and can
+   refresh Claude Code's own login), never reads Claude Code's credentials file, and never calls a refresh, `select()` or an auth-store save. The value of a key
+   never leaves a local variable.
+   **Limit:** Hermes does not record which credential a session used, so this applies today's credential to past rows. A profile that switched from an API key to a plan
+   (or back) shows its whole window as the current one.
+4. **api**: `cost_status` is `estimated` or `actual` and nothing above matched (an other-host route Hermes priced).
+5. **unknown**: everything else (`custom`, `cost_status: unknown`).
+
+Money: an `api` row is `actual_cost_usd` when `cost_status == "actual"`, else `estimated_cost_usd` (`cost_kind: "estimated"`). `subscription` and `unknown` rows are `null`: the
+app shows "included" and "-". The credential and each origin are judged once per answer.
+
+### Read only
+`state.db` is opened with a `sqlite3` URI `mode=ro` plus `PRAGMA query_only=1`; the three lists are read in one deferred transaction that is rolled back and closed before the
+function returns. Never `VACUUM`, never a WAL checkpoint, never a lock held past the read. **Never `immutable=1`**: it tells SQLite the file cannot change, and a Hermes writer that opens the
+store mid-read would then give a torn answer (old and new pages mixed, cached for 60 s); with `mode=ro` alone the read is a consistent snapshot. The db file is byte-for-byte and mtime
+unchanged, and so is the `-wal` of a live writer; SQLite may create or update the `-shm` read-lock index (any WAL reader, stock's too, does). Tests prove it (`tests/test_usage.py`, `ReadOnlyTest`).
+
+### What it relies on in stock Hermes (v0.23.6 and v1.0.3)
+Columns of `sessions` (`persistence/sqlite/_schema_ddl.py` :139 in v0.23.6, :189 in v1.0.3): `id, source, parent_session_id, started_at, ended_at, end_reason, title, archived, last_activity_at,
+model, api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, billing_provider, billing_base_url, billing_mode, estimated_cost_usd, actual_cost_usd, cost_status`; of `session_model_usage` (:243 and :294):
+`session_id, model, billing_provider, billing_base_url, billing_mode, task, api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+estimated_cost_usd, actual_cost_usd, cost_status`. Stock's own query for `/api/analytics/usage` (`hermes_cli/web_routers/analytics.py` :80-113 and :115, both versions) is
+`persistence/sqlite/conversation/usage_analytics.py` `daily_usage` / `session_usage_totals` (`FROM sessions WHERE started_at > ?`), which the by-day tokens and the route totals match.
+Imported lazily: `hermes_constants.get_hermes_home`, `hermes_cli.auth.read_credential_pool`.
+
 ## Bot delivery receipts (v0.5)
 `delivery_watch.py` follows a `message_agent` send. A `post_tool_call` hook acts only on a `message_agent` result whose top-level
 `status` is `queued` and whose `delivery_id` is 32-64 lowercase hex characters (a fan-out ack has none and is ignored). The hook
@@ -447,7 +511,7 @@ tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`;
   `{delivery_id, status, from, to, updated_at}` to the bot that sent the delivery (the receipt's `author.id` is exactly `bot:<name>`).
   A bad id, an unknown id, another bot's delivery, a bad `bot` and an unreadable receipt all answer `200 {delivery_id, status: null}`,
   so they cannot be told apart. It is read-only and has no auth code of its own: it sits behind the dashboard's normal auth like
-  every plugin route. `GET /health` shows `version` 0.7.1, `api` 6 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode, quota` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
+  every plugin route. `GET /health` shows `version` 0.8.0, `api` 7 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode, quota, usage` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
 - Never sent, by the event or the endpoint: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
 - Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
 - Needs Hermes `>=0.23`: the event uses only `broadcast_plugin_event` (in v0.23.0). v0.23.1 has no session-scoped event, so the event goes to every client of the process.
