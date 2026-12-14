@@ -3,10 +3,10 @@
 Pure functions plus one cache, no FastAPI and no Hermes import at module level (Hermes loads ``dashboard/plugin_api.py`` outside a package,
 and this file is loaded by path the same way ``ticket_meta.py`` is). Three readers, one per provider:
 
-* ``read_anthropic`` (Q1b): Hermes's own ``agent.account_usage.fetch_account_usage("anthropic")`` FIRST. Only when that gives no windows (no login,
-  an ``unavailable_reason`` such as a proxy's API key, or a failed read) and this profile's Anthropic route is the literal ``127.0.0.1``,
-  TeamClaude's loopback ``GET <origin>/teamclaude/quota`` (2 s, no key, no cookie, no redirect). Stock plus fallback are ONE read for the cache
-  below; if both fail the read is a failed read (``stale`` after a good one).
+* ``read_anthropic`` (Q1b): the route decides the source. A TeamClaude loopback route (``model.provider: anthropic`` on the literal ``127.0.0.1``):
+  TeamClaude's ``GET <origin>/teamclaude/quota`` (2 s, no key, no cookie, no redirect) ONLY; Hermes's fetcher is never called there (stock would
+  send the proxy's ``cc-`` key to Anthropic, or read Claude Code's own login). Any other route: Hermes's own
+  ``agent.account_usage.fetch_account_usage("anthropic")`` only. A failed read, or a config that cannot be read, is a failed read (``stale`` after a good one).
 * ``read_codex``: ``fetch_account_usage("openai-codex")``.
 * ``read_supergrok``: our own GET of ``https://cli-chat-proxy.grok.com/v1/billing?format=credits`` (fixed URL, 8 s, 64 KB cap, no redirect)
   with the bearer of ``hermes_cli.auth_xai.resolve_xai_http_credentials()``, only when that is an ``xai-oauth`` login.
@@ -122,6 +122,10 @@ def _default_read_config() -> Any:
     return cfg
 
 
+# Our row id -> stock's provider-profile name where they differ (stock 1.0.3 providers/__init__.py:292: SuperGrok's profile is ``xai``).
+_PROFILE_NAMES = {"xai-oauth": "xai"}
+
+
 def _default_warn_percent(pid: str) -> Optional[float]:
     """The warn threshold of ``pid``'s provider profile when its ``account_usage_policy()`` says ``display_mode: persistent``, else None.
     Stock ``agent.account_usage.normalize_account_usage_policy`` (v1.0.3 :132; absent in v0.23.6, then None) over ``providers.get_provider_profile``."""
@@ -131,7 +135,7 @@ def _default_warn_percent(pid: str) -> Optional[float]:
         return None
     from providers import get_provider_profile
 
-    profile = get_provider_profile(pid)
+    profile = get_provider_profile(_PROFILE_NAMES.get(pid, pid))
     hook = getattr(profile, "account_usage_policy", None) if profile is not None else None
     policy = normalize_account_usage_policy(hook() if callable(hook) else None)
     if not isinstance(policy, dict) or policy.get("display_mode") != "persistent":
@@ -290,15 +294,13 @@ def _teamclaude_windows(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _teamclaude_origin() -> Optional[Tuple[str, str]]:
-    """``(origin, hostport)`` when this profile's Anthropic route is a TeamClaude loopback, else None (also when the config cannot be read)."""
-    try:
-        cfg = _read_config()
-        model = cfg.get("model") if isinstance(cfg, dict) else None
-        if not isinstance(model, dict) or str(model.get("provider") or "").strip().lower() != "anthropic":
-            return None
-        return _loopback_origin(model.get("base_url"))
-    except Exception:  # noqa: BLE001 - no readable config: not a TeamClaude route we can prove
+    """``(origin, hostport)`` when this profile's Anthropic route is a TeamClaude loopback, None when it provably is not (no ``model`` section, another
+    provider, another host). RAISES when the config cannot be read: the route cannot be told, and ``read_anthropic`` must not guess it is not TeamClaude."""
+    cfg = _read_config()
+    model = cfg.get("model") if isinstance(cfg, dict) else None
+    if not isinstance(model, dict) or str(model.get("provider") or "").strip().lower() != "anthropic":
         return None
+    return _loopback_origin(model.get("base_url"))
 
 
 def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
@@ -358,20 +360,20 @@ def _read_hermes(pid: str) -> Dict[str, Any]:
 
 
 def read_anthropic() -> Dict[str, Any]:
-    """Hermes first (Q1b), TeamClaude second. TeamClaude is asked only when Hermes gave no windows (no login, an ``unavailable_reason`` such as a
-    proxy's API key, or a failed read) AND this profile's route is a TeamClaude loopback; if that fails too the result is a failed read, so the
-    stale rule keeps the last good numbers whichever source failed. Stock plus fallback are ONE read for the cache's 300 s floor
-    (``_provider`` settles once, whatever this returns)."""
-    stock = _read_hermes("anthropic")
-    if stock["state"] == "ok":
-        return stock
-    found = _teamclaude_origin()
+    """Route first, then source (Q1b). On a TeamClaude loopback route (``model.provider: anthropic`` and the literal ``127.0.0.1``) the ONLY source is
+    TeamClaude's ``/teamclaude/quota``: Hermes's fetcher is never called there, not even after a TeamClaude failure. Why: stock's resolver counts the
+    proxy's ``cc-`` key as OAuth and would send it to api.anthropic.com every 5 minutes, and with no env key it reads (and can refresh) Claude Code's
+    own login, which is not the account TeamClaude serves. A failed TeamClaude read is a failed read: the stale rule keeps the last good numbers.
+    A config that cannot be read is a failed read too (we cannot prove the route is not TeamClaude), with no call to either source.
+    On every other route Hermes's ``fetch_account_usage("anthropic")`` is the only source (an API key gives ``unknown`` with its reason); there is no
+    loopback to ask. One call here is one read for the cache's 300 s floor."""
+    try:
+        found = _teamclaude_origin()
+    except Exception:  # noqa: BLE001 - the exception's text is never used
+        return _failed("anthropic", _Unreadable("config unreadable"), connected=False)
     if found is None:
-        return stock
-    team = _read_teamclaude(*found)
-    if team["state"] != "ok" and stock["reason"] and not stock["failed"] and team["reason"]:  # spec Q1b: unknown with stock's reason (an API key's) beside TeamClaude's
-        team["reason"] = f"{stock['reason']}; {team['reason']}"
-    return team
+        return _read_hermes("anthropic")
+    return _read_teamclaude(*found)
 
 
 def read_codex() -> Dict[str, Any]:

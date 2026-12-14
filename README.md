@@ -358,17 +358,18 @@ otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when 
 (Hermes logins are per profile; same rule as `/memory-review`).
 
 ### The three sources
-- **Claude (Q1b: Hermes first, TeamClaude second).** The plugin asks Hermes's own `agent.account_usage.fetch_account_usage("anthropic")` first (source
-  `hermes`; the same call Hermes makes for `/usage`; on 0.23.6 and 1.0.3 it reads a live "Current week"). If it gives windows, that is the answer and
-  TeamClaude is **not** asked. Only when it gives none (no login, or an `unavailable_reason` such as a proxy key's "only available for OAuth-backed Claude
-  accounts", or a failed read) **and** this profile's `model.provider` is `anthropic` with a `model.base_url` on the literal `127.0.0.1` (never `localhost`,
-  `::1`, another host, a URL with a password), the plugin asks `GET <that origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect, 256 KB cap) and reads
+- **Claude (Q1b: the route decides the source).** On a **TeamClaude route** (this profile's `model.provider` is `anthropic` and its `model.base_url`
+  is on the literal `127.0.0.1`, never `localhost`, `::1`, another host or a URL with a password) the plugin asks `GET <that origin>/teamclaude/quota`
+  (2 s, no key, no cookie, no redirect, 256 KB cap) and **only that**: it never calls Hermes's `fetch_account_usage("anthropic")` there, not even
+  after a TeamClaude failure. Why: stock's resolver counts the proxy's `cc-` key as OAuth and would send it to `api.anthropic.com` every 5 minutes,
+  and with no env key it reads (and can refresh) Claude Code's own login, which is not the account TeamClaude serves. It reads
   `aggregate.fiveHour` / `weeklyShared` / `weeklySonnet` / `weeklyFable` (`utilization` 0..1 becomes a percent, `nextResetAt` milliseconds become a time;
   a `null` bucket is skipped, so TeamClaude 1.1.32, which reports `fiveHour: null`, gives only `week`). Source `teamclaude`, `account_key`
-  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). Stock plus the fallback are **one** read of `anthropic` for
-  the cache (below): the 300 s floor counts the pair, and Refresh cannot turn it into two polls. If both fail, the read counts as failed
-  (`Claude usage not readable: <status phrase | class name>`, with stock's "API key, no plan limits" in front when that was its answer) and the last good
-  numbers stay as `stale` for up to 6 h, whichever source failed. With no TeamClaude route, an API key has no plan limits: `unknown`, reason "API key, no plan limits".
+  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). On **every other route** Hermes's own
+  `agent.account_usage.fetch_account_usage("anthropic")` is the only source (source `hermes`; the call Hermes makes for `/usage`; on 0.23.6 and 1.0.3 it
+  reads a live "Current week"); an API key there has no plan limits: `unknown`, reason "API key, no plan limits", and TeamClaude is not asked (there is
+  no loopback to ask). A failed read (either source), or a config that cannot be read (the route cannot be told, so neither source is called), answers
+  `Claude usage not readable: <status phrase | class name | config unreadable>` and the last good numbers stay as `stale` for up to 6 h.
 - **ChatGPT / Codex.** `fetch_account_usage("openai-codex")`, source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
   token). Windows `session` (5 h) and `week`. A profile with no Codex login answers `not_connected`.
 - **SuperGrok.** Stock Hermes has no xAI usage fetcher, so the plugin makes the call itself: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
@@ -403,7 +404,7 @@ with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: mediu
 (SuperGrok: above). Read only; the three providers' answers can change without notice, and then the row is `unknown`, never a wrong number.
 
 ### What it relies on in stock Hermes (v0.23.6)
-`agent.account_usage.normalize_account_usage_policy` and `providers.get_provider_profile(...).account_usage_policy()` (v1.0.3 only; both optional: `warn_used_percent` is `null` without them),
+`agent.account_usage.normalize_account_usage_policy` and `providers.get_provider_profile(...).account_usage_policy()` (v1.0.3 only; SuperGrok is looked up as stock's profile `xai`; both optional: `warn_used_percent` is `null` without them),
 `agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`; the `on_error` argument is newer than v0.23.0, and without it a failed fetch reads as `not_connected`, not `unknown`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
 `hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
 
