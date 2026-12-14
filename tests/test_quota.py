@@ -957,7 +957,7 @@ class RouteTest(QuotaCase):
         body = self.http.get(f"{BASE}/health").json()
         self.assertEqual((body["version"], body["api"]), ("0.8.0", 7))
         self.assertIn("quota", body["features"])
-        self.assertEqual(body["features"][-1], "quota")
+        self.assertEqual(body["features"][-2:], ["quota", "usage"])  # U1 appends usage after quota
 
     def test_plugin_yaml_and_manifest_say_0_8_0(self):
         self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.0")
