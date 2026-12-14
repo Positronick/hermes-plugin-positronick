@@ -65,7 +65,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.7.0"
+PLUGIN_VERSION = "0.7.1"
 API_VERSION = 6
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
@@ -714,7 +714,7 @@ def steps_uncertain(since: Optional[str] = None, limit: Optional[str] = None, pr
 def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONResponse:
     """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in (spec D4). Hermes logins are per
     profile, so an explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before anything is read or called. ``refresh=1``
-    asks for new numbers but never makes an upstream call less than 300 s after the last one (Nick, 14 Dec: at most every 5 minutes). Q1 leaves ``login.state`` at ``unknown``."""
+    asks for new numbers but never makes an upstream call less than 300 s after the last one (Nick, 14 Dec: at most every 5 minutes). Each row's ``login`` (Q2) is the login health, read only (see quota.py)."""
     own = step_settings.profile_name() or "default"
     if profile is not None and profile.strip():
         try:

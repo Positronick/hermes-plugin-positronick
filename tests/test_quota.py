@@ -32,6 +32,7 @@ BODY_MARK = "UPSTREAM-BODY-SECRET-TEXT"
 
 GROK_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 TC_URL = "http://127.0.0.1:3456/teamclaude/quota"
+TC_STATUS_URL = "http://127.0.0.1:3456/teamclaude/status"  # Q2: login health, read inside the same poll as TC_URL
 API_KEY_REASON = "Anthropic account limits are only available for OAuth-backed Claude accounts."
 TC_GOOD = {"aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}}
 
@@ -122,6 +123,8 @@ class QuotaCase(unittest.TestCase):
         self.creds_calls = []
         self.creds = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}
         self.model_cfg = {}
+        self.present = {}  # provider -> {name: bool}: the stub of the local credential presence check (a fingerprint of booleans)
+        self.presence_calls = []
         self.warn = {}  # provider -> number | Exception | None (the stub of the stock policy lookup)
         self.patches = {
             "_clock": self.clock,
@@ -131,6 +134,7 @@ class QuotaCase(unittest.TestCase):
             "_xai_headers": lambda: {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"},
             "_read_config": lambda: self.model_cfg,
             "_warn_percent": self._warn_percent,
+            "_presence": self._presence,
         }
         for name, value in self.patches.items():
             old = getattr(self.quota, name)
@@ -158,6 +162,10 @@ class QuotaCase(unittest.TestCase):
 
     def claude_calls(self):
         return [c for c in self.usage_calls if c == "anthropic"]
+
+    def _presence(self, provider):
+        self.presence_calls.append(provider)
+        return dict(self.present.get(provider, {}))
 
     def _warn_percent(self, provider):
         answer = self.warn.get(provider)
@@ -209,6 +217,7 @@ class ClaudeTest(QuotaCase):
     def tc(self, payload=None, status=200):
         self.model_cfg = {"model": {"provider": "anthropic", "base_url": "http://127.0.0.1:3456"}}
         self.net.routes[TC_URL] = json_response(payload, status) if payload is not None else httpx.Response(status, text="nope")
+        self.net.routes[TC_STATUS_URL] = json_response({"accounts": []})  # Q2: the login-health read of the same poll
 
     def test_teamclaude_aggregate_gives_one_week_window_and_no_five_hour(self):
         self.tc({"accounts": [], "aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}})
@@ -216,8 +225,8 @@ class ClaudeTest(QuotaCase):
         self.assertEqual(row["windows"], [{"id": "week", "label": "Week", "used_percent": 24.0, "resets_at": "2026-12-17T09:00:00Z", "scope": "account"}])
         self.assertEqual((row["state"], row["connected"], row["source"], row["account_key"]), ("ok", True, "teamclaude", "teamclaude@127.0.0.1:3456"))
         self.assertEqual(self.usage_calls.count("anthropic"), 0, "a TeamClaude route never calls Hermes's fetcher")
-        self.assertEqual([str(r.url) for r in self.net.requests], [TC_URL])
-        request = self.net.requests[0]
+        self.assertEqual([str(r.url) for r in self.net.requests], [TC_STATUS_URL, TC_URL])
+        request = self.net.requests[1]
         self.assertEqual(request.method, "GET")
         self.assertEqual(set(request.headers) - {"host", "accept", "accept-encoding", "connection", "user-agent"}, set(), "no key, no cookie")
 
@@ -283,7 +292,7 @@ class ClaudeTest(QuotaCase):
         self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)], plan="Max")
         row = self.row(self.get(), "anthropic")
         self.assertEqual((row["state"], row["source"], row["windows"][0]["used_percent"]), ("ok", "teamclaude", 24.0))
-        self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 1))
+        self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 2))
 
     def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # QA probe A: stock counts a ``cc-`` key as OAuth and sends it to Anthropic
         self.tc(TC_GOOD)
@@ -323,7 +332,7 @@ class ClaudeTest(QuotaCase):
         self.quota._read_config = boom
         second = self.row(self.get(), "anthropic")
         self.assertEqual((second["state"], second["windows"], second["as_of"]), ("stale", first["windows"], first["as_of"]))
-        self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 1), "no stock call and no second TeamClaude call")
+        self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 2), "no stock call and no second TeamClaude read (status + quota are the one first read)")
 
     def test_a_non_loopback_route_asks_stock_first_and_never_teamclaude_48(self):
         self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://api.anthropic.com"}}
@@ -570,7 +579,7 @@ class DefaultWarnPercentTest(unittest.TestCase):
         self.install({"display_mode": "persistent", "warn_used_percent": 70})
         self.assertEqual(self.quota._default_warn_percent("anthropic"), 70)
 
-    def test_supergrok_row_looks_up_stocks_xai_profile_not_xai_oauth(self):  # stock 1.0.3 providers/__init__.py:292 names it ``xai``
+    def test_supergrok_row_looks_up_stocks_xai_profile_not_xai_oauth(self):  # stock 1.0.3 providers/__init__.py:292 lists ``xai-oauth`` among the ids with no profile; the profile is ``xai`` (plugins/model-providers/xai/__init__.py:8)
         self.NAME = "xai"
         self.install({"display_mode": "persistent", "warn_used_percent": 70})
         self.assertEqual(self.quota._default_warn_percent("xai-oauth"), 70)
@@ -760,6 +769,8 @@ class CacheTest(QuotaCase):
         self.assertEqual(self.grok_calls(), 2)
 
     def test_refresh_within_300_seconds_makes_no_upstream_call(self):
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])  # connected: a not-connected row is re-checked locally (Q2), these are not
+        self.usage["openai-codex"] = snapshot("openai-codex", [window("Weekly", 10.0)])
         self.get()
         for step in (61, 100, 138):  # 61 s, 161 s, 299 s after the first read: each press of Refresh is answered from the cache
             self.clock.advance(step)
@@ -802,15 +813,19 @@ class CacheTest(QuotaCase):
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
         self.assertEqual(self.grok_calls(), 2)
 
-    def test_a_not_connected_read_is_asked_again_after_300_seconds_and_not_before(self):
+    def test_a_not_connected_row_is_checked_again_on_the_next_poll_and_a_connected_one_obeys_the_floor(self):  # Q2 (QA's Q1 note): no upstream call was made
         self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
         self.clock.advance(100)
         self.login_xai()
-        self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "not_connected")
-        self.assertEqual(self.creds_calls.count(1), 1)
-        self.clock.advance(201)
         self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "ok")
+        self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (2, 1))
+        self.clock.advance(150)  # 150 s after the connected read: the floor holds again
+        self.get(refresh=1)
+        self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (2, 1))
+        self.clock.advance(151)
+        self.get(refresh=1)
+        self.assertEqual(self.grok_calls(), 2)
 
     def test_the_floor_is_300_seconds(self):
         self.assertEqual((self.quota.MIN_INTERVAL_SECONDS, self.quota.FRESH_SECONDS), (300.0, 300.0))
@@ -938,15 +953,15 @@ class RouteTest(QuotaCase):
     def test_the_route_is_get_only(self):
         self.assertEqual(self.http.post(f"{BASE}/quota").status_code, 405)
 
-    def test_health_says_api_6_plugin_0_7_0_and_lists_quota(self):
+    def test_health_says_api_6_plugin_0_7_1_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.7.0", 6))
+        self.assertEqual((body["version"], body["api"]), ("0.7.1", 6))
         self.assertIn("quota", body["features"])
         self.assertEqual(body["features"][-1], "quota")
 
-    def test_plugin_yaml_and_manifest_say_0_7_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.0")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.7\.0$")
+    def test_plugin_yaml_and_manifest_say_0_7_1(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.1")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.7\.1$")
 
 
 if __name__ == "__main__":
