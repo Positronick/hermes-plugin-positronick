@@ -347,23 +347,28 @@ providers, always all three in this order: `anthropic` (Claude), `xai-oauth` (Su
 
     {"profile", "fetched_at", "providers": [{"id", "label", "connected", "source", "account_key", "plan",
       "windows": [{"id", "label", "used_percent" 0..100, "resets_at" ISO-8601 Z or null, "scope" "account"|"model"}],
-      "as_of", "state": "ok"|"stale"|"unknown"|"not_connected", "reason", "login": {"state": "unknown", ...}}]}
+      "as_of", "state": "ok"|"stale"|"unknown"|"not_connected", "reason", "login": {"state": "unknown", ...},
+      "warn_used_percent": number 0..100 | null}]}
 
 Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and for Codex `session` / `week`. `login.state` is always `unknown` in v0.7.0
-(login health is the next card). The answer carries no token, no upstream body, no header and no URL; the app needs no secret. `/health` lists `quota`
+(login health is the next card). `warn_used_percent` (Q1b, an optional field: no api bump) is the warn threshold of that provider's
+`account_usage_policy()` run through stock `agent.account_usage.normalize_account_usage_policy`, and only when its `display_mode` is `persistent`;
+otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when the lookup raises. It is read when the answer is built, not cached. The answer carries no token, no upstream body, no header and no URL; the app needs no secret. `/health` lists `quota`
 (`api` 6). An explicit `profile` that is not the one this route runs in answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read
 (Hermes logins are per profile; same rule as `/memory-review`).
 
 ### The three sources
-- **Claude.** If this profile's `model.provider` is `anthropic` and its `model.base_url` is the literal `127.0.0.1` (never `localhost`, `::1`, another
-  host, a URL with a password), the plugin asks `GET <that origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect, 256 KB cap) and reads
+- **Claude (Q1b: Hermes first, TeamClaude second).** The plugin asks Hermes's own `agent.account_usage.fetch_account_usage("anthropic")` first (source
+  `hermes`; the same call Hermes makes for `/usage`; on 0.23.6 and 1.0.3 it reads a live "Current week"). If it gives windows, that is the answer and
+  TeamClaude is **not** asked. Only when it gives none (no login, or an `unavailable_reason` such as a proxy key's "only available for OAuth-backed Claude
+  accounts", or a failed read) **and** this profile's `model.provider` is `anthropic` with a `model.base_url` on the literal `127.0.0.1` (never `localhost`,
+  `::1`, another host, a URL with a password), the plugin asks `GET <that origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect, 256 KB cap) and reads
   `aggregate.fiveHour` / `weeklyShared` / `weeklySonnet` / `weeklyFable` (`utilization` 0..1 becomes a percent, `nextResetAt` milliseconds become a time;
   a `null` bucket is skipped, so TeamClaude 1.1.32, which reports `fiveHour: null`, gives only `week`). Source `teamclaude`, `account_key`
-  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). Behind a TeamClaude route that is the only read: if it fails (connect error, timeout, non-200, wrong shape) the read counts as
-  failed, `Claude usage not readable: <status phrase | class name>`, and the last good numbers stay as `stale` for up to 6 h. Hermes's fetcher is not
-  asked there (it would call a proxy key an API key, and would poll Anthropic with Claude Code's own login). On any other route the plugin uses Hermes's own
-  `agent.account_usage.fetch_account_usage("anthropic")` (source `hermes`; the same call Hermes makes for `/usage`). An API key has no plan limits:
-  `unknown`, reason "API key, no plan limits".
+  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). Stock plus the fallback are **one** read of `anthropic` for
+  the cache (below): the 300 s floor counts the pair, and Refresh cannot turn it into two polls. If both fail, the read counts as failed
+  (`Claude usage not readable: <status phrase | class name>`, with stock's "API key, no plan limits" in front when that was its answer) and the last good
+  numbers stay as `stale` for up to 6 h, whichever source failed. With no TeamClaude route, an API key has no plan limits: `unknown`, reason "API key, no plan limits".
 - **ChatGPT / Codex.** `fetch_account_usage("openai-codex")`, source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
   token). Windows `session` (5 h) and `week`. A profile with no Codex login answers `not_connected`.
 - **SuperGrok.** Stock Hermes has no xAI usage fetcher, so the plugin makes the call itself: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
@@ -398,6 +403,7 @@ with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: mediu
 (SuperGrok: above). Read only; the three providers' answers can change without notice, and then the row is `unknown`, never a wrong number.
 
 ### What it relies on in stock Hermes (v0.23.6)
+`agent.account_usage.normalize_account_usage_policy` and `providers.get_provider_profile(...).account_usage_policy()` (v1.0.3 only; both optional: `warn_used_percent` is `null` without them),
 `agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`; the `on_error` argument is newer than v0.23.0, and without it a failed fetch reads as `not_connected`, not `unknown`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
 `hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
 
