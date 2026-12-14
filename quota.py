@@ -694,6 +694,16 @@ def last_failure(profile: str, pid: str) -> Optional[Dict[str, Any]]:
         return dict(entry.failure) if entry is not None and entry.failure is not None else None
 
 
+def teamclaude_confirmed(profile: str, hostport: str) -> bool:
+    """Does Q1's cache hold a good TeamClaude read of ``hostport`` (e.g. ``127.0.0.1:3456``) for this profile, under 6 h old? A read of the cache only: no
+    request, no config read. ``usage.py`` asks it before it probes an origin itself (U1)."""
+    with _guard:
+        entry = _entries.get((profile, "anthropic"))
+        good = entry.good if entry is not None else None
+        fresh = entry is not None and good is not None and 0 <= _clock() - entry.good_at < STALE_KEEP_SECONDS
+        return bool(fresh and good["source"] == "teamclaude" and good["account_key"] == f"teamclaude@{hostport}")
+
+
 def _appeared(before: Dict[str, bool], now: Dict[str, bool]) -> bool:
     """Is some local credential present now that was not at the last read?"""
     return any(present and not before.get(name) for name, present in now.items())
