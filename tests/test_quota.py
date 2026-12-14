@@ -32,6 +32,8 @@ BODY_MARK = "UPSTREAM-BODY-SECRET-TEXT"
 
 GROK_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 TC_URL = "http://127.0.0.1:3456/teamclaude/quota"
+API_KEY_REASON = "Anthropic account limits are only available for OAuth-backed Claude accounts."
+TC_GOOD = {"aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}}
 
 # The shape of pi-supergrok-usage's samples/grok-billing.json as the spec describes it (config.creditUsagePercent, config.currentPeriod,
 # productUsage, prepaidBalance). Rebuilt from the spec, not copied: that repo was not reachable from this card.
@@ -120,6 +122,7 @@ class QuotaCase(unittest.TestCase):
         self.creds_calls = []
         self.creds = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}
         self.model_cfg = {}
+        self.warn = {}  # provider -> number | Exception | None (the stub of the stock policy lookup)
         self.patches = {
             "_clock": self.clock,
             "_client_factory": self.net.factory,
@@ -127,6 +130,7 @@ class QuotaCase(unittest.TestCase):
             "_xai_credentials": self._xai,
             "_xai_headers": lambda: {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"},
             "_read_config": lambda: self.model_cfg,
+            "_warn_percent": self._warn_percent,
         }
         for name, value in self.patches.items():
             old = getattr(self.quota, name)
@@ -150,6 +154,15 @@ class QuotaCase(unittest.TestCase):
         if isinstance(answer, Exception):
             on_error(answer)
             return None
+        return answer
+
+    def claude_calls(self):
+        return [c for c in self.usage_calls if c == "anthropic"]
+
+    def _warn_percent(self, provider):
+        answer = self.warn.get(provider)
+        if isinstance(answer, Exception):
+            raise answer
         return answer
 
     def _xai(self):
@@ -179,8 +192,9 @@ class ShapeTest(QuotaCase):
         self.assertEqual(set(body), {"profile", "fetched_at", "providers"})
         self.assertRegex(body["fetched_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         for p in body["providers"]:
-            self.assertEqual(set(p), {"id", "label", "connected", "source", "account_key", "plan", "windows", "as_of", "state", "reason", "login"})
+            self.assertEqual(set(p), {"id", "label", "connected", "source", "account_key", "plan", "windows", "as_of", "state", "reason", "login", "warn_used_percent"})
             self.assertEqual(p["login"], {"state": "unknown", "since": None, "code": None, "why": None, "expires_at": None, "command": None})
+            self.assertIsNone(p["warn_used_percent"], "no policy declared by the stub: null")
 
     def test_nothing_connected_means_not_connected_and_no_windows(self):
         for p in self.get().json()["providers"]:
@@ -201,7 +215,7 @@ class ClaudeTest(QuotaCase):
         row = self.row(self.get(), "anthropic")
         self.assertEqual(row["windows"], [{"id": "week", "label": "Week", "used_percent": 24.0, "resets_at": "2026-12-17T09:00:00Z", "scope": "account"}])
         self.assertEqual((row["state"], row["connected"], row["source"], row["account_key"]), ("ok", True, "teamclaude", "teamclaude@127.0.0.1:3456"))
-        self.assertNotIn("anthropic", self.usage_calls, "TeamClaude answered, so Hermes's own Anthropic fetcher is not called")
+        self.assertEqual(self.usage_calls.count("anthropic"), 0, "a TeamClaude route never calls Hermes's fetcher")
         self.assertEqual([str(r.url) for r in self.net.requests], [TC_URL])
         request = self.net.requests[0]
         self.assertEqual(request.method, "GET")
@@ -215,34 +229,36 @@ class ClaudeTest(QuotaCase):
                          [("five_hour", 50.0, "account"), ("week", 100.0, "account"), ("sonnet_week", 10.0, "model"), ("fable_week", 0.0, "model")])
         self.assertIsNone(row["windows"][1]["resets_at"])
 
-    def test_behind_teamclaude_a_wrong_or_failed_answer_is_a_failed_read_and_hermes_is_never_asked(self):
+    def test_behind_teamclaude_a_wrong_or_failed_answer_is_a_failed_read_and_stock_is_never_asked(self):
         cases = ({"nothing": 1}, {"aggregate": "x"}, {"aggregate": {"fiveHour": None}})
         for payload in cases:
             self.quota.reset()
+            self.usage_calls.clear()
             self.tc(payload)
-            self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 30.0)], plan="Max")
+            self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])  # stock WOULD answer: it must not be asked
             row = self.row(self.get(), "anthropic")
-            self.assertEqual((row["state"], row["connected"], row["windows"]), ("unknown", True, []), payload)
+            self.assertEqual((row["state"], row["windows"]), ("unknown", []), payload)
             self.assertTrue(row["reason"].startswith("Claude usage not readable: "), row["reason"])
-            self.assertNotIn("anthropic", self.usage_calls)
+            self.assertEqual(self.claude_calls(), [], "a TeamClaude route never falls back to stock")
         self.quota.reset()
         self.tc(None, status=500)
         row = self.row(self.get(), "anthropic")
         self.assertEqual((row["state"], row["reason"]), ("unknown", "Claude usage not readable: HTTP 500 Internal Server Error"))
-        self.assertNotIn("anthropic", self.usage_calls)
+        self.assertEqual(self.quota.last_failure("default", "anthropic")["status"], 500)
+        self.assertEqual(self.claude_calls(), [])
 
     def _good_then_down(self, down):
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])  # stock would answer 48 %: it is never asked on this route
         self.tc({"aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}})
         first = self.row(self.get(), "anthropic")
         self.assertEqual(first["state"], "ok")
         self.clock.advance(301)
         self.net.routes[TC_URL] = down
-        self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason="API keys have no OAuth usage")
         second = self.row(self.get(), "anthropic")
         self.assertEqual((second["state"], second["connected"], second["source"]), ("stale", True, "teamclaude"))
         self.assertEqual((second["windows"], second["as_of"]), (first["windows"], first["as_of"]))
         self.assertEqual(second["windows"][0]["used_percent"], 24.0)
-        self.assertNotIn("anthropic", self.usage_calls, "Hermes's own Anthropic fetcher is never called behind TeamClaude")
+        self.assertEqual(self.claude_calls(), [], "stock is not a fallback after a TeamClaude failure")
         return second
 
     def test_teamclaude_down_after_a_good_read_is_stale_with_the_old_numbers(self):
@@ -260,6 +276,168 @@ class ClaudeTest(QuotaCase):
     def test_teamclaude_wrong_shape_after_a_good_read_is_stale(self):
         second = self._good_then_down(json_response({"aggregate": "x"}))
         self.assertEqual(second["reason"], "Claude usage not readable: unexpected answer shape")
+
+    # -- Q1b round 2: route first, then source -----------------------------------------------------------------------------------
+    def test_loopback_route_with_a_stock_that_would_answer_48_gives_teamclaude_and_stock_is_called_0_times(self):
+        self.tc(TC_GOOD)
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)], plan="Max")
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["source"], row["windows"][0]["used_percent"]), ("ok", "teamclaude", 24.0))
+        self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 1))
+
+    def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # QA probe A: stock counts a ``cc-`` key as OAuth and sends it to Anthropic
+        self.tc(TC_GOOD)
+        sent = []
+        self.quota._usage_fetcher = lambda provider, on_error: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
+        old = os.environ.get("ANTHROPIC_API_KEY")
+        os.environ["ANTHROPIC_API_KEY"] = "cc-" + TOKEN
+        self.addCleanup(lambda: os.environ.pop("ANTHROPIC_API_KEY", None) if old is None else os.environ.__setitem__("ANTHROPIC_API_KEY", old))
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["source"], sent), ("teamclaude", []))
+
+    def test_loopback_route_with_a_claude_code_login_present_never_reaches_stock(self):  # QA probe B: that login is another account than TeamClaude's
+        self.tc(TC_GOOD)
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])  # what a borrowed Claude Code login would answer
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["source"], row["windows"][0]["used_percent"], self.claude_calls()), ("teamclaude", 24.0, []))
+
+    def test_a_config_that_cannot_be_read_is_a_failed_read_and_calls_neither_source(self):
+        def boom():
+            raise RuntimeError("config broke " + TOKEN)
+        self.quota._read_config = boom
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current session", 12.0)])
+        self.net.routes[TC_URL] = json_response(TC_GOOD)
+        response = self.get()
+        row = self.row(response, "anthropic")
+        self.assertEqual((row["state"], row["windows"], row["reason"]), ("unknown", [], "Claude usage not readable: config unreadable"))
+        self.assertEqual((self.claude_calls(), self.net.requests), ([], []))
+        self.assertNotIn(TOKEN, response.text)
+
+    def test_a_config_that_becomes_unreadable_after_a_good_read_is_stale_with_the_old_numbers(self):
+        self.tc(TC_GOOD)
+        first = self.row(self.get(), "anthropic")
+        self.clock.advance(301)
+
+        def boom():
+            raise RuntimeError("config broke")
+        self.quota._read_config = boom
+        second = self.row(self.get(), "anthropic")
+        self.assertEqual((second["state"], second["windows"], second["as_of"]), ("stale", first["windows"], first["as_of"]))
+        self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 1), "no stock call and no second TeamClaude call")
+
+    def test_a_non_loopback_route_asks_stock_first_and_never_teamclaude_48(self):
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://api.anthropic.com"}}
+        self.net.routes[TC_URL] = json_response(TC_GOOD)
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)], plan="Max")
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual([(w["id"], w["used_percent"]) for w in row["windows"]], [("week", 48.0)])
+        self.assertEqual((row["state"], row["source"], row["account_key"]), ("ok", "hermes", None))
+        self.assertEqual((self.usage_calls.count("anthropic"), self.net.requests), (1, []))
+
+    def test_a_non_loopback_route_with_an_unavailable_reason_is_unknown_with_that_reason_and_teamclaude_is_not_asked(self):
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://api.anthropic.com"}}
+        self.net.routes[TC_URL] = json_response(TC_GOOD)
+        self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason=API_KEY_REASON)
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["source"], row["reason"], row["windows"]), ("unknown", "hermes", "API key, no plan limits", []))
+        self.assertEqual(self.net.requests, [])
+
+    def test_a_non_loopback_route_with_no_login_is_not_connected_and_teamclaude_is_not_asked(self):
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://api.anthropic.com"}}
+        self.net.routes[TC_URL] = json_response(TC_GOOD)
+        self.usage["anthropic"] = None
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["connected"]), ("not_connected", False))
+        self.assertEqual(self.net.requests, [])
+
+    def test_no_model_route_asks_stock_and_never_teamclaude(self):
+        self.net.routes[TC_URL] = json_response(TC_GOOD)
+        self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason=API_KEY_REASON)
+        self.assertEqual(self.row(self.get(), "anthropic")["reason"], "API key, no plan limits")
+        self.assertEqual(self.net.requests, [])
+
+    def test_stock_failing_after_a_good_stock_read_is_stale_with_the_old_numbers(self):
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])
+        first = self.row(self.get(), "anthropic")
+        self.clock.advance(301)
+        self.usage["anthropic"] = httpx.ConnectError("refused " + TOKEN)
+        second = self.row(self.get(), "anthropic")
+        self.assertEqual((second["state"], second["source"], second["windows"], second["as_of"]), ("stale", "hermes", first["windows"], first["as_of"]))
+        self.assertEqual(second["reason"], "Claude usage not readable: ConnectError")
+        self.assertNotIn(TOKEN, json.dumps(second))
+
+    def test_the_route_changing_from_teamclaude_to_another_replaces_the_row_with_stock(self):
+        self.tc(TC_GOOD)
+        self.assertEqual(self.row(self.get(), "anthropic")["source"], "teamclaude")
+        self.clock.advance(301)
+        self.model_cfg = {}
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["source"], row["windows"][0]["used_percent"]), ("ok", "hermes", 48.0))
+
+    def test_a_failing_teamclaude_is_one_read_for_the_300_second_floor(self):
+        self.tc(None, status=500)
+        self.get()
+        self.assertEqual((self.claude_calls(), len(self.net.calls(TC_URL))), ([], 1))
+        for step in (61, 100, 138):  # 61 s, 161 s, 299 s after: every Refresh is answered from the cache
+            self.clock.advance(step)
+            self.get(refresh=1)
+            self.assertEqual(len(self.net.calls(TC_URL)), 1, step)
+        self.clock.advance(2)
+        self.get(refresh=1)
+        self.assertEqual((self.claude_calls(), len(self.net.calls(TC_URL))), ([], 2), "after 300 s TeamClaude is read once more")
+
+    def test_a_failing_stock_is_one_read_for_the_300_second_floor(self):
+        self.usage["anthropic"] = httpx.ConnectError("refused")
+        self.get()
+        self.assertEqual(self.usage_calls.count("anthropic"), 1)
+        for step in (61, 100, 138):
+            self.clock.advance(step)
+            self.get(refresh=1)
+            self.assertEqual(self.usage_calls.count("anthropic"), 1, step)
+        self.clock.advance(2)
+        self.get(refresh=1)
+        self.assertEqual(self.usage_calls.count("anthropic"), 2)
+
+    def test_a_good_teamclaude_read_is_also_one_read_for_refresh(self):
+        self.tc(TC_GOOD)
+        self.get()
+        self.clock.advance(120)
+        self.get(refresh=1)
+        self.assertEqual((self.claude_calls(), len(self.net.calls(TC_URL))), ([], 1))
+
+    def test_a_non_loopback_route_stock_unavailable_is_unknown_not_teamclaude(self):
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://proxy.example.com"}}
+        self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason=API_KEY_REASON)
+        self.assertEqual(self.row(self.get(), "anthropic")["state"], "unknown")
+        self.assertEqual(self.net.requests, [])
+
+    # -- Q1b: warn_used_percent ---------------------------------------------------------------------------------------------
+    def test_a_persistent_policy_gives_its_warn_percent(self):
+        self.warn["anthropic"] = 70.0
+        self.assertEqual(self.row(self.get(), "anthropic")["warn_used_percent"], 70.0)
+
+    def test_no_policy_or_a_low_only_policy_gives_null(self):
+        for answer in (None, "x", True, float("nan")):
+            self.quota.reset()
+            self.warn["anthropic"] = answer
+            self.assertIsNone(self.row(self.get(), "anthropic")["warn_used_percent"], answer)
+
+    def test_a_policy_lookup_that_raises_is_null_and_the_row_survives(self):
+        self.warn["anthropic"] = RuntimeError("hook broke " + TOKEN)
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])
+        response = self.get()
+        row = self.row(response, "anthropic")
+        self.assertEqual((row["state"], row["warn_used_percent"]), ("ok", None))
+        self.assertNotIn(TOKEN, response.text)
+
+    def test_warn_percent_is_on_every_row_clamped_and_not_cached(self):
+        self.warn.update({"anthropic": 70.0, "openai-codex": 250.0})
+        rows = {p["id"]: p for p in self.get().json()["providers"]}
+        self.assertEqual((rows["anthropic"]["warn_used_percent"], rows["xai-oauth"]["warn_used_percent"], rows["openai-codex"]["warn_used_percent"]), (70.0, None, 100.0))
+        self.warn["anthropic"] = 85.0  # a changed policy shows in the next answer from the cache, with no upstream call
+        self.clock.advance(10)
+        self.assertEqual(self.row(self.get(), "anthropic")["warn_used_percent"], 85.0)
 
     def test_a_route_that_is_not_a_loopback_still_uses_the_hermes_fetcher(self):
         self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://api.anthropic.com"}}
@@ -285,14 +463,6 @@ class ClaudeTest(QuotaCase):
         self.model_cfg = {"model": {"provider": "xai-oauth", "base_url": "http://127.0.0.1:3456"}}
         self.get()
         self.assertEqual(self.net.requests, [])
-
-    def test_unreadable_config_means_no_teamclaude_not_an_error(self):
-        def boom():
-            raise RuntimeError("config broke")
-        self.quota._read_config = boom
-        self.usage["anthropic"] = snapshot("anthropic", [window("Current session", 12.0)])
-        row = self.row(self.get(), "anthropic")
-        self.assertEqual((row["state"], row["windows"][0]["id"]), ("ok", "five_hour"))
 
     def test_api_key_is_unknown_with_the_reason(self):
         self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason="Anthropic account limits are only available for OAuth-backed Claude accounts.")
@@ -355,6 +525,91 @@ class DefaultFetcherTest(unittest.TestCase):
         self.install(fetch)
         self.assertIsNone(self.quota._default_usage_fetcher("anthropic", seen.append))
         self.assertEqual(len(seen), 1)
+
+
+class DefaultWarnPercentTest(unittest.TestCase):
+    """The real ``_default_warn_percent`` against fake ``agent.account_usage`` and ``providers`` modules: the stock lookup chain, no stock import."""
+
+    NAMES = ("agent", "agent.account_usage", "providers")
+    NAME = "anthropic"  # the one profile name the fake registry knows
+
+    def setUp(self):
+        self.quota = load_api().quota
+        self.saved = {name: sys.modules.get(name) for name in self.NAMES}
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        for name, module in self.saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    def install(self, raw, normalize=True, profile=True):
+        """Fake stock: ``normalize_account_usage_policy`` as stock's (a persistent policy keeps its warn, anything else is low_only/80)."""
+        import types
+
+        package = types.ModuleType("agent")
+        package.__path__ = []
+        module = types.ModuleType("agent.account_usage")
+        if normalize:
+            def normalize_account_usage_policy(value):
+                value = value if isinstance(value, dict) else {}
+                persistent = value.get("display_mode") == "persistent"
+                return {"display_mode": "persistent" if persistent else "low_only", "warn_used_percent": value.get("warn_used_percent", 80.0)}
+            module.normalize_account_usage_policy = normalize_account_usage_policy
+        providers = types.ModuleType("providers")
+        holder = SimpleNamespace(account_usage_policy=lambda: raw) if profile is True else profile
+        providers.get_provider_profile = lambda name: holder if name == self.NAME else None
+        self.asked = []
+        lookup = providers.get_provider_profile
+        providers.get_provider_profile = lambda name: (self.asked.append(name), lookup(name))[1]
+        sys.modules["agent"], sys.modules["agent.account_usage"], sys.modules["providers"] = package, module, providers
+
+    def test_persistent_gives_the_policy_warn_percent(self):
+        self.install({"display_mode": "persistent", "warn_used_percent": 70})
+        self.assertEqual(self.quota._default_warn_percent("anthropic"), 70)
+
+    def test_supergrok_row_looks_up_stocks_xai_profile_not_xai_oauth(self):  # stock 1.0.3 providers/__init__.py:292 names it ``xai``
+        self.NAME = "xai"
+        self.install({"display_mode": "persistent", "warn_used_percent": 70})
+        self.assertEqual(self.quota._default_warn_percent("xai-oauth"), 70)
+        self.assertEqual(self.asked, ["xai"])
+        self.assertIsNone(self.quota._default_warn_percent("anthropic"), "the anthropic row asks for ``anthropic``, which this registry does not have")
+
+    def test_low_only_gives_none(self):
+        self.install({"display_mode": "low_only", "warn_used_percent": 70})
+        self.assertIsNone(self.quota._default_warn_percent("anthropic"))
+
+    def test_no_policy_hook_or_no_profile_gives_none(self):
+        self.install(None, profile=SimpleNamespace())
+        self.assertIsNone(self.quota._default_warn_percent("anthropic"))
+        self.install(None, profile=None)
+        self.assertIsNone(self.quota._default_warn_percent("anthropic"))
+        self.assertIsNone(self.quota._default_warn_percent("openai-codex"))
+
+    def test_normalize_account_usage_policy_missing_as_on_0_23_6_gives_none_and_no_exception(self):
+        self.install({"display_mode": "persistent", "warn_used_percent": 70}, normalize=False)
+        self.assertIsNone(self.quota._default_warn_percent("anthropic"))
+
+    def test_the_route_answers_null_on_a_hermes_without_the_function(self):
+        self.install({"display_mode": "persistent", "warn_used_percent": 70}, normalize=False)
+        api = load_api()
+        saved = {name: getattr(api.quota, name) for name in ("_usage_fetcher", "_xai_credentials", "_read_config", "_clock")}
+        self.addCleanup(lambda: [setattr(api.quota, k, v) for k, v in saved.items()])
+        api.quota.reset()
+        self.addCleanup(api.quota.reset)
+        api.quota._usage_fetcher = lambda provider, on_error: None
+        api.quota._xai_credentials = lambda: {}
+        api.quota._read_config = lambda: {}
+        old = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in old.items()])
+        os.environ["HERMES_PROFILE_NAME"] = "default"
+        os.environ.pop("HERMES_PROFILE", None)
+        app = FastAPI()
+        app.include_router(api.router, prefix=BASE)
+        body = TestClient(app).get(f"{BASE}/quota").json()
+        self.assertEqual([p["warn_used_percent"] for p in body["providers"]], [None, None, None])
 
 
 class CodexTest(QuotaCase):

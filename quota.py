@@ -3,9 +3,10 @@
 Pure functions plus one cache, no FastAPI and no Hermes import at module level (Hermes loads ``dashboard/plugin_api.py`` outside a package,
 and this file is loaded by path the same way ``ticket_meta.py`` is). Three readers, one per provider:
 
-* ``read_anthropic``: TeamClaude's loopback ``GET <origin>/teamclaude/quota`` when this profile's Anthropic route is the literal
-  ``127.0.0.1`` (2 s, no key, no cookie, no redirect); behind such a route that is the ONLY read (a failure is a failed read, never a fallback);
-  on any other route Hermes's own ``agent.account_usage.fetch_account_usage("anthropic")``.
+* ``read_anthropic`` (Q1b): the route decides the source. A TeamClaude loopback route (``model.provider: anthropic`` on the literal ``127.0.0.1``):
+  TeamClaude's ``GET <origin>/teamclaude/quota`` (2 s, no key, no cookie, no redirect) ONLY; Hermes's fetcher is never called there (stock would
+  send the proxy's ``cc-`` key to Anthropic, or read Claude Code's own login). Any other route: Hermes's own
+  ``agent.account_usage.fetch_account_usage("anthropic")`` only. A failed read, or a config that cannot be read, is a failed read (``stale`` after a good one).
 * ``read_codex``: ``fetch_account_usage("openai-codex")``.
 * ``read_supergrok``: our own GET of ``https://cli-chat-proxy.grok.com/v1/billing?format=credits`` (fixed URL, 8 s, 64 KB cap, no redirect)
   with the bearer of ``hermes_cli.auth_xai.resolve_xai_http_credentials()``, only when that is an ``xai-oauth`` login.
@@ -14,6 +15,10 @@ Cache (per profile and provider): a good read is fresh for 5 minutes; anything e
 less than 300 s after the last one, ``refresh=1`` or not; the last good numbers survive a failed read for 6 hours and are served as ``stale``.
 Every failure becomes fixed text (the HTTP status and its standard reason phrase, or the exception's class name): an upstream body, header,
 URL or exception message never reaches the answer. The status of the last failed read is kept per provider for Q2 (``last_failure``).
+
+Every provider row also carries ``warn_used_percent`` (Q1b): the warn threshold of that provider's ``account_usage_policy()`` when its
+``display_mode`` is ``persistent``, else ``null`` (also on a Hermes without ``normalize_account_usage_policy``, v0.23.6). It is read when the
+answer is built and is not part of the cache.
 
 Never raises into the route: a reader that blows up is one row of ``unknown``.
 """
@@ -117,12 +122,35 @@ def _default_read_config() -> Any:
     return cfg
 
 
+# Our row id -> stock's provider-profile name where they differ. Stock 1.0.3 has no profile ``xai-oauth`` (providers/__init__.py:292 lists it among the ids
+# without one); SuperGrok's profile is named ``xai`` (plugins/model-providers/xai/__init__.py:8).
+_PROFILE_NAMES = {"xai-oauth": "xai"}
+
+
+def _default_warn_percent(pid: str) -> Optional[float]:
+    """The warn threshold of ``pid``'s provider profile when its ``account_usage_policy()`` says ``display_mode: persistent``, else None.
+    Stock ``agent.account_usage.normalize_account_usage_policy`` (v1.0.3 :132; absent in v0.23.6, then None) over ``providers.get_provider_profile``."""
+    try:
+        from agent.account_usage import normalize_account_usage_policy
+    except ImportError:  # 0.23.6 has no policy at all
+        return None
+    from providers import get_provider_profile
+
+    profile = get_provider_profile(_PROFILE_NAMES.get(pid, pid))
+    hook = getattr(profile, "account_usage_policy", None) if profile is not None else None
+    policy = normalize_account_usage_policy(hook() if callable(hook) else None)
+    if not isinstance(policy, dict) or policy.get("display_mode") != "persistent":
+        return None
+    return _number(policy.get("warn_used_percent"))
+
+
 _clock: Callable[[], float] = _default_clock
 _client_factory: Callable[[], httpx.Client] = _default_client_factory
 _usage_fetcher: Callable[[str, Callable[[BaseException], None]], Any] = _default_usage_fetcher
 _xai_credentials: Callable[[], Any] = _default_xai_credentials
 _xai_headers: Callable[[], Dict[str, str]] = _default_xai_headers
 _read_config: Callable[[], Any] = _default_read_config
+_warn_percent: Callable[[str], Optional[float]] = _default_warn_percent
 
 
 # -- small helpers -----------------------------------------------------------------------------------------------------------------
@@ -267,20 +295,18 @@ def _teamclaude_windows(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _teamclaude_origin() -> Optional[Tuple[str, str]]:
-    """``(origin, hostport)`` when this profile's Anthropic route is a TeamClaude loopback, else None (also when the config cannot be read)."""
-    try:
-        cfg = _read_config()
-        model = cfg.get("model") if isinstance(cfg, dict) else None
-        if not isinstance(model, dict) or str(model.get("provider") or "").strip().lower() != "anthropic":
-            return None
-        return _loopback_origin(model.get("base_url"))
-    except Exception:  # noqa: BLE001 - no readable config: not a TeamClaude route we can prove
+    """``(origin, hostport)`` when this profile's Anthropic route is a TeamClaude loopback, None when it provably is not (no ``model`` section, another
+    provider, another host). RAISES when the config cannot be read: the route cannot be told, and ``read_anthropic`` must not guess it is not TeamClaude."""
+    cfg = _read_config()
+    model = cfg.get("model") if isinstance(cfg, dict) else None
+    if not isinstance(model, dict) or str(model.get("provider") or "").strip().lower() != "anthropic":
         return None
+    return _loopback_origin(model.get("base_url"))
 
 
 def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
-    """The TeamClaude result for a loopback route. A read that fails is a FAILED read (the stale rule keeps the last good numbers), never a
-    reason to ask Hermes: Hermes's fetcher would answer "API key" for a proxy key and would poll Anthropic with Claude Code's own login."""
+    """The TeamClaude result for a loopback route (asked after Hermes, see ``read_anthropic``). A read that fails is a FAILED read: the stale rule
+    keeps the last good numbers."""
     try:
         payload = _get_json(origin + "/teamclaude/quota", {"Accept": "application/json"}, TEAMCLAUDE_TIMEOUT, TEAMCLAUDE_MAX_BYTES)
         aggregate = payload.get("aggregate") if isinstance(payload, dict) else None
@@ -335,8 +361,20 @@ def _read_hermes(pid: str) -> Dict[str, Any]:
 
 
 def read_anthropic() -> Dict[str, Any]:
-    found = _teamclaude_origin()
-    return _read_teamclaude(*found) if found is not None else _read_hermes("anthropic")
+    """Route first, then source (Q1b). On a TeamClaude loopback route (``model.provider: anthropic`` and the literal ``127.0.0.1``) the ONLY source is
+    TeamClaude's ``/teamclaude/quota``: Hermes's fetcher is never called there, not even after a TeamClaude failure. Why: stock's resolver counts the
+    proxy's ``cc-`` key as OAuth and would send it to api.anthropic.com every 5 minutes, and with no env key it reads (and can refresh) Claude Code's
+    own login, which is not the account TeamClaude serves. A failed TeamClaude read is a failed read: the stale rule keeps the last good numbers.
+    A config that cannot be read is a failed read too (we cannot prove the route is not TeamClaude), with no call to either source.
+    On every other route Hermes's ``fetch_account_usage("anthropic")`` is the only source (an API key gives ``unknown`` with its reason); there is no
+    loopback to ask. One call here is one read for the cache's 300 s floor."""
+    try:
+        found = _teamclaude_origin()
+    except Exception:  # noqa: BLE001 - the exception's text is never used
+        return _failed("anthropic", _Unreadable("config unreadable"), connected=False)
+    if found is None:
+        return _read_hermes("anthropic")
+    return _read_teamclaude(*found)
 
 
 def read_codex() -> Dict[str, Any]:
@@ -464,6 +502,16 @@ def _row(entry: _Entry, now: float) -> Dict[str, Any]:
     }
 
 
+def _warn_threshold(pid: str) -> Optional[float]:
+    """``warn_used_percent`` of a row: a finite number clamped to 0..100, or None. Never raises: a Hermes without the policy, or a provider
+    hook that blows up, is None (the threshold is a decoration, never a reason to lose the row)."""
+    try:
+        number = _number(_warn_percent(pid))
+    except Exception:  # noqa: BLE001
+        return None
+    return _percent(number) if number is not None else None
+
+
 def _provider(profile: str, pid: str, refresh: bool) -> Dict[str, Any]:
     key = (profile, pid)
     with _guard:
@@ -477,7 +525,9 @@ def _provider(profile: str, pid: str, refresh: bool) -> Dict[str, Any]:
             with _guard:
                 _settle(entry, result, now)
         with _guard:
-            return _row(entry, now)
+            row = _row(entry, now)
+    row["warn_used_percent"] = _warn_threshold(pid)
+    return row
 
 
 def build_answer(profile: str, refresh: bool = False) -> Dict[str, Any]:
