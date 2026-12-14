@@ -4,13 +4,14 @@ Pure functions plus one cache, no FastAPI and no Hermes import at module level (
 and this file is loaded by path the same way ``ticket_meta.py`` is). Three readers, one per provider:
 
 * ``read_anthropic``: TeamClaude's loopback ``GET <origin>/teamclaude/quota`` when this profile's Anthropic route is the literal
-  ``127.0.0.1`` (2 s, no key, no cookie, no redirect); else Hermes's own ``agent.account_usage.fetch_account_usage("anthropic")``.
+  ``127.0.0.1`` (2 s, no key, no cookie, no redirect); behind such a route that is the ONLY read (a failure is a failed read, never a fallback);
+  on any other route Hermes's own ``agent.account_usage.fetch_account_usage("anthropic")``.
 * ``read_codex``: ``fetch_account_usage("openai-codex")``.
 * ``read_supergrok``: our own GET of ``https://cli-chat-proxy.grok.com/v1/billing?format=credits`` (fixed URL, 8 s, 64 KB cap, no redirect)
   with the bearer of ``hermes_cli.auth_xai.resolve_xai_http_credentials()``, only when that is an ``xai-oauth`` login.
 
-Cache (per profile and provider): a good read is fresh for 5 minutes; anything else is read again after 60 s; no call reaches an upstream
-less than 60 s after the last one, ``refresh=1`` or not; the last good numbers survive a failed read for 6 hours and are served as ``stale``.
+Cache (per profile and provider): a good read is fresh for 5 minutes; anything else is read again after 5 minutes; no call reaches an upstream
+less than 300 s after the last one, ``refresh=1`` or not; the last good numbers survive a failed read for 6 hours and are served as ``stale``.
 Every failure becomes fixed text (the HTTP status and its standard reason phrase, or the exception's class name): an upstream body, header,
 URL or exception message never reaches the answer. The status of the last failed read is kept per provider for Q2 (``last_failure``).
 
@@ -34,7 +35,7 @@ PROVIDERS: Tuple[Tuple[str, str], ...] = (("anthropic", "Claude"), ("xai-oauth",
 _LABELS = dict(PROVIDERS)
 
 FRESH_SECONDS = 300.0        # a good read is served as it is for this long
-MIN_INTERVAL_SECONDS = 60.0  # the shortest time between two upstream reads of one provider, refresh or not; also how long a non-good read stands
+MIN_INTERVAL_SECONDS = 300.0  # the shortest time between two upstream reads of one provider, refresh or not; also how long a non-good read stands (Nick, 14 Dec: at most every 5 minutes)
 STALE_KEEP_SECONDS = 6 * 3600.0
 
 GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
@@ -265,26 +266,31 @@ def _teamclaude_windows(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
     return windows
 
 
-def _read_teamclaude() -> Optional[Dict[str, Any]]:
-    """The TeamClaude result, or None when this profile's route is not TeamClaude or it did not answer usefully (then Hermes's fetcher runs)."""
+def _teamclaude_origin() -> Optional[Tuple[str, str]]:
+    """``(origin, hostport)`` when this profile's Anthropic route is a TeamClaude loopback, else None (also when the config cannot be read)."""
     try:
         cfg = _read_config()
         model = cfg.get("model") if isinstance(cfg, dict) else None
         if not isinstance(model, dict) or str(model.get("provider") or "").strip().lower() != "anthropic":
             return None
-        found = _loopback_origin(model.get("base_url"))
-        if found is None:
-            return None
-        origin, hostport = found
+        return _loopback_origin(model.get("base_url"))
+    except Exception:  # noqa: BLE001 - no readable config: not a TeamClaude route we can prove
+        return None
+
+
+def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
+    """The TeamClaude result for a loopback route. A read that fails is a FAILED read (the stale rule keeps the last good numbers), never a
+    reason to ask Hermes: Hermes's fetcher would answer "API key" for a proxy key and would poll Anthropic with Claude Code's own login."""
+    try:
         payload = _get_json(origin + "/teamclaude/quota", {"Accept": "application/json"}, TEAMCLAUDE_TIMEOUT, TEAMCLAUDE_MAX_BYTES)
-    except Exception:  # noqa: BLE001 - not TeamClaude, or it is down: nothing to report from it, the Hermes route is tried
-        return None
-    aggregate = payload.get("aggregate") if isinstance(payload, dict) else None
-    if not isinstance(aggregate, dict):
-        return None
-    windows = _teamclaude_windows(aggregate)
-    if not windows:
-        return None
+        aggregate = payload.get("aggregate") if isinstance(payload, dict) else None
+        if not isinstance(aggregate, dict):
+            raise _Unreadable("unexpected answer shape")
+        windows = _teamclaude_windows(aggregate)
+        if not windows:
+            raise _Unreadable("no usage windows")
+    except Exception as exc:  # noqa: BLE001 - every failure is fixed text
+        return _failed("anthropic", exc)
     return _result("anthropic", "ok", connected=True, source="teamclaude", account_key=f"teamclaude@{hostport}", windows=windows)
 
 
@@ -329,7 +335,8 @@ def _read_hermes(pid: str) -> Dict[str, Any]:
 
 
 def read_anthropic() -> Dict[str, Any]:
-    return _read_teamclaude() or _read_hermes("anthropic")
+    found = _teamclaude_origin()
+    return _read_teamclaude(*found) if found is not None else _read_hermes("anthropic")
 
 
 def read_codex() -> Dict[str, Any]:

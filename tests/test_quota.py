@@ -215,20 +215,63 @@ class ClaudeTest(QuotaCase):
                          [("five_hour", 50.0, "account"), ("week", 100.0, "account"), ("sonnet_week", 10.0, "model"), ("fable_week", 0.0, "model")])
         self.assertIsNone(row["windows"][1]["resets_at"])
 
-    def test_teamclaude_down_or_wrong_falls_back_to_hermes(self):
-        for tc in ({"nothing": 1}, {"aggregate": "x"}):
+    def test_behind_teamclaude_a_wrong_or_failed_answer_is_a_failed_read_and_hermes_is_never_asked(self):
+        cases = ({"nothing": 1}, {"aggregate": "x"}, {"aggregate": {"fiveHour": None}})
+        for payload in cases:
             self.quota.reset()
-            self.usage.clear()
-            self.usage_calls.clear()
-            self.tc(tc)
+            self.tc(payload)
             self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 30.0)], plan="Max")
             row = self.row(self.get(), "anthropic")
-            self.assertEqual((row["source"], row["state"], row["plan"], row["windows"][0]["used_percent"]), ("hermes", "ok", "Max", 30.0))
-            self.assertEqual(self.usage_calls.count("anthropic"), 1)
+            self.assertEqual((row["state"], row["connected"], row["windows"]), ("unknown", True, []), payload)
+            self.assertTrue(row["reason"].startswith("Claude usage not readable: "), row["reason"])
+            self.assertNotIn("anthropic", self.usage_calls)
         self.quota.reset()
         self.tc(None, status=500)
-        self.usage["anthropic"] = None
-        self.assertEqual(self.row(self.get(), "anthropic")["state"], "not_connected")
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["state"], row["reason"]), ("unknown", "Claude usage not readable: HTTP 500 Internal Server Error"))
+        self.assertNotIn("anthropic", self.usage_calls)
+
+    def _good_then_down(self, down):
+        self.tc({"aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}})
+        first = self.row(self.get(), "anthropic")
+        self.assertEqual(first["state"], "ok")
+        self.clock.advance(301)
+        self.net.routes[TC_URL] = down
+        self.usage["anthropic"] = snapshot("anthropic", [], unavailable_reason="API keys have no OAuth usage")
+        second = self.row(self.get(), "anthropic")
+        self.assertEqual((second["state"], second["connected"], second["source"]), ("stale", True, "teamclaude"))
+        self.assertEqual((second["windows"], second["as_of"]), (first["windows"], first["as_of"]))
+        self.assertEqual(second["windows"][0]["used_percent"], 24.0)
+        self.assertNotIn("anthropic", self.usage_calls, "Hermes's own Anthropic fetcher is never called behind TeamClaude")
+        return second
+
+    def test_teamclaude_down_after_a_good_read_is_stale_with_the_old_numbers(self):
+        def refuse(request):
+            raise httpx.ConnectError("refused " + TOKEN)
+        second = self._good_then_down(refuse)
+        self.assertEqual(second["reason"], "Claude usage not readable: ConnectError")
+        self.assertNotIn(TOKEN, json.dumps(second))
+
+    def test_teamclaude_503_after_a_good_read_is_stale_with_the_old_numbers(self):
+        second = self._good_then_down(httpx.Response(503, text=BODY_MARK))
+        self.assertEqual(second["reason"], "Claude usage not readable: HTTP 503 Service Unavailable")
+        self.assertEqual(self.quota.last_failure("default", "anthropic")["status"], 503)
+
+    def test_teamclaude_wrong_shape_after_a_good_read_is_stale(self):
+        second = self._good_then_down(json_response({"aggregate": "x"}))
+        self.assertEqual(second["reason"], "Claude usage not readable: unexpected answer shape")
+
+    def test_a_route_that_is_not_a_loopback_still_uses_the_hermes_fetcher(self):
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "https://api.anthropic.com"}}
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 30.0)], plan="Max")
+        row = self.row(self.get(), "anthropic")
+        self.assertEqual((row["source"], row["state"], row["windows"][0]["used_percent"]), ("hermes", "ok", 30.0))
+        self.assertEqual((self.usage_calls.count("anthropic"), self.net.requests), (1, []))
+
+    def test_no_model_route_still_uses_the_hermes_fetcher(self):
+        self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 31.0)])
+        self.assertEqual(self.row(self.get(), "anthropic")["source"], "hermes")
+        self.assertEqual(self.usage_calls.count("anthropic"), 1)
 
     def test_only_the_literal_loopback_is_ever_asked(self):
         for url in ("http://localhost:3456", "http://[::1]:3456", "https://api.anthropic.com", "http://10.0.0.5:3456",
@@ -461,20 +504,21 @@ class CacheTest(QuotaCase):
         self.get()
         self.assertEqual(self.grok_calls(), 2)
 
-    def test_refresh_within_sixty_seconds_makes_no_upstream_call(self):
+    def test_refresh_within_300_seconds_makes_no_upstream_call(self):
         self.get()
-        self.clock.advance(59)
-        self.get(refresh=1)
-        self.assertEqual(self.grok_calls(), 1)
-        self.assertEqual(sorted(self.usage_calls), ["anthropic", "openai-codex"], "the refresh read no provider again")
+        for step in (61, 100, 138):  # 61 s, 161 s, 299 s after the first read: each press of Refresh is answered from the cache
+            self.clock.advance(step)
+            self.get(refresh=1)
+            self.assertEqual(self.grok_calls(), 1)
+        self.assertEqual(sorted(self.usage_calls), ["anthropic", "openai-codex"], "the refreshes read no provider again")
         self.clock.advance(1)
         self.get(refresh=1)
         self.assertEqual(self.grok_calls(), 2)
 
-    def test_refresh_after_sixty_seconds_reads_again_for_every_provider(self):
+    def test_refresh_after_300_seconds_reads_again_for_every_provider(self):
         self.get()
         first = list(self.usage_calls)
-        self.clock.advance(61)
+        self.clock.advance(301)
         self.get(refresh=1)
         self.assertEqual(len(self.usage_calls), 2 * len(first))
 
@@ -488,16 +532,33 @@ class CacheTest(QuotaCase):
         self.assertTrue(second["connected"])
         self.assertNotIn(BODY_MARK, json.dumps(second))
 
-    def test_a_failure_is_retried_after_sixty_seconds_not_five_minutes(self):
+    def test_a_failure_is_retried_after_300_seconds_and_not_before(self):
         self.net.routes[GROK_URL] = httpx.Response(500, text="")
         self.get()
-        self.clock.advance(30)
+        self.clock.advance(61)
         self.get()
+        self.get(refresh=1)
         self.assertEqual(self.grok_calls(), 1)
-        self.clock.advance(31)
+        self.clock.advance(238)
+        self.get(refresh=1)
+        self.assertEqual(self.grok_calls(), 1)
+        self.clock.advance(1)
         self.net.routes[GROK_URL] = json_response(GROK_BILLING)
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
         self.assertEqual(self.grok_calls(), 2)
+
+    def test_a_not_connected_read_is_asked_again_after_300_seconds_and_not_before(self):
+        self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
+        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
+        self.clock.advance(100)
+        self.login_xai()
+        self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "not_connected")
+        self.assertEqual(self.creds_calls.count(1), 1)
+        self.clock.advance(201)
+        self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "ok")
+
+    def test_the_floor_is_300_seconds(self):
+        self.assertEqual((self.quota.MIN_INTERVAL_SECONDS, self.quota.FRESH_SECONDS), (300.0, 300.0))
 
     def test_stale_numbers_are_dropped_after_six_hours(self):
         self.get()
@@ -513,7 +574,7 @@ class CacheTest(QuotaCase):
         self.clock.advance(301)
         self.net.routes[GROK_URL] = httpx.Response(500, text="")
         self.get()
-        self.clock.advance(61)
+        self.clock.advance(301)
         self.net.routes[GROK_URL] = json_response({"config": {"creditUsagePercent": 9}})
         row = self.row(self.get(), "xai-oauth")
         self.assertEqual((row["state"], row["windows"][0]["used_percent"]), ("ok", 9.0))
@@ -553,7 +614,7 @@ class CacheTest(QuotaCase):
         self.assertEqual(failure["status"], 401)
         self.assertEqual(sorted(failure), ["at", "detail", "status"])
         self.assertIsNone(self.quota.last_failure("default", "anthropic"))
-        self.clock.advance(61)
+        self.clock.advance(301)
         self.net.routes[GROK_URL] = json_response(GROK_BILLING)
         self.get()
         self.assertIsNone(self.quota.last_failure("default", "xai-oauth"), "a good read clears it")
@@ -574,6 +635,18 @@ class CacheTest(QuotaCase):
         self.assertIn("HTTP 403 Forbidden", row["reason"])
         self.assertEqual(self.quota.last_failure("default", "openai-codex")["status"], 403)
         self.assertNotIn(BODY_MARK, response.text)
+
+
+class ProductionClientTest(unittest.TestCase):
+    """The tests swap the client for a mock one, so this pins the one that really goes out (a redirect could lead off the pinned host)."""
+
+    def test_the_default_client_never_follows_a_redirect_and_ignores_the_environment(self):
+        client = load_api().quota._default_client_factory()
+        try:
+            self.assertIs(client.follow_redirects, False)
+            self.assertIs(client.trust_env, False)
+        finally:
+            client.close()
 
 
 class RouteTest(QuotaCase):

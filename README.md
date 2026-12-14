@@ -359,7 +359,9 @@ Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and f
   host, a URL with a password), the plugin asks `GET <that origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect, 256 KB cap) and reads
   `aggregate.fiveHour` / `weeklyShared` / `weeklySonnet` / `weeklyFable` (`utilization` 0..1 becomes a percent, `nextResetAt` milliseconds become a time;
   a `null` bucket is skipped, so TeamClaude 1.1.32, which reports `fiveHour: null`, gives only `week`). Source `teamclaude`, `account_key`
-  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). If that gives nothing usable it falls back to Hermes's own
+  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). Behind a TeamClaude route that is the only read: if it fails (connect error, timeout, non-200, wrong shape) the read counts as
+  failed, `Claude usage not readable: <status phrase | class name>`, and the last good numbers stay as `stale` for up to 6 h. Hermes's fetcher is not
+  asked there (it would call a proxy key an API key, and would poll Anthropic with Claude Code's own login). On any other route the plugin uses Hermes's own
   `agent.account_usage.fetch_account_usage("anthropic")` (source `hermes`; the same call Hermes makes for `/usage`). An API key has no plan limits:
   `unknown`, reason "API key, no plan limits".
 - **ChatGPT / Codex.** `fetch_account_usage("openai-codex")`, source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
@@ -379,9 +381,9 @@ two headers Hermes itself does not: `x-grok-client-mode: cli` and `x-grok-client
 the live endpoint with a real login: no test and no rehearsal here reaches the network.
 
 ### The cache
-Per profile and provider. A good read is served for 5 minutes. After a read that failed (or answered "not connected") the next one is allowed after 60 s.
-No upstream is read less than 60 s after the last read of that provider, even with `refresh=1` (a client's polling stays at 5 minutes; only a person pressing Refresh can reach the 60 s floor) (so a client cannot make the plugin hammer an
-undocumented endpoint). A read that fails after a good one answers `state: "stale"` with the old numbers, the old `as_of` and a fixed `reason`, for up to
+Per profile and provider. A good read is served for 5 minutes. After a read that failed (or answered "not connected") the next one is allowed after 5 minutes.
+No upstream is read less than 300 s after the last read of that provider and profile, even with `refresh=1` (Nick, 14 Dec: at most every 5 minutes; so a client
+cannot make the plugin hammer an undocumented endpoint). A read that fails after a good one answers `state: "stale"` with the old numbers, the old `as_of` and a fixed `reason`, for up to
 6 hours; after that it is `unknown` with no windows. A login that is gone (`not_connected`, API key) drops the old numbers at once. The three providers are
 read at the same time. The cache is in this process's memory only and is lost on a restart.
 

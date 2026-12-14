@@ -37,7 +37,7 @@ Routes:
   /app-chats/{session_id} -> PUT marks a chat as made by the Positronick app, GET {marked} (D-C8; the prompt hint keys on it)
   /plan-mode/{session_id} -> PUT {on} switches plan mode for a chat, GET {on, since} (D-C2; the pre_tool_call hook keys on it)
   /quota                  -> GET the subscription numbers of Claude, SuperGrok and ChatGPT/Codex for the profile this route runs in (?profile=&refresh=1;
-                             400 wrong_profile; cached 5 min, an upstream read at most once a minute) (v0.7)
+                             400 wrong_profile; cached 5 min, an upstream read at most once per 5 minutes) (v0.7)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -714,7 +714,7 @@ def steps_uncertain(since: Optional[str] = None, limit: Optional[str] = None, pr
 def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONResponse:
     """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in (spec D4). Hermes logins are per
     profile, so an explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before anything is read or called. ``refresh=1``
-    asks for new numbers but never makes an upstream call less than 60 s after the last one. Q1 leaves ``login.state`` at ``unknown``."""
+    asks for new numbers but never makes an upstream call less than 300 s after the last one (Nick, 14 Dec: at most every 5 minutes). Q1 leaves ``login.state`` at ``unknown``."""
     own = step_settings.profile_name() or "default"
     if profile is not None and profile.strip():
         try:
