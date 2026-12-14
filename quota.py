@@ -20,6 +20,13 @@ Every provider row also carries ``warn_used_percent`` (Q1b): the warn threshold 
 ``display_mode`` is ``persistent``, else ``null`` (also on a Hermes without ``normalize_account_usage_policy``, v0.23.6). It is read when the
 answer is built and is not part of the cache.
 
+Login health (Q2, spec D8): every row's ``login`` object. Read only, never a write: no ``select()``, no refresh, no auth-store save. The route decides
+the source, as for the numbers. A TeamClaude loopback route: ONLY TeamClaude's ``GET <origin>/teamclaude/status``, read inside the same call (so the same
+300 s floor and the same cache entry) as ``/teamclaude/quota``; the Anthropic pool and ``get_provider_auth_state("anthropic")`` are never touched there,
+and a config that cannot be read is ``unknown``. Every other row: the persisted pool rows' ``last_status``, the auth store's ``last_auth_error`` and Q1's
+recorded 401/403. Those two are local file reads, made on every poll. A ``not_connected`` row made no upstream call, so it is read again on the next poll;
+an upstream read still never comes sooner than 300 s after the last one.
+
 Never raises into the route: a reader that blows up is one row of ``unknown``.
 """
 from __future__ import annotations
@@ -27,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -51,8 +59,19 @@ GROK_MAX_BYTES = 64 * 1024
 GROK_FALLBACK_HEADERS = {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"}
 TEAMCLAUDE_TIMEOUT = 2.0
 TEAMCLAUDE_MAX_BYTES = 256 * 1024
+TEAMCLAUDE_STATUS_MAX_BYTES = 1024 * 1024  # /teamclaude/status also lists sessions and a fleet timeline: 14 KB for two accounts today
 
-LOGIN_UNKNOWN = {"state": "unknown", "since": None, "code": None, "why": None, "expires_at": None, "command": None}  # Q2 fills it
+LOGIN_UNKNOWN = {"state": "unknown", "since": None, "code": None, "why": None, "expires_at": None, "command": None}
+EXPIRING_WITHIN_SECONDS = 72 * 3600.0
+# The fixed ``why`` texts of spec D8. Nothing an upstream said reaches a ``login`` field, except a ``code`` that is a short snake_case word and a
+# TeamClaude remedy that matches ``_REMEDY_RE``.
+WHY_DEAD = "Sign-in was revoked or expired"
+WHY_REFUSED = "Refresh was refused"
+WHY_TEAMCLAUDE = "TeamClaude: account needs a new login"
+_CODE_RE = re.compile(r"[a-z][a-z0-9_]{1,39}")  # Hermes's and TeamClaude's codes look like this; a token or free text does not, and is dropped
+_REMEDY_RE = re.compile(r"teamclaude [a-z -]+")  # spec D8, used with fullmatch (a trailing newline does not slip through)
+_PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+TEAMCLAUDE_DEFAULT_REMEDY = "teamclaude login"
 
 # Hermes labels (agent/account_usage.py v0.23.6 :693-694 for Anthropic, :415 for Codex) -> our wire ids.
 _HERMES_IDS = {
@@ -144,6 +163,22 @@ def _default_warn_percent(pid: str) -> Optional[float]:
     return _number(policy.get("warn_used_percent"))
 
 
+def _default_pool_entries(pid: str) -> Any:
+    """The persisted credential-pool rows of ``pid`` (dicts with ``last_status``, ``last_status_at``, ``last_error_reason``), read from auth.json by stock
+    ``hermes_cli.auth.read_credential_pool`` (v0.23.6 :936, v1.0.3 :931). NOT ``load_pool(pid).entries()``: ``load_pool`` seeds from singletons and the
+    environment and calls ``pool._persist()`` when that changed anything (v0.23.6 credential_pool.py :2803-2870), and that is a write."""
+    from hermes_cli.auth import read_credential_pool
+
+    return read_credential_pool(pid)
+
+
+def _default_auth_state(pid: str) -> Any:
+    """Stock ``hermes_cli.auth.get_provider_auth_state`` (v0.23.6 :1189, v1.0.3 :1178): the persisted state of ``pid`` (``last_auth_error`` lives in it), a read."""
+    from hermes_cli.auth import get_provider_auth_state
+
+    return get_provider_auth_state(pid)
+
+
 _clock: Callable[[], float] = _default_clock
 _client_factory: Callable[[], httpx.Client] = _default_client_factory
 _usage_fetcher: Callable[[str, Callable[[BaseException], None]], Any] = _default_usage_fetcher
@@ -151,6 +186,8 @@ _xai_credentials: Callable[[], Any] = _default_xai_credentials
 _xai_headers: Callable[[], Dict[str, str]] = _default_xai_headers
 _read_config: Callable[[], Any] = _default_read_config
 _warn_percent: Callable[[str], Optional[float]] = _default_warn_percent
+_pool_entries: Callable[[str], Any] = _default_pool_entries
+_auth_state: Callable[[str], Any] = _default_auth_state
 
 
 # -- small helpers -----------------------------------------------------------------------------------------------------------------
@@ -225,9 +262,13 @@ def describe(exc: BaseException) -> Tuple[Optional[int], str]:
 
 def _result(pid: str, state: str, *, connected: bool, source: Optional[str] = None, account_key: Optional[str] = None, plan: Optional[str] = None,
             windows: Optional[List[Dict[str, Any]]] = None, reason: Optional[str] = None, failed: bool = False, status: Optional[int] = None,
-            detail: Optional[str] = None) -> Dict[str, Any]:
+            detail: Optional[str] = None, route: Optional[str] = None, tc_accounts: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    # Claude only: ``route`` is where its login health comes from. "hermes" (the pool rows and the auth store), "teamclaude" (``tc_accounts``, read from
+    # /teamclaude/status inside the same call as the numbers; None when that read failed) or "unreadable" (the config could not be read). Anything else,
+    # including a reader that blew up before it knew the route, is ``unknown``: no source is asked.
     return {"id": pid, "state": state, "connected": connected, "source": source, "account_key": account_key, "plan": plan,
-            "windows": windows or [], "reason": reason, "failed": failed, "status": status, "detail": detail, "as_of": None}
+            "windows": windows or [], "reason": reason, "failed": failed, "status": status, "detail": detail, "as_of": None,
+            "route": route, "tc_accounts": tc_accounts}
 
 
 def _not_connected(pid: str) -> Dict[str, Any]:
@@ -304,9 +345,55 @@ def _teamclaude_origin() -> Optional[Tuple[str, str]]:
     return _loopback_origin(model.get("base_url"))
 
 
+def _vetted_code(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _CODE_RE.fullmatch(value) else None
+
+
+def _vetted_remedy(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and len(value) <= 80 and _REMEDY_RE.fullmatch(value) else None
+
+
+def _tc_accounts(payload: Any) -> List[Dict[str, Any]]:
+    """The Claude accounts of a ``/teamclaude/status`` answer, cut down to what login health needs (no name, no token, no free text). An account that is
+    disabled on purpose, or that serves another provider (a Codex account), is not part of Claude's login. Raises when the answer has no account list."""
+    raw = payload.get("accounts") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        raise _Unreadable("unexpected answer shape")
+    accounts = []
+    for item in raw[:64]:
+        if not isinstance(item, dict) or item.get("disabled") is True:
+            continue
+        provider = item.get("provider")
+        if isinstance(provider, str) and provider.strip().lower() != "anthropic":
+            continue
+        reason = item.get("errorReason") if isinstance(item.get("errorReason"), dict) else {}
+        lost = bool(item.get("subscriptionLost"))
+        dead = item.get("status") == "error" or lost
+        code = _vetted_code(reason.get("code")) if dead else None
+        accounts.append({
+            "dead": dead,
+            "code": code or ("subscription_lost" if dead and lost else None),
+            "remedy": _vetted_remedy(reason.get("remedy")) if dead else None,
+            "since_ms": _number(item.get("lastRefreshAt")) if dead else None,
+            "expires_ms": _number(item.get("refreshTokenExpiresAt")),
+        })
+    return accounts
+
+
+def _read_teamclaude_status(origin: str) -> Optional[List[Dict[str, Any]]]:
+    """Login health's one extra upstream read: TeamClaude's ``GET <origin>/teamclaude/status`` (same origin, 2 s, no key, no redirect). None when it cannot be
+    read; login health then says ``unknown`` and nothing of the failure is kept."""
+    try:
+        return _tc_accounts(_get_json(origin + "/teamclaude/status", {"Accept": "application/json"}, TEAMCLAUDE_TIMEOUT, TEAMCLAUDE_STATUS_MAX_BYTES))
+    except Exception:  # noqa: BLE001 - nothing of the failure is used
+        return None
+
+
 def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
     """The TeamClaude result for a loopback route (asked after Hermes, see ``read_anthropic``). A read that fails is a FAILED read: the stale rule
-    keeps the last good numbers."""
+    keeps the last good numbers. The login-health read (``/teamclaude/status``) belongs to this same call: one poll is one read of TeamClaude for the cache's
+    floor, and it is made whether or not the numbers could be read (a dead login is when the numbers fail)."""
+    accounts = _read_teamclaude_status(origin)
     try:
         payload = _get_json(origin + "/teamclaude/quota", {"Accept": "application/json"}, TEAMCLAUDE_TIMEOUT, TEAMCLAUDE_MAX_BYTES)
         aggregate = payload.get("aggregate") if isinstance(payload, dict) else None
@@ -316,8 +403,11 @@ def _read_teamclaude(origin: str, hostport: str) -> Dict[str, Any]:
         if not windows:
             raise _Unreadable("no usage windows")
     except Exception as exc:  # noqa: BLE001 - every failure is fixed text
-        return _failed("anthropic", exc)
-    return _result("anthropic", "ok", connected=True, source="teamclaude", account_key=f"teamclaude@{hostport}", windows=windows)
+        result = _failed("anthropic", exc)
+    else:
+        result = _result("anthropic", "ok", connected=True, source="teamclaude", account_key=f"teamclaude@{hostport}", windows=windows)
+    result["route"], result["tc_accounts"] = "teamclaude", accounts
+    return result
 
 
 def _snapshot_windows(pid: str, snapshot: Any) -> List[Dict[str, Any]]:
@@ -371,9 +461,13 @@ def read_anthropic() -> Dict[str, Any]:
     try:
         found = _teamclaude_origin()
     except Exception:  # noqa: BLE001 - the exception's text is never used
-        return _failed("anthropic", _Unreadable("config unreadable"), connected=False)
+        result = _failed("anthropic", _Unreadable("config unreadable"), connected=False)
+        result["route"] = "unreadable"
+        return result
     if found is None:
-        return _read_hermes("anthropic")
+        result = _read_hermes("anthropic")
+        result["route"] = "hermes"
+        return result
     return _read_teamclaude(*found)
 
 
@@ -430,9 +524,99 @@ def _safe_read(pid: str) -> Dict[str, Any]:
         return _failed(pid, exc, connected=False)
 
 
+# -- login health (Q2, spec D8) ----------------------------------------------------------------------------------------------------
+def _login(state: str = "unknown", *, since: Optional[str] = None, code: Optional[str] = None, why: Optional[str] = None,
+           expires_at: Optional[str] = None, command: Optional[str] = None) -> Dict[str, Any]:
+    return {"state": state, "since": since, "code": code, "why": why, "expires_at": expires_at, "command": command}
+
+
+def _auth_add_command(profile: str, pid: str) -> Optional[str]:
+    """``hermes auth add <id>``, with ``-p <profile>`` for a profile that is not the default one (stock's own commands, web_server_oauth.py:238-260)."""
+    if profile == "default":
+        return f"hermes auth add {pid}"
+    return f"hermes -p {profile} auth add {pid}" if _PROFILE_RE.fullmatch(profile or "") else None
+
+
+def _field(row: Any, name: str) -> Any:
+    return row.get(name) if isinstance(row, dict) else getattr(row, name, None)
+
+
+def _any_time(value: Any) -> Optional[str]:
+    """An epoch (seconds), an ISO-8601 string, or None, as ``YYYY-MM-DDTHH:MM:SSZ``."""
+    number = _number(value)
+    if number is not None and number > 0:
+        try:
+            return _iso(number)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return _parse_time(value)
+
+
+def _teamclaude_login(accounts: Optional[List[Dict[str, Any]]], now: float) -> Dict[str, Any]:
+    """Claude behind TeamClaude (D8): ``relogin`` only when EVERY account is dead; else ``expiring`` for the soonest refresh-token expiry within 72 h
+    among the accounts still alive; else ``ok`` when one is alive. Nothing readable: ``unknown``."""
+    if not accounts:
+        return _login()
+    alive = [a for a in accounts if not a["dead"]]
+    if not alive:
+        first = accounts[0]
+        remedy = next((a["remedy"] for a in accounts if a["remedy"]), None) or TEAMCLAUDE_DEFAULT_REMEDY
+        return _login("relogin", since=_ms_to_iso(first["since_ms"]), code=first["code"], why=WHY_TEAMCLAUDE, command=remedy)
+    soonest = min((a["expires_ms"] for a in alive if a["expires_ms"] is not None and a["expires_ms"] > 0), default=None)
+    if soonest is not None and soonest / 1000.0 - now <= EXPIRING_WITHIN_SECONDS:
+        stamp = _ms_to_iso(soonest)
+        if stamp is not None:
+            verb = "expires" if soonest / 1000.0 > now else "expired"
+            return _login("expiring", why=f"Login {verb} {stamp[:10]} {stamp[11:16]} UTC", expires_at=stamp, command=TEAMCLAUDE_DEFAULT_REMEDY)
+    return _login("ok")
+
+
+def _hermes_login(profile: str, pid: str, connected: bool, failure: Optional[Dict[str, Any]], denied_since: Optional[str]) -> Dict[str, Any]:
+    """A provider that Hermes itself signs in (D8): the persisted pool rows, the persisted auth state, then Q1's recorded 401/403. Every source is a file
+    read of what Hermes already stored: no ``select()``, no refresh, no auth-store save. A source that cannot be read says nothing."""
+    command = _auth_add_command(profile, pid)
+    try:  # (a) a pool row Hermes marked dead
+        rows = _pool_entries(pid)
+        dead = next((r for r in rows if _field(r, "last_status") == "dead"), None) if isinstance(rows, (list, tuple)) else None
+    except Exception:  # noqa: BLE001
+        dead = None
+    if dead is not None:
+        return _login("relogin", since=_any_time(_field(dead, "last_status_at")), code=_vetted_code(_field(dead, "last_error_reason")), why=WHY_DEAD,
+                      command=command)
+    try:  # (b) the marker Hermes leaves when it quarantines a login whose refresh was refused
+        state = _auth_state(pid)
+        marker = state.get("last_auth_error") if isinstance(state, dict) else None
+        tokens = state.get("tokens") if isinstance(state, dict) else None
+        # Stock clears the tokens when it writes the marker, and a later login puts tokens back without removing it: a marker next to a token is stale.
+        has_token = any(isinstance(box, dict) and (box.get("access_token") or box.get("refresh_token")) for box in (tokens, state))
+    except Exception:  # noqa: BLE001
+        marker, has_token = None, False
+    if isinstance(marker, dict) and marker.get("relogin_required") is True and not has_token:
+        code = _vetted_code(marker.get("code"))
+        return _login("relogin", since=_any_time(marker.get("at")), code=code, why=f"{WHY_REFUSED} ({code})" if code else WHY_REFUSED, command=command)
+    status = failure.get("status") if failure else None  # (c) the usage or billing read answered 401/403
+    if status in (401, 403):
+        return _login("relogin", since=denied_since, code=f"http_{status}", why=f"Usage check answered {status}", command=command)
+    return _login("ok") if connected else _login()
+
+
+def read_login(profile: str, pid: str, result: Dict[str, Any], failure: Optional[Dict[str, Any]], denied_since: Optional[str], now: float) -> Dict[str, Any]:
+    """The ``login`` object of one row (spec D8). Route first: on a TeamClaude route Claude's login is TeamClaude's ``/status`` ONLY (read with the numbers);
+    an unreadable config gives ``unknown`` with no source asked; every other row reads Hermes's stored state. Never raises, never a write."""
+    try:
+        if pid == "anthropic":
+            if result.get("route") == "teamclaude":
+                return _teamclaude_login(result.get("tc_accounts"), now)
+            if result.get("route") != "hermes":  # "unreadable", or a reader that failed before it knew the route: no source is asked
+                return _login()
+        return _hermes_login(profile, pid, bool(result["connected"]), failure, denied_since)
+    except Exception:  # noqa: BLE001 - login health is one more field, never a reason to lose the row
+        return _login()
+
+
 # -- the cache ---------------------------------------------------------------------------------------------------------------------
 class _Entry:
-    __slots__ = ("result", "last_attempt", "good", "good_at", "failure")
+    __slots__ = ("result", "last_attempt", "good", "good_at", "failure", "denied_since")
 
     def __init__(self) -> None:
         self.result: Optional[Dict[str, Any]] = None
@@ -440,6 +624,7 @@ class _Entry:
         self.good: Optional[Dict[str, Any]] = None
         self.good_at = 0.0
         self.failure: Optional[Dict[str, Any]] = None
+        self.denied_since: Optional[str] = None  # when the first poll of an unbroken run of 401/403 answers saw one (login health ``since``)
 
 
 _entries: Dict[Tuple[str, str], _Entry] = {}
@@ -463,8 +648,8 @@ def last_failure(profile: str, pid: str) -> Optional[Dict[str, Any]]:
 
 def _reusable(entry: _Entry, now: float, refresh: bool) -> bool:
     """May the last attempt be served instead of asking upstream? A clock that moved back makes the age negative: read again."""
-    if entry.result is None:
-        return False
+    if entry.result is None or entry.result["state"] == "not_connected":
+        return False  # "not connected" made no upstream call (the credentials resolve locally): a login made since is seen on the next poll, floor or not
     age = now - entry.last_attempt
     if age < 0:
         return False
@@ -476,6 +661,10 @@ def _settle(entry: _Entry, result: Dict[str, Any], now: float) -> None:
     result["as_of"] = _iso(now)
     entry.result = result
     entry.last_attempt = now
+    if result["failed"] and result["status"] in (401, 403) and result["route"] != "teamclaude":
+        entry.denied_since = entry.denied_since or _iso(now)
+    else:
+        entry.denied_since = None
     if result["state"] == "ok":
         entry.good, entry.good_at, entry.failure = result, now, None
     elif result["failed"]:
@@ -526,7 +715,9 @@ def _provider(profile: str, pid: str, refresh: bool) -> Dict[str, Any]:
                 _settle(entry, result, now)
         with _guard:
             row = _row(entry, now)
+            result, failure, denied_since = entry.result, dict(entry.failure) if entry.failure else None, entry.denied_since
     row["warn_used_percent"] = _warn_threshold(pid)
+    row["login"] = read_login(profile, pid, result, failure, denied_since, now)  # local reads only; outside the lock
     return row
 
 

@@ -570,7 +570,7 @@ class DefaultWarnPercentTest(unittest.TestCase):
         self.install({"display_mode": "persistent", "warn_used_percent": 70})
         self.assertEqual(self.quota._default_warn_percent("anthropic"), 70)
 
-    def test_supergrok_row_looks_up_stocks_xai_profile_not_xai_oauth(self):  # stock 1.0.3 providers/__init__.py:292 names it ``xai``
+    def test_supergrok_row_looks_up_stocks_xai_profile_not_xai_oauth(self):  # stock 1.0.3 providers/__init__.py:292 lists ``xai-oauth`` among the ids with no profile; the profile is ``xai`` (plugins/model-providers/xai/__init__.py:8)
         self.NAME = "xai"
         self.install({"display_mode": "persistent", "warn_used_percent": 70})
         self.assertEqual(self.quota._default_warn_percent("xai-oauth"), 70)
@@ -940,12 +940,12 @@ class RouteTest(QuotaCase):
 
     def test_health_says_api_6_plugin_0_7_0_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.7.0", 6))
+        self.assertEqual((body["version"], body["api"]), ("0.7.1", 6))
         self.assertIn("quota", body["features"])
         self.assertEqual(body["features"][-1], "quota")
 
     def test_plugin_yaml_and_manifest_say_0_7_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.0")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.1")
         self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.7\.0$")
 
 

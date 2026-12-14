@@ -93,12 +93,12 @@ class DeliveriesApiTest(unittest.TestCase):
     # ---- health ---------------------------------------------------------------------------------------------------
     def test_health_lists_bot_delivery_and_reports_0_7_0_api_6(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual(body["version"], "0.7.0")
+        self.assertEqual(body["version"], "0.7.1")
         self.assertEqual(body["api"], 6)
         self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota"])
 
     def test_the_manifest_and_plugin_yaml_say_0_7_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.0")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.7.1")
         self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.7\.0$")
 
     # ---- the owner ------------------------------------------------------------------------------------------------
