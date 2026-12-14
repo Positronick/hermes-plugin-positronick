@@ -323,6 +323,47 @@ class RulesTest(UsageCase):
         self.add()
         self.assertEqual(self.route(self.ok())["billing"], "unknown")
 
+    def pool(self, *entries):
+        with open(os.path.join(self.home, "auth.json"), "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "credential_pool": {"anthropic": [
+                {"id": f"e{i}", "label": f"l{i}", "auth_type": auth, "priority": i, "source": source, "access_token": f"t{i}"} for i, (source, auth) in enumerate(entries)]}}, handle)
+
+    def test_a_proxy_key_with_no_known_prefix_is_unknown_even_with_the_pool_stock_seeds_for_it(self):
+        """F1: stock's load_pool persists ``env:ANTHROPIC_API_KEY`` with a DEFAULT auth_type api_key for every env key: not a recorded type."""
+        self.pool(("env:ANTHROPIC_API_KEY", "api_key"))
+        for where in ("env", "dotenv"):
+            with self.subTest(where):
+                self.usage.reset()
+                self.clock.advance(61)
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+                if where == "env":
+                    os.environ["ANTHROPIC_API_KEY"] = "cc-proxy-key-0000"
+                else:
+                    self.write_env(ANTHROPIC_API_KEY="cc-proxy-key-0000")
+                self.add(model=f"m-{where}")
+                row = self.route(self.ok(), f"m-{where}")
+                self.assertEqual((row["billing"], row["cost_usd"], row["cost_kind"]), ("unknown", None, None))
+
+    def test_a_pool_that_holds_only_an_env_source_and_no_env_key_is_unknown(self):
+        self.pool(("env:ANTHROPIC_API_KEY", "api_key"), ("env:ANTHROPIC_TOKEN", "oauth"))
+        self.add()
+        self.assertEqual(self.route(self.ok())["billing"], "unknown")
+
+    def test_a_real_non_env_pool_entry_still_decides_and_an_env_row_beside_it_does_not_count(self):
+        self.pool(("env:ANTHROPIC_API_KEY", "api_key"), ("manual:login", "oauth"))
+        self.add()
+        self.assertEqual(self.route(self.ok())["billing"], "subscription")
+
+    def test_a_known_prefix_wins_over_a_pool_and_the_token_variable_decides_first(self):
+        self.pool(("manual:login", "oauth"))
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        self.add()
+        self.assertEqual(self.route(self.ok())["billing"], "api")
+        self.usage.reset()
+        self.clock.advance(61)
+        os.environ["ANTHROPIC_TOKEN"] = "cc-first-variable-wins"  # set, no known prefix: unknown, the key behind it is not consulted
+        self.assertEqual(self.route(self.ok())["billing"], "unknown")
+
     def test_an_actual_row_is_its_actual_cost(self):
         os.environ["ANTHROPIC_API_KEY"] = API_KEY
         self.add(status="actual", estimated=2.83, actual=1.25)
@@ -472,13 +513,65 @@ class TopChatsTest(UsageCase):
         self.assertEqual(self.get().status_code, 200)
 
 
+class LegacySessionsTest(UsageCase):
+    """F4: a session with no ``session_model_usage`` row (task '') is counted from its own columns, so the totals equal stock's analytics for any days."""
+
+    STOCK_DAILY = ("SELECT date(started_at, 'unixepoch', 'localtime'), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) FROM sessions "
+                   "WHERE started_at > ? GROUP BY 1 ORDER BY 1")
+
+    def stock(self, days):
+        with closing(sqlite3.connect(f"file:{self.db}?mode=ro", uri=True)) as conn:
+            return conn.execute(self.STOCK_DAILY, (NOW - days * DAY,)).fetchall()
+
+    def test_days_90_with_sessions_older_than_the_usage_table_equals_stocks_sql_per_day(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        self.add("new1", age_days=3, t_in=100, t_out=10)
+        self.add("new2", age_days=20, t_in=200, t_out=20)
+        self.add("old1", age_days=60, usage=None, t_in=5000, t_out=500, model="legacy-a")
+        self.add("old2", age_days=60, usage=None, t_in=70, t_out=7, model="legacy-a")
+        self.add("old3", age_days=80, usage=None, t_in=900, t_out=90, model="legacy-b", provider="openai-codex", status="included")
+        self.add("aux-only", age_days=10, usage=None, t_in=40, t_out=4, task_rows=(("compression", 1234),), model="legacy-c")  # only an aux row: still legacy
+        for days in (30, 90):
+            with self.subTest(days=days):
+                self.usage.reset()
+                self.clock.advance(61)
+                body = self.ok(days=days)
+                plugin = {d["day"]: d["subscription_tokens"] + d["api_tokens"] + d["unknown_tokens"] for d in body["by_day"]}
+                stock = {day: t_in + t_out for day, t_in, t_out in self.stock(days) if t_in + t_out}
+                self.assertEqual(plugin, stock)
+                self.assertEqual(sum(r["tokens"]["input"] + r["tokens"]["output"] for r in body["by_route"]), sum(stock.values()))
+        body = self.ok(days=90)
+        self.assertEqual(self.route(body, "legacy-a")["tokens"]["input"], 5070)
+        self.assertEqual((self.route(body, "legacy-a")["billing"], self.route(body, "legacy-a")["cost_usd"], self.route(body, "legacy-a")["sessions"]), ("api", 5.66, 2))
+        self.assertEqual((self.route(body, "legacy-b")["billing"], self.route(body, "legacy-b")["cost_usd"]), ("subscription", None))
+        self.assertEqual(self.route(body, "legacy-c")["tokens"]["output"], 4)  # its own columns; the aux row's 1234 is not counted
+        self.assertEqual(self.ok(days=30)["by_route"][0]["model"], "claude-opus-4")
+
+    def test_a_session_with_a_usage_row_is_not_counted_twice(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        self.add("both", t_in=100, t_out=10)
+        body = self.ok()
+        self.assertEqual(sum(r["tokens"]["input"] + r["tokens"]["output"] for r in body["by_route"]), 110)
+        self.assertEqual(sum(r["sessions"] for r in body["by_route"]), 1)
+
+    def test_by_route_by_day_and_top_chats_agree_on_the_tokens_with_legacy_sessions(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        self.add("a", usage=None, t_in=70, t_out=7)
+        self.add("b", t_in=30, t_out=3)
+        body = self.ok()
+        total = sum(r["tokens"]["input"] + r["tokens"]["output"] for r in body["by_route"])
+        self.assertEqual(total, 110)
+        self.assertEqual(sum(d["subscription_tokens"] + d["api_tokens"] + d["unknown_tokens"] for d in body["by_day"]), total)
+        self.assertEqual(sum(c["tokens_in"] + c["tokens_out"] for c in body["top_chats"]), total)
+
+
 class SchemaAndStoreTest(UsageCase):
     def test_a_db_missing_cost_status_answers_unsupported_schema_with_http_200(self):
         os.remove(self.db)
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT, "
-                         "title TEXT, archived INTEGER, last_activity_at REAL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, "
-                         "billing_provider TEXT, billing_base_url TEXT, billing_mode TEXT, estimated_cost_usd REAL, actual_cost_usd REAL)")
+                         "title TEXT, archived INTEGER, last_activity_at REAL, model TEXT, api_call_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, "
+                         "cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, billing_provider TEXT, billing_base_url TEXT, billing_mode TEXT, estimated_cost_usd REAL, actual_cost_usd REAL)")
             conn.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT, billing_provider TEXT, billing_base_url TEXT, billing_mode TEXT, "
                          "task TEXT, api_call_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, "
                          "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT)")
@@ -522,7 +615,8 @@ class SchemaAndStoreTest(UsageCase):
         self.assertEqual([r["model"] for r in self.ok()["by_route"]], ["mine"])
         os.environ["HERMES_HOME"] = other
         self.usage.reset()
-        self.assertEqual(self.ok()["by_route"], [])  # the other home's own store: no usage rows there
+        other_routes = self.ok()["by_route"]  # the other home's own store: its one session has no usage row, so it is counted from its own columns
+        self.assertEqual([(r["model"], r["tokens"]["input"], r["tokens"]["output"]) for r in other_routes], [("", 5, 5)])
         self.assertEqual([c["id"] for c in self.ok(days=2)["top_chats"]], ["x"])
 
 
@@ -601,6 +695,52 @@ class TeamClaudeProbeTest(UsageCase):
         self.net.routes[TC_URL] = httpx.Response(200, json=TC_GOOD)
         self.clock.advance(240)
         self.assertEqual(self.route(self.ok(days=7))["billing"], "subscription")
+        self.assertEqual(len(self.net.calls(TC_URL)), 2)
+
+    def failing_teamclaude(self):
+        self.net.routes[TC_URL] = httpx.Response(503)
+        self.net.routes[TC_STATUS_URL] = httpx.Response(503)
+        self.model_cfg = {"model": {"provider": "anthropic", "base_url": "http://127.0.0.1:3456"}}
+
+    def test_quota_then_usage_inside_300_seconds_is_one_teamclaude_request_in_total(self):
+        """F3: one floor per origin across /quota and /usage, failure included."""
+        self.failing_teamclaude()
+        self.assertEqual(self.http.get(f"{BASE}/quota").status_code, 200)
+        self.assertEqual(len(self.net.calls(TC_URL)), 1)
+        self.clock.advance(10)
+        self.add(base_url="http://127.0.0.1:3456")
+        self.assertEqual(self.route(self.ok())["billing"], "unknown")
+        self.assertEqual(len(self.net.calls(TC_URL)), 1, "usage asked TeamClaude inside quota's 300 s floor")
+        self.assertEqual(len(self.net.calls(TC_STATUS_URL)), 1)
+
+    def test_usage_then_quota_inside_300_seconds_is_one_teamclaude_request_in_total(self):
+        self.failing_teamclaude()
+        self.add(base_url="http://127.0.0.1:3456")
+        self.assertEqual(self.route(self.ok())["billing"], "unknown")
+        self.assertEqual(len(self.net.calls(TC_URL)), 1)
+        self.clock.advance(10)
+        response = self.http.get(f"{BASE}/quota")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.net.calls(TC_URL)), 1, "quota asked TeamClaude inside usage's 300 s floor")
+        self.assertEqual(self.net.calls(TC_STATUS_URL), [])
+        row = next(r for r in response.json()["providers"] if r["id"] == "anthropic")
+        self.assertEqual(row["state"], "unknown")  # a failed read with fixed text: /quota keeps the last good numbers (stale) when it has them
+        self.assertNotIn("127.0.0.1", response.text)
+
+    def test_a_good_usage_probe_inside_the_floor_still_answers_subscription_for_the_next_build(self):
+        self.teamclaude_up()
+        self.add(base_url="http://127.0.0.1:3456")
+        self.assertEqual(self.route(self.ok(days=7))["billing"], "subscription")
+        self.clock.advance(70)  # the 60 s answer cache is over, the floor is not
+        self.assertEqual(self.route(self.ok(days=7))["billing"], "subscription")
+        self.assertEqual(len(self.net.calls(TC_URL)), 1)
+
+    def test_after_the_floor_both_routes_may_ask_again_once_each(self):
+        self.failing_teamclaude()
+        self.http.get(f"{BASE}/quota")
+        self.clock.advance(301)
+        self.add(base_url="http://127.0.0.1:3456")
+        self.ok()
         self.assertEqual(len(self.net.calls(TC_URL)), 2)
 
     def test_the_probe_is_made_once_per_build_however_many_rows_use_the_origin(self):
@@ -769,14 +909,58 @@ class ReadOnlyTest(UsageCase):
         statements = [item for item in seen if isinstance(item, str)]
         self.assertEqual(statements[0], "PRAGMA query_only=1")
 
-    def test_a_cold_store_is_unchanged_in_bytes_and_mtime_and_gets_no_side_file(self):
+    def test_a_cold_store_is_unchanged_in_bytes_and_mtime(self):
+        """The db file's bytes and mtime; a ``-shm`` / ``-wal`` side file may appear (SQLite's own read-lock index of any WAL reader)."""
         os.environ["ANTHROPIC_API_KEY"] = API_KEY
         self.add()
         before = snapshot_files(self.home)
         self.assertEqual(sorted(before), ["state.db"], "the fixture should be a cold store: just state.db")
         self.ok()
         self.ok(days=7)
-        self.assertEqual(snapshot_files(self.home), before)
+        after = snapshot_files(self.home)
+        self.assertEqual(after["state.db"], before["state.db"])
+        self.assertLessEqual(set(after), {"state.db", "state.db-shm", "state.db-wal"})
+        if "state.db-wal" in after:
+            self.assertEqual(os.path.getsize(self.db + "-wal"), 0)
+
+    def test_the_uri_never_says_immutable(self):
+        """F2: ``immutable=1`` tells SQLite the file cannot change; a writer that checkpoints mid-read then gives a torn answer."""
+        self.add()
+        seen = []
+        real = sqlite3.connect
+        with mock.patch.object(self.usage.sqlite3, "connect", lambda target, *a, **k: seen.append(target) or real(target, *a, **k)):
+            self.ok()
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("immutable", seen[0])
+        self.assertIn("mode=ro", seen[0])
+
+    def test_a_writer_that_rewrites_and_checkpoints_mid_read_does_not_tear_the_answer(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        for i in range(30):
+            self.add(f"old{i}", model="old-model", t_in=10, t_out=1)
+        real = self.usage._by_route_and_day
+        done = []
+
+        def rewrite_midway(conn, cutoff, judge):
+            first = conn.execute("SELECT COUNT(*) FROM session_model_usage").fetchone()[0]  # the read snapshot is now pinned
+            writer = sqlite3.connect(self.db, timeout=1)
+            writer.execute("DELETE FROM session_model_usage")
+            writer.execute("UPDATE sessions SET model = 'new-model'")
+            writer.execute("INSERT INTO session_model_usage (session_id, model, billing_provider, task, input_tokens, output_tokens, cost_status) "
+                           "SELECT id, 'new-model', 'anthropic', '', 999, 9, 'estimated' FROM sessions")
+            writer.commit()
+            try:
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                writer.close()
+            done.append(first)
+            return real(conn, cutoff, judge)
+
+        with mock.patch.object(self.usage, "_by_route_and_day", rewrite_midway):
+            body = self.ok()
+        self.assertEqual(done, [30])
+        self.assertEqual({r["model"] for r in body["by_route"]}, {"old-model"}, "one consistent snapshot: old rows only, never a mix")
+        self.assertEqual(sum(r["tokens"]["input"] for r in body["by_route"]), 300)
 
     def test_a_store_with_a_live_writer_keeps_its_db_and_wal_bytes_and_mtime_and_the_wal_rows_are_read(self):
         os.environ["ANTHROPIC_API_KEY"] = API_KEY

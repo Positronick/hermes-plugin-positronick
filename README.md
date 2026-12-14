@@ -492,7 +492,7 @@ unchanged, and so is the `-wal` of a live writer; SQLite may create or update th
 
 ### What it relies on in stock Hermes (v0.23.6 and v1.0.3)
 Columns of `sessions` (`persistence/sqlite/_schema_ddl.py` :139 in v0.23.6, :189 in v1.0.3): `id, source, parent_session_id, started_at, ended_at, end_reason, title, archived, last_activity_at,
-input_tokens, output_tokens, cache_read_tokens, billing_provider, billing_base_url, billing_mode, estimated_cost_usd, actual_cost_usd, cost_status`; of `session_model_usage` (:243 and :294):
+model, api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, billing_provider, billing_base_url, billing_mode, estimated_cost_usd, actual_cost_usd, cost_status`; of `session_model_usage` (:243 and :294):
 `session_id, model, billing_provider, billing_base_url, billing_mode, task, api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
 estimated_cost_usd, actual_cost_usd, cost_status`. Stock's own query for `/api/analytics/usage` (`hermes_cli/web_routers/analytics.py` :80-113 and :115, both versions) is
 `persistence/sqlite/conversation/usage_analytics.py` `daily_usage` / `session_usage_totals` (`FROM sessions WHERE started_at > ?`), which the by-day tokens and the route totals match.
