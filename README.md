@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.6)
+# hermes-plugin-positronick (v0.7)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -19,10 +19,11 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.6** merges the three lines above onto v0.4 and adds **app chats and plan mode**: the app marks its own chats (a render hint
   for them) and switches plan mode per chat, which blocks every tool outside a read-only allowlist. Two REST routes, one bot tool
   (`propose_plan`) and three hooks. See "App chats and the render hint" and "Plan mode" (with its Limits).
+- **v0.7** adds **quota**: `GET /quota`, the subscription numbers of Claude, SuperGrok and ChatGPT / Codex in one answer. See "Quota (v0.7)".
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `dashboard/…`).
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `dashboard/…`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
   settings, the step settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
@@ -32,7 +33,7 @@ Positronick Agent's companion plugin for Hermes.
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
   `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/steps-settings`, `/steps-settings/global`, `/steps-settings/effective`, `/steps-settings/bot/{name}`, `/steps`, `/steps/uncertain`, `/memory-review/sweep`, `/memory-review/log`,
-  `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`.
+  `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`, `/quota`.
 - Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
   section, plus the render-hint section (below). Hooks: `post_tool_call` (observer: the delivery watcher), `post_compaction` (observer), `pre_llm_call` and
   `pre_tool_call` (plan mode, below), a second `pre_llm_call` (the board digest, below) and a third (the step journal's earlier-run note, below); no slash commands, CLI commands or dashboard tab.
@@ -340,6 +341,64 @@ judge APPLY changes memory. (v0.5 first shipped this as rule R3 `adds-only`; the
   `memory_review` in `features` and every `/memory-review` route answers `{"enabled": false, "reason": "hermes internals changed"}`
   and writes nothing; the log line names the missing names. There is no version pin, and a change in what a name *does* cannot be detected: run `tests/` after each Hermes update.
 
+## Quota (v0.7)
+`GET /api/plugins/positronick/quota[?profile=<name>][&refresh=1]` answers, for the profile the route runs in, the subscription numbers of three
+providers, always all three in this order: `anthropic` (Claude), `xai-oauth` (SuperGrok), `openai-codex` (ChatGPT / Codex). Wire shape (spec t_8e347a6f D4):
+
+    {"profile", "fetched_at", "providers": [{"id", "label", "connected", "source", "account_key", "plan",
+      "windows": [{"id", "label", "used_percent" 0..100, "resets_at" ISO-8601 Z or null, "scope" "account"|"model"}],
+      "as_of", "state": "ok"|"stale"|"unknown"|"not_connected", "reason", "login": {"state": "unknown", ...}}]}
+
+Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and for Codex `session` / `week`. `login.state` is always `unknown` in v0.7.0
+(login health is the next card). The answer carries no token, no upstream body, no header and no URL; the app needs no secret. `/health` lists `quota`
+(`api` 6). An explicit `profile` that is not the one this route runs in answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read
+(Hermes logins are per profile; same rule as `/memory-review`).
+
+### The three sources
+- **Claude.** If this profile's `model.provider` is `anthropic` and its `model.base_url` is the literal `127.0.0.1` (never `localhost`, `::1`, another
+  host, a URL with a password), the plugin asks `GET <that origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect, 256 KB cap) and reads
+  `aggregate.fiveHour` / `weeklyShared` / `weeklySonnet` / `weeklyFable` (`utilization` 0..1 becomes a percent, `nextResetAt` milliseconds become a time;
+  a `null` bucket is skipped, so TeamClaude 1.1.32, which reports `fiveHour: null`, gives only `week`). Source `teamclaude`, `account_key`
+  `teamclaude@127.0.0.1:3456`. It never calls any other path of a proxy (never `/v1/...`). If that gives nothing usable it falls back to Hermes's own
+  `agent.account_usage.fetch_account_usage("anthropic")` (source `hermes`; the same call Hermes makes for `/usage`). An API key has no plan limits:
+  `unknown`, reason "API key, no plan limits".
+- **ChatGPT / Codex.** `fetch_account_usage("openai-codex")`, source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
+  token). Windows `session` (5 h) and `week`. A profile with no Codex login answers `not_connected`.
+- **SuperGrok.** Stock Hermes has no xAI usage fetcher, so the plugin makes the call itself: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
+  (fixed URL, GET, 8 s, 64 KB cap, no redirect, no env proxy), bearer from `hermes_cli.auth_xai.resolve_xai_http_credentials()` and only when that
+  answers `provider == "xai-oauth"` (an `XAI_API_KEY` alone is the pay-per-token API: `not_connected`). The one window is `week`:
+  `config.creditUsagePercent` and `config.currentPeriod.end` (else `config.billingPeriodEnd`); a missing percent next to a `currentPeriod` reads as 0 %
+  (xAI leaves it out at zero); any other shape is `unknown`. Source `grok-billing`.
+
+### The identity decision (D2), and its limit
+This is a decision against the letter of this plugin's "no client impersonation" line, and it needs Nick's yes before an install on a real Hermes.
+The billing endpoint is undocumented and answers Grok Build's own client. The plugin sends the headers Hermes sends to that same host, taken from
+`hermes_cli.auth_xai.xai_grok_proxy_headers_for("https://cli-chat-proxy.grok.com/v1")` when this Hermes has it (v1.0.3 and later). **On Hermes 0.23.6 and
+1.0.0 that function does not exist and they send chats to `api.x.ai`, not to this host**, so there the plugin is the first caller of the host and sends
+two headers Hermes itself does not: `x-grok-client-mode: cli` and `x-grok-client-version: 1.0.4` (what pi-supergrok-usage sends). Not verified against
+the live endpoint with a real login: no test and no rehearsal here reaches the network.
+
+### The cache
+Per profile and provider. A good read is served for 5 minutes. After a read that failed (or answered "not connected") the next one is allowed after 60 s.
+No upstream is read less than 60 s after the last read of that provider, even with `refresh=1` (so a client cannot make the plugin hammer an
+undocumented endpoint). A read that fails after a good one answers `state: "stale"` with the old numbers, the old `as_of` and a fixed `reason`, for up to
+6 hours; after that it is `unknown` with no windows. A login that is gone (`not_connected`, API key) drops the old numbers at once. The three providers are
+read at the same time. The cache is in this process's memory only and is lost on a restart.
+
+Every failure is fixed text: `HTTP <status> <standard reason phrase>`, `answer too large`, `answer is not JSON`, `unexpected answer shape`, or the
+exception's class name, after `"<Provider> usage not readable: "`. An upstream body, a header, a URL, an exception message and a token are never in
+the answer or the log. The HTTP status of the last failed read of each provider is kept in memory (`quota.last_failure(profile, id)`: `{status, detail,
+at}`; `status` is null for a transport error; a good read clears it) for the login-health card to read.
+
+### The ToS line
+Claude's `/api/oauth/usage` (through Hermes), Codex's `wham/usage` (through Hermes) and SuperGrok's billing are undocumented consumer-plan endpoints
+with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: medium (Claude, Codex already called by Hermes on `/usage`), medium-high
+(SuperGrok: above). Read only; the three providers' answers can change without notice, and then the row is `unknown`, never a wrong number.
+
+### What it relies on in stock Hermes (v0.23.6)
+`agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
+`hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
+
 ## Bot delivery receipts (v0.5)
 `delivery_watch.py` follows a `message_agent` send. A `post_tool_call` hook acts only on a `message_agent` result whose top-level
 `status` is `queued` and whose `delivery_id` is 32-64 lowercase hex characters (a fan-out ack has none and is ignored). The hook
@@ -353,7 +412,7 @@ tool_call_id}`. `status` is `queued|claimed|settled|failed|cancelled|ambiguous`;
   `{delivery_id, status, from, to, updated_at}` to the bot that sent the delivery (the receipt's `author.id` is exactly `bot:<name>`).
   A bad id, an unknown id, another bot's delivery, a bad `bot` and an unreadable receipt all answer `200 {delivery_id, status: null}`,
   so they cannot be told apart. It is read-only and has no auth code of its own: it sits behind the dashboard's normal auth like
-  every plugin route. `GET /health` shows `version` 0.6.0, `api` 5 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
+  every plugin route. `GET /health` shows `version` 0.7.0, `api` 6 and `features` = `catalog, ticket_meta, pins, proxy, memory_review, bot_delivery, app_chats, plan_mode, quota` (`memory_review` is absent when Hermes's internals changed; the app finds `app_chats` and `plan_mode` by a 404 today, they are listed so the answer is complete).
 - Never sent, by the event or the endpoint: `message`, `reply`, the target's `session_id`, `principal_id`, `profile_home`.
 - Caps: 32 watches (the 33rd drops the oldest), 30 s to find a receipt, 30 min per delivery, 60 s idle exit.
 - Needs Hermes `>=0.23`: the event uses only `broadcast_plugin_event` (in v0.23.0). v0.23.1 has no session-scoped event, so the event goes to every client of the process.
