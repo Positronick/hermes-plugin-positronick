@@ -74,9 +74,15 @@ def _default_client_factory() -> httpx.Client:
 
 def _default_usage_fetcher(provider: str, on_error: Callable[[BaseException], None]) -> Any:
     """Stock ``agent.account_usage.fetch_account_usage`` (v0.23.6 :686-730): a snapshot, or None (no login, or it failed: ``on_error`` got it)."""
+    import inspect
+
     from agent.account_usage import fetch_account_usage
 
-    return fetch_account_usage(provider, on_error=on_error)
+    try:  # ``on_error`` arrived after v0.23.0 (the dev fork has none): without it a failed fetch cannot be told from "no login"
+        takes_on_error = "on_error" in inspect.signature(fetch_account_usage).parameters
+    except (TypeError, ValueError):
+        takes_on_error = False
+    return fetch_account_usage(provider, on_error=on_error) if takes_on_error else fetch_account_usage(provider)
 
 
 def _default_xai_credentials() -> Any:

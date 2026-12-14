@@ -396,7 +396,7 @@ with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: mediu
 (SuperGrok: above). Read only; the three providers' answers can change without notice, and then the row is `unknown`, never a wrong number.
 
 ### What it relies on in stock Hermes (v0.23.6)
-`agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
+`agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`; the `on_error` argument is newer than v0.23.0, and without it a failed fetch reads as `not_connected`, not `unknown`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
 `hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
 
 ## Bot delivery receipts (v0.5)

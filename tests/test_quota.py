@@ -272,6 +272,48 @@ class ClaudeTest(QuotaCase):
         self.assertEqual([(w["id"], w["used_percent"]) for w in row["windows"]], [("five_hour", 100.0), ("week", 0.0)])
 
 
+class DefaultFetcherTest(unittest.TestCase):
+    """The real ``_default_usage_fetcher`` against a fake ``agent.account_usage`` (no stock import, no network): the dev fork (v0.23.0)
+    has no ``on_error`` argument and the rehearsal on it answered a TypeError row before this."""
+
+    def setUp(self):
+        self.quota = load_api().quota
+        self.saved = {name: sys.modules.get(name) for name in ("agent", "agent.account_usage")}
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        for name, module in self.saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    def install(self, fetch):
+        import types
+
+        package = types.ModuleType("agent")
+        package.__path__ = []
+        module = types.ModuleType("agent.account_usage")
+        module.fetch_account_usage = fetch
+        sys.modules["agent"], sys.modules["agent.account_usage"] = package, module
+
+    def test_a_fetcher_without_on_error_is_called_without_it(self):
+        calls = []
+        self.install(lambda provider, *, base_url=None, api_key=None, read_only=False, identity_id=None: calls.append(provider) or "snap")
+        self.assertEqual(self.quota._default_usage_fetcher("openai-codex", lambda exc: None), "snap")
+        self.assertEqual(calls, ["openai-codex"])
+
+    def test_a_fetcher_with_on_error_gets_it(self):
+        seen = []
+
+        def fetch(provider, *, on_error=None):
+            on_error(RuntimeError("x"))
+            return None
+        self.install(fetch)
+        self.assertIsNone(self.quota._default_usage_fetcher("anthropic", seen.append))
+        self.assertEqual(len(seen), 1)
+
+
 class CodexTest(QuotaCase):
     def test_session_and_weekly_windows(self):
         self.usage["openai-codex"] = snapshot("openai-codex", [window("Session", 88.0), window("Weekly", 42.0)], plan="Plus", identity="codex:acct:sub")
