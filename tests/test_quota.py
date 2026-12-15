@@ -106,6 +106,10 @@ def json_response(payload, status=200):
     return httpx.Response(status, json=payload)
 
 
+_MISSING = object()
+CLAUDE_OWNED_TOKEN = "sk-ant-oat-FIXTURE-OWNED"
+
+
 class QuotaCase(unittest.TestCase):
     def setUp(self):
         self._env = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
@@ -124,6 +128,10 @@ class QuotaCase(unittest.TestCase):
         self.creds = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}
         self.model_cfg = {}
         self.present = {}  # provider -> {name: bool}: the stub of the local credential presence check (a fingerprint of booleans)
+        self.xai_own = {"pool": True, "state": True, "token": True}  # what THIS home's own auth.json holds for xai-oauth (0.8.1, M2): the default is "has its own login"
+        self.claude_owned = {"pool": True}  # the HERMES-OWNED Claude credentials (0.8.1, M3): the default is "has one", so the stock fetcher is called
+        self.claude_token = CLAUDE_OWNED_TOKEN  # the owned token handed to stock explicitly (None: nothing owned, no fetcher call)
+        self.fetch_keys = []  # the api_key of every ANTHROPIC fetcher call, in order (None: no explicit key)
         self.presence_calls = []
         self.warn = {}  # provider -> number | Exception | None (the stub of the stock policy lookup)
         self.patches = {
@@ -135,11 +143,14 @@ class QuotaCase(unittest.TestCase):
             "_read_config": lambda: self.model_cfg,
             "_warn_percent": self._warn_percent,
             "_presence": self._presence,
+            "_xai_own": lambda: dict(self.xai_own),
+            "_claude_owned": lambda: dict(self.claude_owned),
+            "_claude_token": lambda: self.claude_token,
         }
         for name, value in self.patches.items():
-            old = getattr(self.quota, name)
+            old = getattr(self.quota, name, _MISSING)  # a seam that an older quota.py lacks (the 0.8.1 tests run red on it, not as an import error)
             setattr(self.quota, name, value)
-            self.addCleanup(setattr, self.quota, name, old)
+            self.addCleanup(setattr if old is not _MISSING else delattr, *((self.quota, name, old) if old is not _MISSING else (self.quota, name)))
         app = FastAPI()
         app.include_router(self.api.router, prefix=BASE)
         self.http = TestClient(app)
@@ -152,8 +163,10 @@ class QuotaCase(unittest.TestCase):
                 os.environ[key] = value
 
     # stubs -------------------------------------------------------------------------------------------------------------
-    def _fetch(self, provider, on_error):
+    def _fetch(self, provider, on_error, api_key=None):
         self.usage_calls.append(provider)
+        if provider == "anthropic":
+            self.fetch_keys.append(api_key)
         answer = self.usage.get(provider)
         if isinstance(answer, Exception):
             on_error(answer)
@@ -297,7 +310,7 @@ class ClaudeTest(QuotaCase):
     def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # QA probe A: stock counts a ``cc-`` key as OAuth and sends it to Anthropic
         self.tc(TC_GOOD)
         sent = []
-        self.quota._usage_fetcher = lambda provider, on_error: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
+        self.quota._usage_fetcher = lambda provider, on_error, api_key=None: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
         old = os.environ.get("ANTHROPIC_API_KEY")
         os.environ["ANTHROPIC_API_KEY"] = "cc-" + TOKEN
         self.addCleanup(lambda: os.environ.pop("ANTHROPIC_API_KEY", None) if old is None else os.environ.__setitem__("ANTHROPIC_API_KEY", old))
@@ -608,7 +621,7 @@ class DefaultWarnPercentTest(unittest.TestCase):
         self.addCleanup(lambda: [setattr(api.quota, k, v) for k, v in saved.items()])
         api.quota.reset()
         self.addCleanup(api.quota.reset)
-        api.quota._usage_fetcher = lambda provider, on_error: None
+        api.quota._usage_fetcher = lambda provider, on_error, api_key=None: None
         api.quota._xai_credentials = lambda: {}
         api.quota._read_config = lambda: {}
         old = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
@@ -813,11 +826,14 @@ class CacheTest(QuotaCase):
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
         self.assertEqual(self.grok_calls(), 2)
 
-    def test_a_not_connected_row_is_checked_again_on_the_next_poll_and_a_connected_one_obeys_the_floor(self):  # Q2 (QA's Q1 note): no upstream call was made
+    def test_a_not_connected_row_obeys_the_floor_and_is_read_again_early_only_when_a_login_appears_and_a_connected_one_obeys_the_floor(self):  # M1: no bypass
         self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
         self.clock.advance(100)
         self.login_xai()
+        self.get(refresh=1)
+        self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (1, 0), "a login that the presence check cannot see changes nothing inside the floor")
+        self.present["xai-oauth"] = {"pool": True}  # absent -> present: the fingerprint flipped
         self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "ok")
         self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (2, 1))
         self.clock.advance(150)  # 150 s after the connected read: the floor holds again
@@ -953,15 +969,15 @@ class RouteTest(QuotaCase):
     def test_the_route_is_get_only(self):
         self.assertEqual(self.http.post(f"{BASE}/quota").status_code, 405)
 
-    def test_health_says_api_7_plugin_0_8_0_and_lists_quota(self):
+    def test_health_says_api_7_plugin_0_8_1_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.8.0", 7))
+        self.assertEqual((body["version"], body["api"]), ("0.8.1", 7))
         self.assertIn("quota", body["features"])
         self.assertEqual(body["features"][-2:], ["quota", "usage"])  # U1 appends usage after quota
 
-    def test_plugin_yaml_and_manifest_say_0_8_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.0")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.0$")
+    def test_plugin_yaml_and_manifest_say_0_8_1(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.1")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.1$")
 
 
 if __name__ == "__main__":
