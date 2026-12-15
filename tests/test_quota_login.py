@@ -418,22 +418,28 @@ class DefaultPresenceTest(unittest.TestCase):
             self.addCleanup(setattr, self.quota, name, old)
 
     def test_nothing_present(self):
-        self.assertEqual(self.quota._default_presence("anthropic"), {"pool": False, "env": False, "claude_file": False})
+        self.assertEqual(self.quota._default_presence("anthropic"), {"pool": False, "env": False})  # 0.8.1 (M3): no Claude Code file entry
         self.assertEqual(self.quota._default_presence("openai-codex"), {"pool": False, "token": False})
-        self.assertEqual(self.quota._default_presence("xai-oauth"), {})
+        self.assertEqual(self.quota._default_presence("xai-oauth"), {"pool": False, "token": False})  # 0.8.1 (M1): this home's own auth.json
 
-    def test_env_dotenv_and_claude_file_count_and_only_as_booleans(self):
-        os.environ["ANTHROPIC_API_KEY"] = TOKEN
+    def test_owned_env_and_dotenv_keys_count_by_prefix_and_claude_codes_file_does_not_and_only_booleans(self):  # 0.8.1 (M3)
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-api03-" + TOKEN
         self.assertTrue(self.quota._default_presence("anthropic")["env"])
+        os.environ["ANTHROPIC_API_KEY"] = TOKEN  # no known prefix: not a Hermes-owned Claude key
+        self.assertFalse(self.quota._default_presence("anthropic")["env"])
         del os.environ["ANTHROPIC_API_KEY"]
         with open(os.path.join(self.tmp, ".env"), "w") as handle:
-            handle.write("ANTHROPIC_TOKEN=\"\"\nOTHER=1\nexport CLAUDE_CODE_OAUTH_TOKEN=abc\n")
+            handle.write("ANTHROPIC_TOKEN=\"\"\nOTHER=1\nexport CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-abc\n")
         self.assertTrue(self.quota._default_presence("anthropic")["env"])
         os.makedirs(os.path.join(self.tmp, "claude"))
         with open(os.path.join(self.tmp, "claude", ".credentials.json"), "w") as handle:
             handle.write("{ not json, never parsed " + TOKEN)
         found = self.quota._default_presence("anthropic")
-        self.assertTrue(found["claude_file"])
+        self.assertNotIn("claude_file", found)
+        self.assertFalse(found["env"], "an oat key next to Claude Code's file: stock prefers the file and would refresh it")
+        os.unlink(os.path.join(self.tmp, "claude", ".credentials.json"))
+        found = self.quota._default_presence("anthropic")
+        self.assertTrue(found["env"])
         self.assertTrue(all(isinstance(v, bool) for v in found.values()))
 
     def test_an_empty_dotenv_value_is_not_a_credential(self):

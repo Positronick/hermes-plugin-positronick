@@ -106,6 +106,9 @@ def json_response(payload, status=200):
     return httpx.Response(status, json=payload)
 
 
+_MISSING = object()
+
+
 class QuotaCase(unittest.TestCase):
     def setUp(self):
         self._env = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
@@ -141,9 +144,9 @@ class QuotaCase(unittest.TestCase):
             "_claude_owned": lambda: dict(self.claude_owned),
         }
         for name, value in self.patches.items():
-            old = getattr(self.quota, name)
+            old = getattr(self.quota, name, _MISSING)  # a seam that an older quota.py lacks (the 0.8.1 tests run red on it, not as an import error)
             setattr(self.quota, name, value)
-            self.addCleanup(setattr, self.quota, name, old)
+            self.addCleanup(setattr if old is not _MISSING else delattr, *((self.quota, name, old) if old is not _MISSING else (self.quota, name)))
         app = FastAPI()
         app.include_router(self.api.router, prefix=BASE)
         self.http = TestClient(app)
@@ -968,7 +971,7 @@ class RouteTest(QuotaCase):
 
     def test_plugin_yaml_and_manifest_say_0_8_1(self):
         self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.1")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.0$")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.1$")
 
 
 if __name__ == "__main__":

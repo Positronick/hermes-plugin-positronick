@@ -14,6 +14,7 @@ _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import json
 import os
+import pathlib
 import shutil
 import tempfile
 import unittest
@@ -45,8 +46,9 @@ class HomesCase(QuotaCase):
         keys = ("HERMES_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
         saved = {k: os.environ.get(k) for k in keys}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in saved.items()])
-        for k in keys:
+        for k in keys[2:]:
             os.environ.pop(k, None)
+        os.environ["HERMES_HOME"] = self.root  # never unset: a later mkdtemp with no HERMES_HOME would be judged against the live home by the guard
         os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.root, "claude")  # never the real ~/.claude
         # the real checks (QuotaCase's own cleanup puts the originals back)
         self.quota._xai_own, self.quota._claude_owned, self.quota._presence = (self.quota._default_xai_own, self.quota._default_claude_owned,
@@ -183,10 +185,10 @@ class XaiOwnHomeTest(HomesCase):
     def test_the_own_read_leaves_auth_json_untouched_and_keeps_no_token(self):
         path = os.path.join(self.profile, "auth.json")
         write_auth(self.profile, {"version": 1, "credential_pool": {"xai-oauth": [xai_row()]}})
-        before = open(path, "rb").read()
+        before = pathlib.Path(path).read_bytes()
         self.use(self.profile)
         found = self.quota._default_xai_own()
-        self.assertEqual(open(path, "rb").read(), before)
+        self.assertEqual(pathlib.Path(path).read_bytes(), before)
         self.assertTrue(all(isinstance(v, bool) for v in found.values()))
         self.assertNotIn(TOKEN, json.dumps(found))
 
