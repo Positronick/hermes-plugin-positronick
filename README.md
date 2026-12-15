@@ -23,7 +23,7 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.8** adds **usage**: `GET /usage`, the subscription / API cost split per route and per day, and the top chats, read from the profile's own
   `state.db`. See "Usage (v0.8)".
 - **v0.8.1** (safety review t_75f04fc8, M1-M3; `quota.py` only, api stays 7): SuperGrok `not_connected` obeys the 300 s floor; a profile reads xAI only from its
-  own `auth.json`; Claude's stock path runs only with a Hermes-owned login. See "The three sources" and "Login health".
+  own `auth.json`; Claude's numbers come only from a Hermes-owned token passed to stock explicitly. See "The three sources" and "Login health".
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
@@ -373,11 +373,14 @@ otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when 
   reads a live "Current week"); an API key there has no plan limits: `unknown`, reason "API key, no plan limits", and TeamClaude is not asked (there is
   no loopback to ask). A failed read (either source), or a config that cannot be read (the route cannot be told, so neither source is called), answers
   `Claude usage not readable: <status phrase | class name | config unreadable>` and the last good numbers stay as `stale` for up to 6 h.
-  **0.8.1 (M3): on a route that is not TeamClaude, the plugin calls stock's `fetch_account_usage("anthropic")` only when a Hermes-owned Claude credential exists:**
-  an `sk-ant-oat` or `sk-ant-api` key in the environment or the profile's `.env` (by prefix; the value is never kept), or an `anthropic` credential-pool row whose
-  `source` is neither `claude_code` nor `env:*`. With only Claude Code's own `~/.claude/.credentials.json` (or an `sk-ant-oat` token next to that file, which stock
-  prefers) the row is `not_connected` and the fetcher is **not called**: stock's resolver would refresh that login and rewrite the file, and Claude Code would be
-  logged out. The TeamClaude route is unchanged. The presence check that reopens the floor for a login made a minute ago counts the same credentials only.
+  **0.8.1 (M3): Claude's numbers on a direct route come only from a login Hermes itself holds, passed to stock explicitly; Claude Code's own login is never used.**
+  On a route that is not TeamClaude the plugin calls `fetch_account_usage("anthropic", api_key=<token>)` and never without the key, so stock does not resolve a
+  credential: it reads neither `~/.claude/.credentials.json` nor the macOS Keychain, refreshes nothing and rewrites no file. The token, first match:
+  (1) an `sk-ant-oat` value of `ANTHROPIC_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN`, (2) an `sk-ant-api` `ANTHROPIC_API_KEY`, both from the environment or the profile's
+  `.env` (by prefix); (3) an `anthropic` credential-pool row with `auth_type: oauth`, an access token, `last_status` empty or `ok`, and a `source` that is neither
+  `claude_code` nor `env:*`. With none of them the row is `not_connected` and the fetcher is **not called**. The token lives in a local variable for that one call:
+  never in the cache, the presence fingerprint, the answer or a log. The TeamClaude route is unchanged. The presence check that reopens the floor for a login made
+  a minute ago counts the same credentials only.
 - **ChatGPT / Codex.** `fetch_account_usage("openai-codex")`, source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
   token). Windows `session` (5 h) and `week`. A profile with no Codex login answers `not_connected`.
 - **SuperGrok.** Stock Hermes has no xAI usage fetcher, so the plugin makes the call itself: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
@@ -387,8 +390,10 @@ otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when 
   (xAI leaves it out at zero); any other shape is `unknown`. Source `grok-billing`.
   **0.8.1 (M2): only a login in this profile's OWN `auth.json`.** Stock's `read_credential_pool` lends a named profile the root's xAI rows, and the resolver above
   runs `load_pool().select()`, which refreshes and saves. So the plugin first reads `<this home>/auth.json` itself (a direct JSON read, not `read_credential_pool`):
-  with no `xai-oauth` provider state and no `xai-oauth` pool row there, the row is `not_connected` and the resolver is **not called**: a bot profile never polls or
-  refreshes the root's grant. The profile that owns the grant (usually the default one) reads as before.
+  with no `xai-oauth` pool row and no stored access or refresh token there, the row is `not_connected` and the resolver is **not called**: a bot profile never polls or
+  refreshes the root's grant. A provider-state block with no token does not count: stock's own quarantine writes `{tokens: {}, last_auth_error}` into a profile that
+  borrowed the root's grant. Login health (`login`) for SuperGrok reads this home's own `auth.json` too, so a bot with no login of its own never shows the root's
+  re-login alert. The profile that owns the grant (usually the default one) reads as before.
   **0.8.1 (M1): a `not_connected` SuperGrok row obeys the 300 s floor** like the others (the resolver can refresh, and a failed refresh answers `not_connected`
   too): it is asked again sooner only when this home's own `auth.json` gained an xAI login since the last read.
 
@@ -437,7 +442,7 @@ never `expiring`, only `relogin` after Hermes or the provider has refused them. 
 key or the profile's `.env`; file reads, never a resolver, never a refresh) and calls the usage fetcher again only when one
 appeared that was not there at the last read (a login made a minute ago shows at once). Stock's resolvers behind a "no login" can refresh (Claude Code's
 token POST, `select()` for Codex and for xAI), so a poll that merely repeats it would break the floor; that holds for SuperGrok too (0.8.1). Claude Code's
-credentials file does not count as a presence (0.8.1: the plugin never calls stock on it), and SuperGrok's presence is this home's own `auth.json` only.
+credentials file does not count as a presence (0.8.1: the plugin never reads it), and SuperGrok's presence is this home's own `auth.json` only.
 An upstream read never comes sooner than 300 s after the last one otherwise.
 
 ### The ToS line
