@@ -107,6 +107,7 @@ def json_response(payload, status=200):
 
 
 _MISSING = object()
+CLAUDE_OWNED_TOKEN = "sk-ant-oat-FIXTURE-OWNED"
 
 
 class QuotaCase(unittest.TestCase):
@@ -129,6 +130,8 @@ class QuotaCase(unittest.TestCase):
         self.present = {}  # provider -> {name: bool}: the stub of the local credential presence check (a fingerprint of booleans)
         self.xai_own = {"pool": True, "state": True, "token": True}  # what THIS home's own auth.json holds for xai-oauth (0.8.1, M2): the default is "has its own login"
         self.claude_owned = {"pool": True}  # the HERMES-OWNED Claude credentials (0.8.1, M3): the default is "has one", so the stock fetcher is called
+        self.claude_token = CLAUDE_OWNED_TOKEN  # the owned token handed to stock explicitly (None: nothing owned, no fetcher call)
+        self.fetch_keys = []  # the api_key of every ANTHROPIC fetcher call, in order (None: no explicit key)
         self.presence_calls = []
         self.warn = {}  # provider -> number | Exception | None (the stub of the stock policy lookup)
         self.patches = {
@@ -142,6 +145,7 @@ class QuotaCase(unittest.TestCase):
             "_presence": self._presence,
             "_xai_own": lambda: dict(self.xai_own),
             "_claude_owned": lambda: dict(self.claude_owned),
+            "_claude_token": lambda: self.claude_token,
         }
         for name, value in self.patches.items():
             old = getattr(self.quota, name, _MISSING)  # a seam that an older quota.py lacks (the 0.8.1 tests run red on it, not as an import error)
@@ -159,8 +163,10 @@ class QuotaCase(unittest.TestCase):
                 os.environ[key] = value
 
     # stubs -------------------------------------------------------------------------------------------------------------
-    def _fetch(self, provider, on_error):
+    def _fetch(self, provider, on_error, api_key=None):
         self.usage_calls.append(provider)
+        if provider == "anthropic":
+            self.fetch_keys.append(api_key)
         answer = self.usage.get(provider)
         if isinstance(answer, Exception):
             on_error(answer)
@@ -304,7 +310,7 @@ class ClaudeTest(QuotaCase):
     def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # QA probe A: stock counts a ``cc-`` key as OAuth and sends it to Anthropic
         self.tc(TC_GOOD)
         sent = []
-        self.quota._usage_fetcher = lambda provider, on_error: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
+        self.quota._usage_fetcher = lambda provider, on_error, api_key=None: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
         old = os.environ.get("ANTHROPIC_API_KEY")
         os.environ["ANTHROPIC_API_KEY"] = "cc-" + TOKEN
         self.addCleanup(lambda: os.environ.pop("ANTHROPIC_API_KEY", None) if old is None else os.environ.__setitem__("ANTHROPIC_API_KEY", old))
@@ -615,7 +621,7 @@ class DefaultWarnPercentTest(unittest.TestCase):
         self.addCleanup(lambda: [setattr(api.quota, k, v) for k, v in saved.items()])
         api.quota.reset()
         self.addCleanup(api.quota.reset)
-        api.quota._usage_fetcher = lambda provider, on_error: None
+        api.quota._usage_fetcher = lambda provider, on_error, api_key=None: None
         api.quota._xai_credentials = lambda: {}
         api.quota._read_config = lambda: {}
         old = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}

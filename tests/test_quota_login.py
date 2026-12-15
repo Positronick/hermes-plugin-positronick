@@ -422,7 +422,7 @@ class DefaultPresenceTest(unittest.TestCase):
         self.assertEqual(self.quota._default_presence("openai-codex"), {"pool": False, "token": False})
         self.assertEqual(self.quota._default_presence("xai-oauth"), {"pool": False, "token": False})  # 0.8.1 (M1): this home's own auth.json
 
-    def test_owned_env_and_dotenv_keys_count_by_prefix_and_claude_codes_file_does_not_and_only_booleans(self):  # 0.8.1 (M3)
+    def test_owned_env_and_dotenv_keys_count_by_prefix_and_claude_codes_file_changes_nothing_and_only_booleans(self):  # 0.8.1 (M3)
         os.environ["ANTHROPIC_API_KEY"] = "sk-ant-api03-" + TOKEN
         self.assertTrue(self.quota._default_presence("anthropic")["env"])
         os.environ["ANTHROPIC_API_KEY"] = TOKEN  # no known prefix: not a Hermes-owned Claude key
@@ -436,7 +436,7 @@ class DefaultPresenceTest(unittest.TestCase):
             handle.write("{ not json, never parsed " + TOKEN)
         found = self.quota._default_presence("anthropic")
         self.assertNotIn("claude_file", found)
-        self.assertFalse(found["env"], "an oat key next to Claude Code's file: stock prefers the file and would refresh it")
+        self.assertTrue(found["env"], "the file is not read and does not change the answer: the key is passed to stock explicitly (F2)")
         os.unlink(os.path.join(self.tmp, "claude", ".credentials.json"))
         found = self.quota._default_presence("anthropic")
         self.assertTrue(found["env"])
