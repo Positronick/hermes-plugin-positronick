@@ -99,7 +99,7 @@ class DeliveriesApiTest(unittest.TestCase):
 
     def test_the_manifest_and_plugin_yaml_say_0_8_1(self):
         self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.1")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.0$")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.1$")
 
     # ---- the owner ------------------------------------------------------------------------------------------------
     def test_the_owner_gets_the_status_from_to_and_the_record_files_mtime(self):

@@ -1046,7 +1046,7 @@ class HealthTest(UsageCase):
         self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.1")
         import re
 
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.0$")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.1$")
         self.assertIsNone(re.search(r"0\.7\.1", (ROOT / "plugin.yaml").read_text().split("\n", 2)[1]))
 
     def test_the_route_is_get_only(self):
