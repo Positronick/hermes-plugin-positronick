@@ -6,10 +6,15 @@ and this file is loaded by path the same way ``ticket_meta.py`` is). Three reade
 * ``read_anthropic`` (Q1b): the route decides the source. A TeamClaude loopback route (``model.provider: anthropic`` on the literal ``127.0.0.1``):
   TeamClaude's ``GET <origin>/teamclaude/quota`` (2 s, no key, no cookie, no redirect) ONLY; Hermes's fetcher is never called there (stock would
   send the proxy's ``cc-`` key to Anthropic, or read Claude Code's own login). Any other route: Hermes's own
-  ``agent.account_usage.fetch_account_usage("anthropic")`` only. A failed read, or a config that cannot be read, is a failed read (``stale`` after a good one).
+  ``agent.account_usage.fetch_account_usage("anthropic")`` only, and only when a HERMES-OWNED Claude credential exists (0.8.1, M3: an env or ``.env``
+  ``sk-ant-oat`` / ``sk-ant-api`` key, or an ``anthropic`` pool row whose source is not ``claude_code`` and not ``env:*``). With only Claude Code's own
+  ``~/.claude/.credentials.json`` the row is ``not_connected`` and the fetcher is never called: stock's resolver would refresh and rewrite that file.
+  A failed read, or a config that cannot be read, is a failed read (``stale`` after a good one).
 * ``read_codex``: ``fetch_account_usage("openai-codex")``.
 * ``read_supergrok``: our own GET of ``https://cli-chat-proxy.grok.com/v1/billing?format=credits`` (fixed URL, 8 s, 64 KB cap, no redirect)
-  with the bearer of ``hermes_cli.auth_xai.resolve_xai_http_credentials()``, only when that is an ``xai-oauth`` login.
+  with the bearer of ``hermes_cli.auth_xai.resolve_xai_http_credentials()``, only when that is an ``xai-oauth`` login. That resolver runs
+  ``load_pool().select()``, which refreshes and saves (0.8.1, M1/M2): it is called only when THIS home's own ``auth.json`` holds an xAI login (a
+  profile never borrows the root's grant), and a ``not_connected`` row obeys the 300 s floor like the others.
 
 Cache (per profile and provider): a good read is fresh for 5 minutes; anything else is read again after 5 minutes; no call reaches an upstream
 less than 300 s after the last one, ``refresh=1`` or not; the last good numbers survive a failed read for 6 hours and are served as ``stale``.
@@ -26,9 +31,9 @@ the source, as for the numbers. A TeamClaude loopback route: ONLY TeamClaude's `
 and a config that cannot be read is ``unknown``. Every other row: the persisted pool rows' ``last_status``, the auth store's ``last_auth_error`` and Q1's
 recorded 401/403. Those two are local file reads, made on every poll. A ``not_connected`` row is NOT local for Claude (Hermes route) and Codex: stock's resolvers behind
 a ``None`` can refresh (Claude Code's token POST, ``load_pool().select()``). So inside the 300 s floor such a row re-checks only the PRESENCE of a
-credential (pool rows, a stored token, an env key, Claude Code's credentials file: file reads, never a resolver, never a refresh) and calls the fetcher
-again only when one appeared that was not there at the last read; SuperGrok's row has no refresh behind it and is re-checked every poll. An upstream
-read never comes sooner than 300 s after the last one otherwise.
+credential (pool rows, a stored token, a Hermes-owned env key: file reads, never a resolver, never a refresh; Claude Code's credentials file does not count)
+and calls the fetcher again only when one appeared that was not there at the last read. SuperGrok's row is the same (its resolver refreshes too): the presence
+is read from this home's own ``auth.json`` only. An upstream read never comes sooner than 300 s after the last one otherwise.
 
 Never raises into the route: a reader that blows up is one row of ``unknown``.
 """
@@ -193,44 +198,126 @@ _pool_entries: Callable[[str], Any] = _default_pool_entries
 _auth_state: Callable[[str], Any] = _default_auth_state
 
 
-def _env_key_present(names: Tuple[str, ...]) -> bool:
-    """Is one of ``names`` set (non-empty) in the process environment or in the profile's ``.env``? Only a yes/no: the value is never kept."""
-    if any((os.environ.get(name) or "").strip() for name in names):
-        return True
-    home = (os.environ.get("HERMES_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
+def _home_dir() -> str:
+    """THIS process's Hermes home (stock ``get_hermes_home``: for a bot profile ``<root>/profiles/<name>``), else ``$HERMES_HOME``, else ``~/.hermes``."""
     try:
-        with open(os.path.join(home, ".env"), encoding="utf-8", errors="replace") as handle:
+        from hermes_constants import get_hermes_home
+
+        return str(get_hermes_home())
+    except Exception:  # noqa: BLE001
+        return (os.environ.get("HERMES_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
+
+
+def _env_kind(names: Tuple[str, ...]) -> Optional[str]:
+    """The first of ``names`` that is set (non-empty), in the process environment first, else in the profile's ``.env``, classified by PREFIX only:
+    ``oat`` (``sk-ant-oat``), ``api`` (``sk-ant-api``) or ``other``; None when none is set. The value is never kept and never leaves this function."""
+    def kind(value: str) -> str:
+        text = value.strip().strip("\"'")
+        return "oat" if text.startswith("sk-ant-oat") else "api" if text.startswith("sk-ant-api") else "other"
+
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return kind(value)
+    found: Dict[str, str] = {}
+    try:
+        with open(os.path.join(_home_dir(), ".env"), encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 key, sep, value = line.strip().partition("=")
-                if sep and key.removeprefix("export ").strip() in names and value.strip().strip("\"'"):
-                    return True
+                key = key.removeprefix("export ").strip()
+                if sep and key in names and value.strip().strip("\"'") and key not in found:
+                    found[key] = kind(value)
     except OSError:
         pass
+    return next((found[name] for name in names if name in found), None)
+
+
+def _claude_code_file_exists() -> bool:
+    """Does Claude Code's own login file exist? Existence only, never parsed. Same path as stock's ``claude_code_credentials_path()``."""
+    override = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    root = os.path.expanduser(override) if override else os.path.join(os.path.expanduser("~"), ".claude")
+    return os.path.exists(os.path.join(root, ".credentials.json"))
+
+
+def _owned_claude_env() -> bool:
+    """Is there a HERMES-OWNED Claude key in the environment or the profile's ``.env`` (0.8.1, M3)? By prefix: ``sk-ant-oat`` or ``sk-ant-api``; the first
+    variable that is set decides, in stock's order (``ANTHROPIC_TOKEN``, ``CLAUDE_CODE_OAUTH_TOKEN``, then ``ANTHROPIC_API_KEY``). One exception: an
+    ``sk-ant-oat`` token while Claude Code's own login file exists is NOT owned: stock then prefers that file when it has a refresh token
+    (``_prefer_refreshable_claude_code_token``) and refreshes and rewrites it."""
+    kind = _env_kind(("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"))
+    if kind == "oat":
+        return not _claude_code_file_exists()
+    if kind is not None:
+        return kind == "api"
+    return _env_kind(("ANTHROPIC_API_KEY",)) in ("oat", "api")
+
+
+def _owned_claude_pool_row() -> bool:
+    """Is there an ``anthropic`` pool row that Hermes owns: its ``source`` is neither ``claude_code`` (Claude Code's file, borrowed) nor ``env:*`` (an env key,
+    which ``_owned_claude_env`` judges by its prefix)? A file read (``read_credential_pool``), never ``load_pool``."""
+    try:
+        rows = _pool_entries("anthropic")
+    except Exception:  # noqa: BLE001 - an unreadable pool says nothing
+        return False
+    for row in rows if isinstance(rows, (list, tuple)) else ():
+        source = str(_field(row, "source") or "").strip().lower()
+        if source != "claude_code" and not source.startswith("env:"):
+            return True
     return False
+
+
+def _default_claude_owned() -> Dict[str, bool]:
+    """Which HERMES-OWNED Claude credentials exist (booleans only). Claude Code's own ``~/.claude/.credentials.json`` is NOT one of them. Files and environment only."""
+    return {"pool": _owned_claude_pool_row(), "env": _owned_claude_env()}
+
+
+def _default_xai_own() -> Dict[str, bool]:
+    """What THIS home's OWN ``auth.json`` holds for ``xai-oauth`` (0.8.1, M1/M2): ``pool`` (credential-pool rows), ``state`` (a provider state), ``token`` (a stored
+    access or refresh token). A direct JSON read of ``<home>/auth.json``: NOT ``read_credential_pool`` / ``get_provider_auth_state``, which fall back to the ROOT's
+    login for a named profile. Booleans only; a missing or unreadable file is all False."""
+    out = {"pool": False, "state": False, "token": False}
+    try:
+        with open(os.path.join(_home_dir(), "auth.json"), encoding="utf-8-sig") as handle:
+            store = json.load(handle)
+    except (OSError, ValueError):
+        return out
+    if not isinstance(store, dict):
+        return out
+    pool, providers = store.get("credential_pool"), store.get("providers")
+    rows = pool.get("xai-oauth") if isinstance(pool, dict) else None
+    state = providers.get("xai-oauth") if isinstance(providers, dict) else None
+    out["pool"] = isinstance(rows, list) and bool(rows)
+    if isinstance(state, dict) and state:
+        tokens = state.get("tokens")
+        out["state"] = True
+        out["token"] = any(isinstance(box, dict) and bool(box.get("access_token") or box.get("refresh_token")) for box in (tokens, state))
+    return out
+
+
+_claude_owned: Callable[[], Dict[str, bool]] = _default_claude_owned
+_xai_own: Callable[[], Dict[str, bool]] = _default_xai_own
 
 
 def _default_presence(pid: str) -> Dict[str, bool]:
     """Which local credentials exist for ``pid`` (booleans only; no value is read into the answer). Every source is a file or the environment: NEVER a
-    stock resolver (those refresh) and never the fetcher. Used only to decide whether a ``not_connected`` row may skip the 300 s floor."""
+    stock resolver (those refresh) and never the fetcher. Used only to decide whether a ``not_connected`` row may skip the 300 s floor. Claude: only a
+    HERMES-OWNED credential counts (Claude Code's own file does not). SuperGrok: only THIS home's own ``auth.json`` counts (never the root's grant)."""
     if pid == "xai-oauth":
-        return {}
+        own = _xai_own()
+        return {"pool": bool(own.get("pool")), "token": bool(own.get("token"))}
+    if pid == "anthropic":
+        return {str(k): bool(v) for k, v in _claude_owned().items()}
     found: Dict[str, bool] = {}
     try:
         found["pool"] = bool(_pool_entries(pid))
     except Exception:  # noqa: BLE001
         found["pool"] = False
-    if pid == "anthropic":
-        found["env"] = _env_key_present(("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"))
-        override = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()  # same path as stock's claude_code_credentials_path(); existence only, never parsed
-        root = os.path.expanduser(override) if override else os.path.join(os.path.expanduser("~"), ".claude")
-        found["claude_file"] = os.path.exists(os.path.join(root, ".credentials.json"))
-    else:
-        try:
-            state = _auth_state(pid)
-            tokens = state.get("tokens") if isinstance(state, dict) else None
-            found["token"] = any(isinstance(box, dict) and bool(box.get("access_token") or box.get("refresh_token")) for box in (tokens, state))
-        except Exception:  # noqa: BLE001
-            found["token"] = False
+    try:
+        state = _auth_state(pid)
+        tokens = state.get("tokens") if isinstance(state, dict) else None
+        found["token"] = any(isinstance(box, dict) and bool(box.get("access_token") or box.get("refresh_token")) for box in (tokens, state))
+    except Exception:  # noqa: BLE001
+        found["token"] = False
     return found
 
 
@@ -534,7 +621,8 @@ def read_anthropic() -> Dict[str, Any]:
     own login, which is not the account TeamClaude serves. A failed TeamClaude read is a failed read: the stale rule keeps the last good numbers.
     A config that cannot be read is a failed read too (we cannot prove the route is not TeamClaude), with no call to either source.
     On every other route Hermes's ``fetch_account_usage("anthropic")`` is the only source (an API key gives ``unknown`` with its reason); there is no
-    loopback to ask. One call here is one read for the cache's 300 s floor."""
+    loopback to ask. One call here is one read for the cache's 300 s floor. Only when a HERMES-OWNED credential exists (0.8.1, M3): with only Claude Code's
+    own login file, stock's resolver would refresh it and rewrite that file, so the row is ``not_connected`` and the fetcher is not called."""
     try:
         found = _teamclaude_origin()
     except Exception:  # noqa: BLE001 - the exception's text is never used
@@ -542,7 +630,11 @@ def read_anthropic() -> Dict[str, Any]:
         result["route"] = "unreadable"
         return result
     if found is None:
-        result = _read_hermes("anthropic")
+        try:
+            owned = any(_claude_owned().values())
+        except Exception:  # noqa: BLE001 - cannot tell: fail closed, no stock call
+            owned = False
+        result = _read_hermes("anthropic") if owned else _not_connected("anthropic")
         result["route"] = "hermes"
         return result
     return _read_teamclaude(*found)
@@ -573,6 +665,13 @@ def _grok_window(payload: Any) -> Dict[str, Any]:
 
 def read_supergrok() -> Dict[str, Any]:
     pid = "xai-oauth"
+    try:  # 0.8.1 (M2): only a login in THIS home's own auth.json. The resolver below runs ``select()`` (refresh + save), and a named profile would borrow the root's grant
+        own = _xai_own()
+        has_own = bool(own.get("pool") or own.get("state"))
+    except Exception:  # noqa: BLE001 - cannot tell: fail closed, no resolver call
+        has_own = False
+    if not has_own:
+        return _not_connected(pid)
     try:
         creds = _xai_credentials()
     except ImportError:
@@ -750,13 +849,13 @@ def _safe_presence(pid: str) -> Dict[str, bool]:
 
 def _reusable(entry: _Entry, now: float, refresh: bool, presence: Optional[Dict[str, bool]] = None) -> bool:
     """May the last attempt be served instead of asking upstream? A clock that moved back makes the age negative: read again.
-    A ``not_connected`` row may skip the floor in two cases only. SuperGrok: its "no login" comes from a local resolve that never refreshes, so it is read
-    on every poll. Claude (Hermes route) and Codex: stock's resolvers behind a ``None`` can refresh (a token POST, ``select()``), so the floor stands
-    unless a local presence check (``presence``, file reads only) finds a credential that was not there at the last read."""
+    A ``not_connected`` row may skip the floor in one case only: stock's resolvers behind a ``None`` can refresh (Claude Code's token POST, ``select()`` for
+    Codex and for xAI), so the floor stands unless a local presence check (``presence``, file reads only) finds a credential that was not there at the last
+    read (0.8.1, M1: SuperGrok is no exception any more)."""
     if entry.result is None:
         return False
     if entry.result["state"] == "not_connected":
-        if entry.result["id"] == "xai-oauth" or (presence is not None and _appeared(entry.presence, presence)):
+        if presence is not None and _appeared(entry.presence, presence):
             return False
     age = now - entry.last_attempt
     if age < 0:
@@ -816,7 +915,7 @@ def _provider(profile: str, pid: str, refresh: bool) -> Dict[str, Any]:
         lock = _key_locks.setdefault(key, threading.Lock())
     with lock:  # one read of a provider at a time: a second caller waits and then finds it cached
         now = _clock()
-        gone = entry.result is not None and entry.result["state"] == "not_connected" and pid != "xai-oauth"
+        gone = entry.result is not None and entry.result["state"] == "not_connected"
         if not _reusable(entry, now, refresh, _safe_presence(pid) if gone else None):
             result = _safe_read(pid)
             # Only a not_connected row needs the fingerprint, and only then is a local presence read made (never on a TeamClaude route: the Anthropic

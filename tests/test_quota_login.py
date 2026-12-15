@@ -303,6 +303,7 @@ class NotConnectedRecheckTest(LoginCase):
         self.assertEqual(self.net.requests, [])
         self.clock.advance(10)
         self.login_xai()
+        self.present["xai-oauth"] = {"pool": True}  # the fingerprint flips from absent to present: the only way inside the floor (0.8.1, M1)
         self.net.routes[GROK_URL] = json_response(GROK_BILLING)
         self.clock.advance(1)
         second = self.row(self.get(refresh=1), "xai-oauth")
@@ -318,6 +319,7 @@ class NotConnectedRecheckTest(LoginCase):
             self.get(refresh=1)
             self.clock.advance(5)
         self.assertEqual(self.net.requests, [])
+        self.assertEqual(self.creds_calls.count(1), 1, "and the resolver, which can refresh, ran once")
 
 
 class NotConnectedFloorTest(LoginCase):
