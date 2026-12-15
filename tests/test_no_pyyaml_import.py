@@ -6,7 +6,8 @@ import on 1.0.x (the one error of t_4c604ac0); in a plugin module it would stop 
 
 What to use instead: a test reads YAML with ``tests/_yaml_read.py`` (``hermes_yaml.safe_load`` when a Hermes tree is on the path, else ruamel);
 plugin code reads config through stock's own loaders (``hermes_cli.config``) and never parses YAML itself. A function-level import is not
-flagged (it only breaks the code path that runs it); a module-level one is, wherever it sits in the module (top, ``try``, ``if``).
+flagged (it only breaks the code path that runs it); an import that runs when the module loads is, wherever it sits (top, ``try``, ``if``,
+``match``/``case``, and a class body: a class body executes on import).
 
 Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_no_pyyaml_import -v
 """
@@ -28,15 +29,17 @@ HOW = ("PyYAML is not shipped by stock Hermes 1.0 (it reads YAML through ruamel.
 
 
 def _module_level_statements(body):
-    """Every statement that runs on import: the module body and the bodies of if/try/with/for/while in it, but not def or class bodies."""
+    """Every statement that runs on import: the module body and the bodies of if/try/with/for/while in it, and class bodies (a class body runs on import), but not def bodies."""
     for node in body:
         yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for field in ("body", "orelse", "finalbody"):
             yield from _module_level_statements(getattr(node, field, None) or [])
         for handler in getattr(node, "handlers", None) or []:
             yield from _module_level_statements(handler.body)
+        for case in getattr(node, "cases", None) or []:  # match/case: the bodies sit under .cases, not .body
+            yield from _module_level_statements(case.body)
 
 
 def pyyaml_imports(source):
@@ -70,14 +73,17 @@ class NoPyYamlImportTest(unittest.TestCase):
         for source in ("import yaml\n", "import os, yaml\n", "import yaml as y\n", "import yaml.constructor\n", "from yaml import safe_load\n",
                        "from yaml.constructor import X\n", "try:\n    import yaml\nexcept ImportError:\n    yaml = None\n",
                        "try:\n    pass\nexcept Exception:\n    import yaml\n", "if True:\n    import yaml\n", "with open(__file__):\n    import yaml\n",
-                       "try:\n    pass\nfinally:\n    import yaml\n", "for _ in (1,):\n    import yaml\n", "while 0:\n    pass\nelse:\n    import yaml\n"):
+                       "try:\n    pass\nfinally:\n    import yaml\n", "for _ in (1,):\n    import yaml\n", "while 0:\n    pass\nelse:\n    import yaml\n",
+                       "class C:\n    import yaml\n", "class C:\n    class D:\n        import yaml\n", "class C:\n    if True:\n        import yaml\n",
+                       "match 1:\n    case 1:\n        import yaml\n", "match 1:\n    case 2:\n        pass\n    case _:\n        try:\n            import yaml\n        except ImportError:\n            pass\n"):
             with self.subTest(source):
                 self.assertEqual(len(pyyaml_imports(source)), 1)
 
     def test_the_scanner_leaves_alone_what_is_not_pyyaml_or_not_module_level(self):
         for source in ("", "import ruamel.yaml\n", "from ruamel.yaml import YAML\n", "import hermes_yaml\n", "import hermes_yaml as yaml\n",
                        "import _yaml_read\n", "from . import yaml\n", "import yamlish\n", "x = 'import yaml'\n# import yaml\n",
-                       "def f():\n    import yaml\n", "class C:\n    def f(self):\n        import yaml\n", "async def f():\n    import yaml\n"):
+                       "def f():\n    import yaml\n", "class C:\n    def f(self):\n        import yaml\n", "class C:\n    class D:\n        def f(self):\n            import yaml\n",
+                       "match 1:\n    case 1:\n        def f():\n            import yaml\n", "async def f():\n    import yaml\n"):
             with self.subTest(source):
                 self.assertEqual(pyyaml_imports(source), [])
 

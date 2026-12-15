@@ -33,6 +33,7 @@ from test_plan_mode_safety import SafetyTest  # noqa: E402
 CODEX = "codex_app_server"
 AUTO = "auto"
 VETO = "veto"  # configured_runtime raises: unknown is unknown
+VETO_UNREADABLE = "veto: config unreadable"  # ... because the YAML did not parse: plan_mode.py:435 raises RuntimeError("config unreadable: ...") from the loader's FailedConfigRead
 
 
 def row(name, yaml_text, expected, env=None):
@@ -229,7 +230,7 @@ TABLE = [
         model: {provider: openrouter}
         fallback_providers: openrouter
         """, VETO),
-    row("corrupt YAML", "model: [unclosed\n  x: : :\n", VETO),
+    row("corrupt YAML", "model: [unclosed\n  x: : :\n", VETO_UNREADABLE),
     row("providers is a list", """
         model: {provider: myprov}
         providers: [a, b]
@@ -308,7 +309,10 @@ class RuntimeKeysTest(SafetyTest):
                 for key in ("HERMES_INFERENCE_PROVIDER", "HERMES_TUI_PROVIDER"):
                     if key not in env:
                         os.environ.pop(key, None)
-                if expected == VETO:
+                if expected == VETO_UNREADABLE:  # the veto must come through FailedConfigRead (read_error), not any other failure
+                    with self.assertRaisesRegex(RuntimeError, "^config unreadable: "):
+                        self.plan.configured_runtime()
+                elif expected == VETO:
                     with self.assertRaises(Exception):
                         self.plan.configured_runtime()
                 else:
@@ -412,6 +416,8 @@ class RuntimeKeysTest(SafetyTest):
         self.plan.set_mode("fresh", True)
         self.set_stored("auto")
         self.write_config("model: [unclosed\n  x: : :\n")
+        with self.assertRaisesRegex(RuntimeError, "^config unreadable: "):  # the veto comes from the loader's FailedConfigRead
+            self.plan.configured_runtime()
         self.assertEqual(self.llm(session_id="fresh")["action"], "block")
 
     def test_a_chat_that_is_not_in_plan_mode_never_reads_the_provider_entry(self):
