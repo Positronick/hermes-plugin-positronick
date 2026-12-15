@@ -26,9 +26,8 @@ import types
 import unittest
 from unittest import mock
 
-import yaml
-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _yaml_read  # noqa: E402  (stock's loader, never PyYAML: stock 1.0 does not ship it)
 from test_plan_mode_safety import SafetyTest  # noqa: E402
 
 CODEX = "codex_app_server"
@@ -257,8 +256,8 @@ def stock_like_loader():
     if not path.exists():
         return {}  # stock merges the user's (absent) file over DEFAULT_CONFIG, which names no provider entry
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+        loaded = _yaml_read.safe_load(path.read_text(encoding="utf-8"))
+    except _yaml_read.YAMLError as exc:
         return FailedConfigRead(exc)
     return loaded if loaded is not None else {}
 
