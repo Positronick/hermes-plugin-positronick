@@ -25,6 +25,17 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.8.1** (safety review t_75f04fc8, M1-M3; `quota.py` only, api stays 7): SuperGrok `not_connected` obeys the 300 s floor; a profile reads xAI only from its
   own `auth.json`; Claude's numbers come only from a Hermes-owned token passed to stock explicitly. See "The three sources" and "Login health".
 
+## Install
+Install it from GitHub by `owner/repo` (or the full `https://github.com/Positronick/hermes-plugin-positronick` URL), pinned to a full commit sha.
+A commit cannot name its own sha, so look up the sha of the release tag first:
+
+```sh
+git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.8.2   # the 40-hex sha is the first column
+hermes plugins install Positronick/hermes-plugin-positronick --ref <that full sha> --force --enable
+hermes gateway restart
+```
+For a bot profile, put `-p <bot>` after `hermes` (see "Installing for your bots"); undo and update steps are under "Install / undo".
+
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
   `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `dashboard/…`).
@@ -457,7 +468,7 @@ with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: mediu
 
 ## Usage (v0.8)
 `GET /api/plugins/positronick/usage?days=30` (spec U1; `days` 1 to 365, default 30, anything else is 422). Stock's analytics add up Hermes's price for every
-call, so a Claude Max or Codex subscription looks like API spend (about $8,500 a month on Nick's profiles). This route says, per route, whether the traffic
+call, so a Claude Max or Codex subscription looks like API spend (a heavy-use install can show thousands of dollars a month). This route says, per route, whether the traffic
 was **subscription**, **api** or **unknown**, and ranks chats, which stock cannot do (`GET /api/sessions` pages at most 100). It serves the profile it runs in only:
 an explicit `?profile=` that is not that profile answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read. Cached 60 s per (profile, days).
 A schema without a column it needs answers `200 {"ok": false, "error": "unsupported_schema", "missing": ["sessions.cost_status", ...]}` (the app falls back to
@@ -682,7 +693,7 @@ Hermes checkout on `PYTHONPATH` (it uses Hermes's real `tools.memory_tool` and `
 
 Any module order passes. `scripts/run_shuffled.sh <seed>` runs the test modules in the order that seed gives (`scripts/run_shuffled.sh discover`
 for unittest's own), with the stock Hermes python and checkout (`~/.hermes/hermes-agent`, read only) on `PYTHONPATH`, under a temp `HERMES_HOME` and
-`TMPDIR` in `~/Dev/_scratch/plugin-shuffled` (outside `~/.hermes`; removed on exit). It prints the module order, so a red seed can be rerun.
+`TMPDIR` in `~/.cache/hermes-plugin-positronick-shuffled` (`$SHUFFLE_BASE` overrides; outside `~/.hermes`; removed on exit). It prints the module order, so a red seed can be rerun.
 Shared fixtures that put `sys.modules` and the proxy runtime's state back are in `tests/_isolation.py`.
 
 ## Step journal, read side (Conduit CD3)
