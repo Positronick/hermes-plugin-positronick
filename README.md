@@ -470,8 +470,9 @@ stock's tokens); a store that cannot be opened or read answers `503 {"ok": false
   `/api/analytics/usage` for any `days`; its billing is judged by its own `billing_provider` / `billing_base_url` / `cost_status`), summed per (`model`, `provider`, `billing`): `tokens {input, output, cache_read, cache_write, reasoning}`, `api_calls`,
   `sessions`, `cost_usd` and `cost_kind` (`actual`, `estimated`, or `null`), and `host_kind`: `default` (no base URL, or api.anthropic.com), `loopback` or
   `other`. **No base URL, key, key prefix or file path is ever in an answer.** Sorted by input + output tokens.
-- **`by_day[]`**: per local day of session start (stock's `date(started_at, 'unixepoch', 'localtime')`): `api_cost_usd`, `subscription_tokens`, `api_tokens`,
-  `unknown_tokens` (input + output). A chat counts on the day it started, as in stock.
+- **`by_day[]`**: per local day of session start (stock's `date(started_at, 'unixepoch', 'localtime')`): `api_cost_usd`, `cost_kind`, `subscription_tokens`, `api_tokens`,
+  `unknown_tokens` (input + output). `cost_kind` is the route rule applied to that day's priced rows (usage-table rows and legacy session rows alike): `null` when the day has no priced
+  row (only subscription or unknown rows), `"actual"` when every priced row is actual, `"estimated"` when any priced row is estimated. A chat counts on the day it started, as in stock.
 - **`top_chats[]`** (top 20 by input + output tokens; cache reads are shown, never ranked): `{id, title, source, tokens_in, tokens_out, cache_read, helpers,
   billing (the one with most tokens), cost_usd|null, started_at, last_active_at, archived}`. A chat is a **compression chain** summed to its root id: stock's rule
   (`hermes_cli/web_routers/sessions.py` `_is_compression_edge`, :304-311 in v0.23.6, :392-399 in v1.0.3) says a session continues its parent when the parent ended with
