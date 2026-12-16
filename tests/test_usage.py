@@ -453,6 +453,20 @@ class ByDayCostKindTest(UsageCase):
         self.assertEqual((self.day(body, a)["cost_kind"], self.day(body, a)["api_cost_usd"]), ("actual", 2.0))
         self.assertEqual((self.day(body, b)["cost_kind"], self.day(body, b)["api_cost_usd"]), ("estimated", 3.0))
 
+    def test_an_estimated_row_is_not_forgotten_when_an_actual_row_of_the_same_day_comes_after_it(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(2)
+        self.add(started=started, status="estimated", estimated=1.0, model="m-c1")  # the estimated row is not the last one of the day (GROUP BY order: by model)
+        self.add(started=started + 60, status="actual", actual=2.0, estimated=0.0, model="m-c2")
+        self.assertEqual(self.day(self.ok(), started)["cost_kind"], "estimated")
+
+    def test_a_legacy_actual_row_after_an_estimated_usage_row_does_not_make_the_day_actual(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(2)  # usage-table rows are read first, legacy rows last
+        self.add("with-row", started=started, status="estimated", estimated=1.0, model="m-row")
+        self.add("legacy", started=started + 60, usage=None, status="actual", actual=2.0, estimated=0.0, model="m-legacy")
+        self.assertEqual(self.day(self.ok(), started)["cost_kind"], "estimated")
+
     def test_a_day_with_only_subscription_rows_has_no_cost_kind_and_no_cost(self):
         os.environ["ANTHROPIC_API_KEY"] = API_KEY
         started = self.noon(2)
