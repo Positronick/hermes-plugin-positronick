@@ -969,15 +969,15 @@ class RouteTest(QuotaCase):
     def test_the_route_is_get_only(self):
         self.assertEqual(self.http.post(f"{BASE}/quota").status_code, 405)
 
-    def test_health_says_api_7_plugin_0_8_1_and_lists_quota(self):
+    def test_health_says_api_7_plugin_0_8_2_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
         self.assertEqual((body["version"], body["api"]), ("0.8.2", 7))
         self.assertIn("quota", body["features"])
         self.assertEqual(body["features"][-2:], ["quota", "usage"])  # U1 appends usage after quota
 
-    def test_plugin_yaml_and_manifest_say_0_8_1(self):
+    def test_plugin_yaml_and_manifest_say_0_8_2(self):
         self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.2")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.1$")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.2$")
 
 
 if __name__ == "__main__":
