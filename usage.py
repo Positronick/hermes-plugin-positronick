@@ -336,9 +336,11 @@ def _by_route_and_day(conn: sqlite3.Connection, cutoff: float, judge: _Judge) ->
         if kind is not None:
             route["cost_usd"] = (route["cost_usd"] or 0.0) + (cost or 0.0)
             route["cost_kind"] = "estimated" if route["cost_kind"] == "estimated" or kind == "estimated" else "actual"
-        entry = days.setdefault(str(day), {"day": str(day), "api_cost_usd": 0.0, "subscription_tokens": 0, "api_tokens": 0, "unknown_tokens": 0})
+        entry = days.setdefault(str(day), {"day": str(day), "api_cost_usd": 0.0, "cost_kind": None, "subscription_tokens": 0, "api_tokens": 0, "unknown_tokens": 0})
         entry[f"{billing}_tokens"] += tokens
         entry["api_cost_usd"] += cost or 0.0
+        if kind is not None:  # the route rule, per day: any estimated priced row makes the day estimated; no priced row leaves it null
+            entry["cost_kind"] = "estimated" if entry["cost_kind"] == "estimated" or kind == "estimated" else "actual"
     by_route = []
     for route in sorted(routes.values(), key=lambda r: (-(r["tokens"]["input"] + r["tokens"]["output"]), r["model"], r["provider"], r["billing"])):
         route.pop("_best")

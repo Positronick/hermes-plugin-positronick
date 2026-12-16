@@ -417,8 +417,8 @@ class WindowAndDayTest(UsageCase):
         days = {d["day"]: d for d in self.ok()["by_day"]}
         first = datetime.fromtimestamp(started).strftime("%Y-%m-%d")
         last = datetime.fromtimestamp(NOW - DAY).strftime("%Y-%m-%d")
-        self.assertEqual(days[first], {"day": first, "api_cost_usd": 1.0, "subscription_tokens": 42, "api_tokens": 150, "unknown_tokens": 8})
-        self.assertEqual(days[last], {"day": last, "api_cost_usd": 0.25, "subscription_tokens": 0, "api_tokens": 15, "unknown_tokens": 0})
+        self.assertEqual(days[first], {"day": first, "api_cost_usd": 1.0, "cost_kind": "estimated", "subscription_tokens": 42, "api_tokens": 150, "unknown_tokens": 8})
+        self.assertEqual(days[last], {"day": last, "api_cost_usd": 0.25, "cost_kind": "estimated", "subscription_tokens": 0, "api_tokens": 15, "unknown_tokens": 0})
         self.assertEqual(list(days), sorted(days))
 
     def test_the_by_day_tokens_add_up_to_the_by_route_tokens(self):
@@ -428,6 +428,77 @@ class WindowAndDayTest(UsageCase):
         body = self.ok()
         in_out = sum(r["tokens"]["input"] + r["tokens"]["output"] for r in body["by_route"])
         self.assertEqual(sum(d["subscription_tokens"] + d["api_tokens"] + d["unknown_tokens"] for d in body["by_day"]), in_out)
+
+
+class ByDayCostKindTest(UsageCase):
+    """Each ``by_day`` row says whether its API cost is estimated or actual, by the rule of the route rows: ``null`` without a priced row, ``actual``
+    when every priced row is actual, ``estimated`` when any is."""
+
+    def noon(self, age_days):
+        return datetime.fromtimestamp(NOW - age_days * DAY).replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+
+    def day(self, body, started):
+        rows = [d for d in body["by_day"] if d["day"] == datetime.fromtimestamp(started).strftime("%Y-%m-%d")]
+        self.assertEqual(len(rows), 1, body["by_day"])
+        return rows[0]
+
+    def test_a_day_with_only_actual_rows_reads_actual_and_one_estimated_row_makes_it_estimated(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        a, b = self.noon(3), self.noon(2)
+        self.add(started=a, status="actual", actual=1.5, estimated=0.0, model="m-a1")
+        self.add(started=a + 60, status="actual", actual=0.5, estimated=0.0, model="m-a2")
+        self.add(started=b, status="actual", actual=2.0, estimated=0.0, model="m-b1")
+        self.add(started=b + 60, status="estimated", estimated=1.0, model="m-b2")
+        body = self.ok()
+        self.assertEqual((self.day(body, a)["cost_kind"], self.day(body, a)["api_cost_usd"]), ("actual", 2.0))
+        self.assertEqual((self.day(body, b)["cost_kind"], self.day(body, b)["api_cost_usd"]), ("estimated", 3.0))
+
+    def test_a_day_with_only_subscription_rows_has_no_cost_kind_and_no_cost(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(2)
+        self.add(started=started, provider="openai-codex", model="gpt-5", status="included", t_in=40, t_out=2)
+        day = self.day(self.ok(), started)
+        self.assertEqual((day["cost_kind"], day["api_cost_usd"], day["subscription_tokens"], day["api_tokens"]), (None, 0.0, 42, 0))
+
+    def test_a_day_with_only_unknown_rows_has_no_cost_kind(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(2)
+        self.add(started=started, provider="custom", base_url="http://127.0.0.1:1/v1", model="loc", status="estimated", t_in=7, t_out=1)
+        day = self.day(self.ok(), started)
+        self.assertEqual((day["cost_kind"], day["api_cost_usd"], day["unknown_tokens"]), (None, 0.0, 8))
+
+    def test_a_subscription_row_does_not_hide_the_kind_of_the_priced_row_of_its_day(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(2)
+        self.add(started=started, status="actual", actual=1.0, estimated=0.0)
+        self.add(started=started + 60, provider="openai-codex", model="gpt-5", status="included")
+        self.assertEqual(self.day(self.ok(), started)["cost_kind"], "actual")
+
+    def test_a_legacy_session_priced_estimated_makes_its_day_estimated(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(3)
+        self.add("with-row", started=started, status="actual", actual=1.0, estimated=0.0, model="m-row")  # the day alone would read actual
+        self.add("legacy", started=started + 60, usage=None, status="estimated", estimated=2.0, model="m-legacy")
+        body = self.ok()
+        self.assertEqual((self.day(body, started)["cost_kind"], self.day(body, started)["api_cost_usd"]), ("estimated", 3.0))
+
+    def test_a_legacy_only_day_takes_its_kind_from_the_legacy_row(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(3)
+        self.add("legacy", started=started, usage=None, status="actual", actual=2.0, estimated=0.0)
+        self.assertEqual(self.day(self.ok(), started)["cost_kind"], "actual")
+
+    def test_the_route_rows_keep_their_cost_kind(self):
+        os.environ["ANTHROPIC_API_KEY"] = API_KEY
+        started = self.noon(3)
+        self.add(started=started, status="actual", actual=1.5, estimated=0.0, model="m-act")
+        self.add(started=started + 60, status="estimated", estimated=1.0, model="m-est")
+        self.add(started=started + 120, status="actual", actual=1.0, estimated=0.0, model="m-mix")
+        self.add(started=started + 180, status="estimated", estimated=1.0, model="m-mix")
+        self.add(started=started + 240, provider="openai-codex", model="gpt-5", status="included")
+        body = self.ok()
+        self.assertEqual({r["model"]: (r["cost_kind"], r["cost_usd"]) for r in body["by_route"]},
+                         {"m-act": ("actual", 1.5), "m-est": ("estimated", 1.0), "m-mix": ("estimated", 2.0), "gpt-5": (None, None)})
 
 
 class TopChatsTest(UsageCase):
@@ -1038,12 +1109,12 @@ class NoSecretTest(UsageCase):
 class HealthTest(UsageCase):
     def test_health_says_api_7_plugin_0_8_1_and_lists_usage_last(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.8.1", 7))
+        self.assertEqual((body["version"], body["api"]), ("0.8.2", 7))
         self.assertEqual(body["features"][-1], "usage")
         self.assertEqual(body["features"][-2], "quota")
 
     def test_plugin_yaml_and_manifest_say_0_8_1(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.1")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.2")
         import re
 
         self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.1$")
