@@ -350,6 +350,40 @@ class DesktopHalfTest(unittest.TestCase):
         self.assertEqual(load_api().PLUGIN_VERSION, version)
 
 
+_SMOKE = None
+
+
+def run_desktop_smoke():
+    """``(output, stderr)`` of tests/desktop_smoke/run.mjs: desktop/plugin.js loaded as ESM by node against stubs of the three modules a
+    disk plugin may import. Run once per process; ``output`` is None when node could not load or run the plugin."""
+    global _SMOKE
+    if _SMOKE is None:
+        import json
+        import subprocess
+
+        smoke = ROOT / "tests" / "desktop_smoke"
+        work = pathlib.Path(tempfile.mkdtemp(prefix="positronick-desktop-smoke-"))
+        try:
+            shutil.copyfile(ROOT / "desktop" / "plugin.js", work / "plugin.mjs")
+            sdk = work / "node_modules" / "@hermes" / "plugin-sdk"
+            react = work / "node_modules" / "react"
+            sdk.mkdir(parents=True)
+            react.mkdir(parents=True)
+            (sdk / "package.json").write_text('{"name": "@hermes/plugin-sdk", "type": "module", "exports": "./index.mjs"}')
+            shutil.copyfile(smoke / "sdk_stub.mjs", sdk / "index.mjs")
+            (react / "package.json").write_text(
+                '{"name": "react", "type": "module", "exports": {".": "./index.mjs", "./jsx-runtime": "./jsx-runtime.mjs"}}')
+            (react / "index.mjs").write_text(
+                "export const useState = initial => [globalThis.__smoke.forceOpen && typeof initial === 'boolean' ? true : initial, () => {}]\n")
+            (react / "jsx-runtime.mjs").write_text("export const jsx = (type, props) => ({ type, props })\nexport const jsxs = jsx\n")
+            done = subprocess.run(["node", str(smoke / "run.mjs"), str(work)], capture_output=True, text=True, timeout=60)
+            out = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 and done.stdout.strip() else None
+            _SMOKE = (out, done.stderr)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    return _SMOKE
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed: the desktop half is only checked as text")
 class DesktopHalfRuntimeTest(unittest.TestCase):
     """desktop/plugin.js really loaded as ESM by node, against stubs of the three modules a disk plugin may import
@@ -357,30 +391,7 @@ class DesktopHalfRuntimeTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import json
-        import subprocess
-
-        smoke = ROOT / "tests" / "desktop_smoke"
-        cls.dir = pathlib.Path(tempfile.mkdtemp(prefix="positronick-desktop-smoke-"))
-        shutil.copyfile(ROOT / "desktop" / "plugin.js", cls.dir / "plugin.mjs")
-        sdk = cls.dir / "node_modules" / "@hermes" / "plugin-sdk"
-        react = cls.dir / "node_modules" / "react"
-        sdk.mkdir(parents=True)
-        react.mkdir(parents=True)
-        (sdk / "package.json").write_text('{"name": "@hermes/plugin-sdk", "type": "module", "exports": "./index.mjs"}')
-        shutil.copyfile(smoke / "sdk_stub.mjs", sdk / "index.mjs")
-        (react / "package.json").write_text(
-            '{"name": "react", "type": "module", "exports": {".": "./index.mjs", "./jsx-runtime": "./jsx-runtime.mjs"}}')
-        (react / "index.mjs").write_text(
-            "export const useState = initial => [globalThis.__smoke.forceOpen && typeof initial === 'boolean' ? true : initial, () => {}]\n")
-        (react / "jsx-runtime.mjs").write_text("export const jsx = (type, props) => ({ type, props })\nexport const jsxs = jsx\n")
-        done = subprocess.run(["node", str(smoke / "run.mjs"), str(cls.dir)], capture_output=True, text=True, timeout=60)
-        cls.stderr = done.stderr
-        cls.out = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 and done.stdout.strip() else None
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.dir, ignore_errors=True)
+        cls.out, cls.stderr = run_desktop_smoke()
 
     def setUp(self):
         self.assertIsNotNone(self.out, f"node could not load or run the plugin:\n{self.stderr}")

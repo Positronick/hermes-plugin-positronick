@@ -10,7 +10,8 @@ blocked column, one board at a time. This module lists them across all boards fo
   (``hermes_cli.kanban_db.add_comment`` and ``unblock_task`` on ``kanban_db_connect.connect(board=)``), so the board's events, guards and the
   dispatcher see exactly what a comment and an unblock from the board itself would give them. With ``resume=False`` only the comment is
   written and the card stays blocked (a parked card that should stay parked). A card that is not blocked on ``needs_input`` is refused and
-  nothing is written; a board that does not exist is never created.
+  nothing is written; a board that does not exist is never created. When the comment is written and the unblock then fails or changes
+  nothing, that is an error that says the answer was saved (``NotResumed``), never a success.
 
 The choices convention (optional, for the bot that blocks): one line ``Choices: first | second | third`` in the block reason, or in a later
 comment. The page shows them as buttons; the person can always type instead.
@@ -51,6 +52,16 @@ class NotFound(LookupError):
 
 class NotWaiting(RuntimeError):
     """The card exists but is not blocked on ``needs_input`` (already answered, done, or blocked for another reason)."""
+
+
+class NotResumed(RuntimeError):
+    """The answer WAS written as a comment, but the card could not be unblocked. ``status`` is the card's status now ("" when it could
+    not be read); ``failed`` is True when stock's unblock raised, False when it answered that it changed nothing."""
+
+    def __init__(self, message: str, *, status: str = "", failed: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.failed = failed
 
 
 def _kanban():
@@ -168,7 +179,9 @@ def answer(board: Any, task_id: Any, text: Any, *, author: Any = None, resume: A
     """Write ``text`` as a comment on a card blocked on ``needs_input`` and, unless ``resume`` is False, unblock it. Both through stock.
 
     Raises ``ValueError`` (bad board name, empty or overlong text, ``resume`` not a boolean), ``NotFound`` (no such board or card) and
-    ``NotWaiting`` (the card is not blocked on ``needs_input``). Nothing is written before every check has passed.
+    ``NotWaiting`` (the card is not blocked on ``needs_input``): nothing is written before every check has passed. A comment that cannot
+    be written raises what stock raised, and the unblock is never tried. ``NotResumed``: the comment was written and the unblock was not
+    done (stock answered false, or raised); the card can be answered again.
     """
     slug = _slug(board)
     if not isinstance(text, str) or not text.strip():
@@ -196,10 +209,19 @@ def answer(board: Any, task_id: Any, text: Any, *, author: Any = None, resume: A
         if task.status != "blocked" or getattr(task, "block_kind", None) != WAITING_KIND:
             raise NotWaiting(f"Card {card} is not waiting for an answer (status {task.status}).")
         kanban_db.add_comment(conn, card, who, ANSWER_PREFIX + body)
-        resumed = False
+        resumed, failure = False, None
         if resume:
-            resumed = bool(kanban_db.unblock_task(conn, card))
-            if not resumed:  # another writer moved it between the check and the unblock; the comment stays as the record
-                raise NotWaiting(f"Card {card} could not be unblocked; your answer was saved as a comment.")
+            try:
+                resumed = bool(kanban_db.unblock_task(conn, card))
+            except Exception as exc:  # noqa: BLE001 - the comment is already written: say so, whatever stopped the unblock
+                failure = exc
+            if not resumed:  # stock refused or failed, or another writer moved the card between the check and the unblock
+                try:
+                    now = str(getattr(kanban_db.get_task(conn, card), "status", "") or "")
+                except Exception:  # noqa: BLE001
+                    now = ""
+                why = f" ({type(failure).__name__})" if failure is not None else ""
+                raise NotResumed(f"Your answer was saved as a comment on card {card}, but the card could not be unblocked{why}"
+                                 f"{': it is still ' + now if now else ''}.", status=now, failed=failure is not None) from failure
         after = kanban_db.get_task(conn, card)
     return {"ok": True, "board": slug, "id": card, "status": str(getattr(after, "status", "") or ""), "resumed": resumed}

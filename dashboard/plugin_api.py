@@ -43,7 +43,8 @@ Routes:
   /needs-you              -> GET the kanban cards blocked on the person (block kind needs_input) on every board that is not archived, newest
                              block first, each with the bot's reason, its last comment and the choices it offered; boards are opened read only (v0.9)
   /needs-you/{board}/{task_id}/answer -> POST {text, resume?, author?}: the answer is written as a comment and the card is unblocked, both through
-                             stock's own kanban calls (resume false: comment only); 400 bad_request, 404 not_found, 409 not_waiting
+                             stock's own kanban calls (resume false: comment only); 400 bad_request, 404 not_found, 409 not_waiting,
+                             409 / 503 not_resumed (the comment was saved; the unblock changed nothing / failed)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
@@ -535,6 +536,11 @@ def needs_you_answer(board: str, task_id: str, request: Request, body: Optional[
         return _needs_you_error("not_found", str(exc), 404)
     except needs_you.NotWaiting as exc:
         return _needs_you_error("not_waiting", str(exc), 409)
+    except needs_you.NotResumed as exc:  # the comment is on the card; the unblock is not done
+        if exc.failed:
+            _log.warning("needs-you answer saved but not resumed: %s", exc)
+        return JSONResponse({"ok": False, "error": "not_resumed", "detail": str(exc), "comment_saved": True, "status": exc.status},
+                            status_code=503 if exc.failed else 409)
     except ValueError as exc:
         return _needs_you_error("bad_request", str(exc), 400)
     except Exception as exc:  # noqa: BLE001 - a board that cannot be written (locked, read-only, stock changed)

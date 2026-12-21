@@ -554,7 +554,10 @@ back to `ready` (or to `todo` while a parent is open) and **its assignee is star
 writes only the comment and leaves the card blocked, for a card that should stay parked. The comment's author is the signed-in person's name
 (never an e-mail address), else `author` from the body, else the OS account that runs Hermes. Refusals: `400 bad_request` (empty text, more
 than 4,000 characters, a `resume` that is not a boolean, a board name that is not one), `404 not_found` (no such board or card; a missing board
-is never created), `409 not_waiting`, `503 unavailable` (the board could not be written).
+is never created), `409 not_waiting`, `503 unavailable` (the board could not be written; when it is the comment that fails, the unblock
+is never tried and nothing changes). If the comment is written and the unblock then changes nothing (`409`) or fails (`503`), the answer
+is `{"ok": false, "error": "not_resumed", "comment_saved": true, "status": "blocked", "detail"}`: never a success, and the card can be
+answered again.
 
 **Choices (optional, for the bot that blocks).** One line `Choices: first | second | third` in the block reason, or in a later comment, is
 shown as buttons; pressing one sends it as the answer. At most 6, each up to 80 characters. `question` is true when there are choices or the
