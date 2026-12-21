@@ -75,7 +75,7 @@ class CatalogProxyTest(unittest.TestCase):
     def test_health_says_what_is_running(self):
         body = self.http.get("/api/plugins/positronick/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 7)  # v0.8 raises it to 7: /usage arrived with it
+        self.assertEqual(body["api"], 8)  # 0.9.0 raises it to 8: quota_accounts arrived with it
         self.assertRegex(body["version"], r"^\d+\.\d+\.\d+")
         self.assertIn("hermes", body)  # the Hermes version, or "unknown" when it cannot be read: never an error
         self.assertEqual(self.upstream.requests, [], "health must not touch the network")
@@ -190,6 +190,189 @@ class CatalogProxyTest(unittest.TestCase):
         big = {"listings": [{"slug": "x" * 2048}]}
         self.upstream.responses["/api/listings"] = json_ok(big)
         self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 502)
+
+    # ---- one total deadline (0.9.0) -------------------------------------------------------------------------------
+    # httpx's timeout is per phase: a host that drips a byte every few seconds never trips it. Each test patches CATALOG_TOTAL_SECONDS down on the loaded module.
+    BUDGET = 1.0
+
+    def drip(self, seconds, every=0.3):
+        """Answer 200 JSON whose body is one byte per `every` seconds for `seconds` seconds."""
+        class Drip(httpx.SyncByteStream):
+            def __iter__(inner):
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    time.sleep(every)
+                    yield b" "
+
+        self.upstream.responses["/api/listings"] = lambda: httpx.Response(200, headers={"content-type": "application/json"}, stream=Drip())
+
+    def drip_forever(self, every=0.3):
+        """A body that never ends: one byte per `every` seconds until the test's cleanup sets the event."""
+        import threading
+
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        class Forever(httpx.SyncByteStream):
+            def __iter__(inner):
+                while not stop.wait(every):
+                    yield b" "
+
+        self.upstream.responses["/api/listings"] = lambda: httpx.Response(200, headers={"content-type": "application/json"}, stream=Forever())
+
+    def threads_left(self):
+        import threading
+
+        return [t for t in threading.enumerate() if t.name == "positronick-catalog-get"]
+
+    def wait_for_threads(self, limit=None):
+        # Short on purpose: the drip tests drip for 10 s, so a thread whose per-chunk deadline is gone is still alive when this ends (the drips run 10-30 s or for ever).
+        # A limit as long as the drip would let it finish by itself and hide that.
+        limit = self.BUDGET + 1.5 if limit is None else limit
+        end = time.monotonic() + limit
+        while self.threads_left() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.threads_left(), [], "a catalog worker thread was left running: the per-chunk deadline (plugin_api._fetch_body) did not stop it")
+
+    def timed_get(self, path="/api/plugins/positronick/catalog/listings"):
+        started = time.monotonic()
+        response = self.http.get(path)
+        return response, time.monotonic() - started
+
+    def timed_get_in_thread(self):
+        """timed_get on its own thread, so a route that never answers fails the test (red) instead of hanging it."""
+        import threading
+
+        out = []
+        worker = threading.Thread(target=lambda: out.append(self.timed_get()), daemon=True)
+        worker.start()
+        worker.join(self.BUDGET + 3.0)
+        self.assertEqual(len(out), 1, "the route did not answer within the budget + 3 s")
+        return out[0]
+
+    def test_the_total_budget_is_under_the_apps_15_second_read_limit(self):
+        self.assertLess(self.api.CATALOG_TOTAL_SECONDS, 15)
+        self.assertEqual(self.api.CATALOG_TOTAL_SECONDS, 8.0)
+
+    def test_a_host_that_drips_a_byte_is_cut_at_the_total_deadline_and_nothing_is_cached(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        self.drip(30)
+        response, took = self.timed_get()
+        self.assertLess(took, self.BUDGET + 0.5)
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["error"], "The catalog timed out.")
+        self.assertNotRegex(response.text, r"/api/listings|Traceback")
+        self.assertEqual(self.api._cache, {})
+        self.wait_for_threads()  # the per-chunk deadline stops the thread at its next chunk; the drip runs 30 s, the wait is BUDGET + 1.5 s
+
+    def test_a_host_that_stays_silent_past_the_deadline_is_cut_the_same_way(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+
+        def slow():
+            time.sleep(self.BUDGET + 1.0)
+            return httpx.Response(200, json={"listings": []})
+
+        self.upstream.responses["/api/listings"] = slow
+        response, took = self.timed_get()
+        self.assertLess(took, self.BUDGET + 0.5)
+        self.assertEqual((response.status_code, response.json()["error"]), (502, "The catalog timed out."))
+        self.assertEqual(self.api._cache, {})
+        self.wait_for_threads()
+
+    def test_a_dripping_host_with_an_old_copy_cached_serves_the_copy_as_stale_within_the_deadline(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 200)
+        self.api.age_cache(self.api.CACHE_TTL_SECONDS + 1)
+        self.drip(10)
+        response, took = self.timed_get()
+        self.assertLess(took, self.BUDGET + 0.5)
+        body = response.json()
+        self.assertTrue(body["ok"] and body["stale"] and body["cached"])
+        self.assertEqual(body["json"]["listings"][0]["slug"], "a")
+        self.wait_for_threads()
+
+    def test_a_thread_that_finishes_after_the_deadline_writes_no_cache_entry(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+
+        class Late(httpx.SyncByteStream):
+            def __iter__(inner):
+                yield b'{"listings": [{"slug": "late"}]}'  # the whole body, before the deadline ...
+                time.sleep(self_.BUDGET + 0.7)  # ... then the stream stalls past it and ends well: a complete, valid answer, too late
+
+        self_ = self
+        self.upstream.responses["/api/listings"] = lambda: httpx.Response(200, headers={"content-type": "application/json"}, stream=Late())
+        response, took = self.timed_get()
+        self.assertLess(took, self.BUDGET + 0.5)
+        self.assertEqual((response.status_code, response.json()["error"]), (502, "The catalog timed out."))
+        self.wait_for_threads()  # the thread ended with a good body in its own box
+        self.assertEqual(self.api._cache, {}, "a late thread must never write an entry")
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/skill-index").status_code, 200)  # and the route still works
+
+    def test_two_concurrent_requests_on_a_dripping_host_both_return_within_the_deadline(self):
+        import threading
+
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        self.drip(10)
+        results = []
+
+        def read():
+            response, took = self.timed_get()
+            results.append((response.status_code, response.json()["error"], took))
+
+        threads = [threading.Thread(target=read) for _ in range(2)]
+        [t.start() for t in threads]
+        [t.join(20) for t in threads]
+        self.assertEqual(len(results), 2)
+        for status, error, took in results:
+            self.assertEqual((status, error), (502, "The catalog timed out."))
+            self.assertLess(took, self.BUDGET + 0.5)  # measured per request: the waiter does not get a second budget
+        self.wait_for_threads()
+
+    def test_a_body_that_never_ends_leaves_no_catalog_thread_behind_per_poll(self):
+        # The per-chunk deadline alone ends the thread: nothing else stops a body that drips for ever (httpx's per-phase timeout never fires).
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        self.drip_forever()
+        for _ in range(3):
+            response, took = self.timed_get_in_thread()  # bounded: a route with no deadline fails here instead of hanging the suite
+            self.assertEqual((response.status_code, response.json()["error"]), (502, "The catalog timed out."))
+            self.assertLess(took, self.BUDGET + 0.5)
+        self.wait_for_threads()  # within BUDGET + 1.5 s of the last answer: none of the 3 threads may be left, not even one
+        self.assertEqual(self.api._cache, {})
+
+    def test_a_waiter_that_does_not_get_the_lock_in_time_answers_like_a_timed_out_fetch(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        key = (self.api._origin_resolver(), "listings")
+        lock = self.api._locks.setdefault(key, __import__("threading").Lock())
+        self.assertTrue(lock.acquire(timeout=1))  # a holder that never lets go
+        try:
+            response, took = self.timed_get_in_thread()
+            self.assertLess(took, self.BUDGET + 0.5)
+            self.assertEqual((response.status_code, response.json()["error"]), (502, "The catalog timed out."))
+            self.assertEqual(self.upstream.requests, [], "a waiter that never held the lock made no request")
+            self.assertTrue(lock.locked(), "a waiter that never acquired the lock must not release it")
+        finally:
+            lock.release()
+        self.assertEqual(self.http.get("/api/plugins/positronick/catalog/listings").status_code, 200)  # the lock works again
+
+    def test_a_waiter_with_an_old_copy_serves_it_stale_when_the_lock_does_not_come(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        self.http.get("/api/plugins/positronick/catalog/listings")
+        self.api.age_cache(self.api.CACHE_TTL_SECONDS + 1)
+        lock = self.api._locks[(self.api._origin_resolver(), "listings")]
+        self.assertTrue(lock.acquire(timeout=1))
+        try:
+            response, took = self.timed_get_in_thread()
+        finally:
+            lock.release()
+        self.assertLess(took, self.BUDGET + 0.5)
+        self.assertTrue(response.json()["stale"])
+
+    def test_a_healthy_upstream_is_unaffected_by_a_short_budget(self):
+        self.api.CATALOG_TOTAL_SECONDS = self.BUDGET
+        response, took = self.timed_get()
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(took, 0.5)
+        self.wait_for_threads()
 
     # ---- origin -------------------------------------------------------------------------------------------------------
     def test_production_is_the_default_and_staging_is_only_the_one_known_value(self):

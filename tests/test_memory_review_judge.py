@@ -188,8 +188,8 @@ class JudgeRulesTest(JudgeCase):
         self.stage(self.patch_payload("Likes tea in the morning", "Prefers coffee"), origin="foreground")
         # an unreadable record
         directory = self.home() / "pending" / "memory"
-        (directory / "odd00001.json").write_text(json.dumps(
-            {"id": "odd00001", "subsystem": "memory", "action": "x", "summary": "", "origin": BG, "created_at": 1.0,
+        (directory / "0dd00001.json").write_text(json.dumps(
+            {"id": "0dd00001", "subsystem": "memory", "action": "x", "summary": "", "origin": BG, "created_at": 1.0,
              "payload": {"action": "frobnicate", "target": "memory"}}))
         result = self.mr.sweep("bot")
         self.assertEqual(self.calls, [])

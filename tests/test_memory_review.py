@@ -522,13 +522,13 @@ class SweepTest(ReviewCase):
         self.seed(["Lives in Rome"])
         directory = self.home() / "pending" / "memory"
         directory.mkdir(parents=True)
-        odd = {"id": "odd00001", "subsystem": "memory", "action": "frobnicate", "summary": "", "origin": BG,
+        odd = {"id": "0dd00001", "subsystem": "memory", "action": "frobnicate", "summary": "", "origin": BG,
                "created_at": 1.0, "payload": {"action": "frobnicate", "target": "memory"}}
-        (directory / "odd00001.json").write_text(json.dumps(odd))
+        (directory / "0dd00001.json").write_text(json.dumps(odd))
         result = self.mr.sweep("bot")
         self.assertEqual(result["decided"], [])
         self.assertIn("unreadable", result["held"][0]["reason"])
-        self.assertEqual(self.pending_ids(), ["odd00001"])
+        self.assertEqual(self.pending_ids(), ["0dd00001"])
 
     def test_11_limit_and_remaining(self):
         self.seed(["Lives in Rome"])
@@ -754,14 +754,14 @@ class LogAndRoutesTest(ReviewCase):
 
     def test_health_names_the_feature_and_the_version(self):
         body = self.http.get("/api/plugins/positronick/health").json()
-        self.assertEqual(body["version"], "0.8.2")
+        self.assertEqual(body["version"], "0.9.0")
         self.assertIn("memory_review", body["features"])
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm"])
 
     def test_versions_agree(self):
         text = (ROOT / "plugin.yaml").read_text()
-        self.assertIn("version: 0.8.2", text)
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.2")
+        self.assertIn("version: 0.9.0", text)
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.9.0")
 
     def test_schema_v4_is_additive_over_a_v3_database(self):
         self.meta.init_db()

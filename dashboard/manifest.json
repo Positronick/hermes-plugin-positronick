@@ -3,7 +3,7 @@
   "label": "Positronick",
   "description": "Positronick Agent companion: read-only catalog proxy plus plugin-owned ticket metadata (size, due, milestone), chat pins, and a loopback Anthropic proxy setting.",
   "icon": "Package",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "tab": { "path": "/positronick", "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"

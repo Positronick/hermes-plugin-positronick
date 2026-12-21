@@ -42,7 +42,7 @@ Routes:
                              (?profile=&days=1..365, default 30; 400 wrong_profile; 200 unsupported_schema; 503 state_unavailable; cached 60 s) (v0.8)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
-supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout, a size cap, and a cache (5 minutes
+supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout per phase and 8 s in total, a size cap, and a cache (5 minutes
 fresh; the last good copy up to a day old is served, marked stale, when positronick.com is unreachable).
 
 Documented surfaces only: FastAPI + httpx (both ship with Hermes). Handlers are plain `def`, which Hermes runs in a worker
@@ -67,11 +67,11 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.8.2"
-API_VERSION = 7
+PLUGIN_VERSION = "0.9.0"
+API_VERSION = 8
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm"]
 
 
 def _load_ticket_meta():
@@ -218,6 +218,22 @@ def _load_quota():
 quota = _load_quota()
 
 
+def _load_litellm():
+    """Load litellm.py by path, reusing sys.modules (it reuses the quota module loaded above; quota.build_answer reaches it the same way)."""
+    name = "positronick_litellm"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "litellm.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+litellm = _load_litellm()
+
+
 def _load_usage():
     """Load usage.py by path, reusing sys.modules (it reuses the quota module loaded above for its TeamClaude read and cache)."""
     name = "positronick_usage"
@@ -243,7 +259,9 @@ ORIGIN_ENV = "POSITRONICK_CATALOG_ORIGIN"
 
 CACHE_TTL_SECONDS = 300
 MAX_STALE_SECONDS = 24 * 60 * 60
-TIMEOUT_SECONDS = 8.0
+TIMEOUT_SECONDS = 8.0  # httpx's timeout, which is per phase (connect, each read, ...)
+CATALOG_TOTAL_SECONDS = 8.0  # one catalog request in TOTAL, lock wait included: under the app's 15 s read limit
+TIMED_OUT = "The catalog timed out."
 MAX_BYTES: Dict[str, int] = {"listings": 4 * 1024 * 1024, "skill-index": 1024 * 1024}
 
 # The only two things this plugin can fetch, by our own name for them. The caller never supplies a path.
@@ -299,10 +317,17 @@ def age_cache(seconds: float) -> None:
 
 
 def _hermes_version() -> str:
-    """Hermes's version from its public package metadata. A source checkout reports 0.0.0 there: that reads as "unknown".
+    """Hermes's version: ``hermes_cli.version_info.get_version_info().base_version`` first (since 1.0 the version lives in the install stamp, and the package
+    metadata is whatever an old install left: Alpha's 1.0.6 said 0.21.4), then the package metadata (0.23.x has no version_info), else "unknown". A source
+    checkout reports 0.0.0 in the metadata: that reads as "unknown". Each source is tried inside its own try: any failure moves on, never an error."""
+    try:
+        from hermes_cli.version_info import get_version_info
 
-    No Hermes internals are imported (catalog rule 9); the app already learns the real version from Hermes's own status route.
-    """
+        found = str(get_version_info().base_version or "").strip()
+        if found and found != "0.0.0":
+            return found
+    except Exception:  # noqa: BLE001 - an older Hermes has no version_info
+        pass
     try:
         from importlib.metadata import version
 
@@ -339,34 +364,68 @@ class _Refused(Exception):
         self.status = status
 
 
-def _fetch(origin: str, name: str) -> Any:
-    url = origin + UPSTREAM_PATHS[name]
-    try:
-        with _client_factory() as client:
-            with client.stream("GET", url) as response:
-                if 300 <= response.status_code < 400:
-                    raise _Refused("The catalog redirected, which is not followed.")
-                if response.status_code != 200:
-                    raise _Refused(f"The catalog answered {response.status_code}.", 404 if response.status_code == 404 else 502)
-                if "application/json" not in response.headers.get("content-type", "").lower():
-                    raise _Refused("The catalog answered an unexpected content type.")
-                declared = response.headers.get("content-length")
-                cap = MAX_BYTES[name]
-                if declared and declared.isdigit() and int(declared) > cap:
+def _fetch_body(factory: Callable[[], httpx.Client], url: str, cap: int, deadline: float) -> bytearray:
+    """The body (at most ``cap`` bytes) of one GET, no redirect. Runs in ``_fetch``'s worker thread and hands its result to nobody but that call's own ``box``."""
+    body = bytearray()
+    with factory() as client:
+        with client.stream("GET", url) as response:
+            if 300 <= response.status_code < 400:
+                raise _Refused("The catalog redirected, which is not followed.")
+            if response.status_code != 200:
+                raise _Refused(f"The catalog answered {response.status_code}.", 404 if response.status_code == 404 else 502)
+            if "application/json" not in response.headers.get("content-type", "").lower():
+                raise _Refused("The catalog answered an unexpected content type.")
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > cap:
+                raise _Refused("The catalog answer is too large.")
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if len(body) > cap:
                     raise _Refused("The catalog answer is too large.")
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    body.extend(chunk)
-                    if len(body) > cap:
-                        raise _Refused("The catalog answer is too large.")
-    except _Refused:
-        raise
-    except httpx.TimeoutException:
-        raise _Refused("The catalog timed out.") from None
-    except httpx.HTTPError:
+                if time.monotonic() > deadline:
+                    raise _Refused(TIMED_OUT)
+    return body
+
+
+def _fetch(origin: str, name: str, deadline: Optional[float] = None) -> Any:
+    """One catalog GET in ``CATALOG_TOTAL_SECONDS`` in TOTAL (or until ``deadline``, a ``time.monotonic()`` value, when the caller has spent part of the budget).
+
+    httpx's timeout is per phase: a host that sends a byte every few seconds never trips it. So the GET runs in a daemon worker thread that the caller waits for at
+    most the budget, and the body loop checks the same deadline per chunk. A thread left behind stops at its next chunk or at httpx's per-phase timeout; it writes
+    only into its own local ``box``, which nobody reads after the deadline, and it never touches the cache (``_read`` writes it, after this returns)."""
+    own = time.monotonic() + CATALOG_TOTAL_SECONDS
+    deadline = own if deadline is None else min(own, deadline)
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _Refused(TIMED_OUT)
+    url = origin + UPSTREAM_PATHS[name]
+    cap = MAX_BYTES[name]
+    factory = _client_factory  # read here, in the caller: a thread left behind never looks at a seam that was changed later
+    done = threading.Event()
+    box: Dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["body"] = _fetch_body(factory, url, cap, deadline)
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller, which turns it into fixed text
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=work, name="positronick-catalog-get", daemon=True).start()
+    if not done.wait(left):
+        raise _Refused(TIMED_OUT)
+    error = box.get("error")
+    if isinstance(error, _Refused):
+        raise error
+    if isinstance(error, httpx.TimeoutException):
+        raise _Refused(TIMED_OUT) from None
+    if isinstance(error, httpx.HTTPError):
         raise _Refused("Could not reach the catalog.") from None
+    if error is not None:
+        raise error
     try:
-        return json.loads(bytes(body))
+        return json.loads(bytes(box["body"]))
     except ValueError:
         raise _Refused("The catalog answer is not valid JSON.") from None
 
@@ -386,23 +445,30 @@ def _answer(origin: str, entry: Dict[str, Any], *, cached: bool, stale: bool) ->
 def _read(name: str) -> JSONResponse:
     origin = _origin_resolver()
     key = (origin, name)
+    deadline = time.monotonic() + CATALOG_TOTAL_SECONDS  # one budget for the lock wait and the fetch together
     with _guard:
         lock = _locks.setdefault(key, threading.Lock())
-    with lock:  # concurrent misses wait here and then find the cache filled: one upstream request
+    acquired = lock.acquire(timeout=max(0.0, deadline - time.monotonic()))  # concurrent misses wait here and then find the cache filled: one upstream request
+    try:
         entry = _cache.get(key)
         now = time.time()
         if entry and now - entry["at"] < CACHE_TTL_SECONDS:
             return JSONResponse(_answer(origin, entry, cached=True, stale=False))
         try:
-            data = _fetch(origin, name)
+            if not acquired:  # the holder is still fetching (a dripping host): this waiter answers like a fetch that timed out
+                raise _Refused(TIMED_OUT)
+            data = _fetch(origin, name, deadline)
         except _Refused as refused:
             if entry and now - entry["at"] < MAX_STALE_SECONDS and refused.status != 404:
                 return JSONResponse(_answer(origin, entry, cached=True, stale=True))
             return JSONResponse({"ok": False, "status": refused.status, "error": refused.message, "origin": origin}, status_code=refused.status)
         entry = {"json": data, "at": time.time()}
-        with _guard:
+        with _guard:  # the only cache write, here in the caller after the wait: a thread left behind never writes an entry
             _cache[key] = entry
         return JSONResponse(_answer(origin, entry, cached=False, stale=False))
+    finally:
+        if acquired:
+            lock.release()
 
 
 @router.get("/catalog/listings")

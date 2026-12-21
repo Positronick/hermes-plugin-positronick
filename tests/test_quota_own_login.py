@@ -1,7 +1,6 @@
 """Quota 0.8.1 safety fixes (review t_75f04fc8, M1-M3): only a HERMES-OWNED login is ever read through a stock resolver that can refresh.
 
-* M1: a SuperGrok ``not_connected`` row obeys the 300 s floor (stock's ``resolve_xai_http_credentials`` runs ``select()``, which refreshes and saves).
-* M2: a named profile never borrows the root's xAI grant: no resolver call unless THIS home's own ``auth.json`` holds an xAI login.
+* M1 / M2 (SuperGrok: no resolver, own home only) are replaced in 0.9.0 (A2): see ``test_quota_xai_codex.py``; no resolver is called at all any more.
 * M3: Claude on a non-TeamClaude route calls stock's fetcher only with a Hermes-owned credential; Claude Code's own login file alone is not one.
 
 Nothing here reaches the network or a real login: every upstream is a stub, every home is a temp dir outside ``~/.hermes``, ``auth.json`` files are fixtures.
@@ -14,18 +13,11 @@ _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import _live_home_guard  # noqa: E402,F401  (first: refuses a run whose plugin DB would be the live one)
 import json
 import os
-import pathlib
 import shutil
 import tempfile
 import unittest
 
-from test_quota import CLAUDE_OWNED_TOKEN, GROK_BILLING, GROK_URL, TOKEN, QuotaCase, json_response, load_api, snapshot, window  # noqa: E402
-
-NO_XAI = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}  # what stock answers with no xAI OAuth login
-
-
-def xai_row():
-    return {"id": "x1", "label": "x", "auth_type": "oauth", "priority": 0, "source": "manual", "access_token": TOKEN, "refresh_token": "rt-" + TOKEN}
+from test_quota import CLAUDE_OWNED_TOKEN, TOKEN, QuotaCase, json_response, load_api, snapshot, window  # noqa: E402
 
 
 def write_auth(home, store):
@@ -35,7 +27,7 @@ def write_auth(home, store):
 
 
 class HomesCase(QuotaCase):
-    """A temp Hermes root plus a named-profile home under it, the real ``_default_xai_own`` / ``_default_claude_owned`` and no stub of the pool reads."""
+    """A temp Hermes root plus a named-profile home under it, the real ``_default_claude_owned`` and no stub of the pool reads."""
 
     def setUp(self):
         super().setUp()
@@ -51,9 +43,8 @@ class HomesCase(QuotaCase):
         os.environ["HERMES_HOME"] = self.root  # never unset: a later mkdtemp with no HERMES_HOME would be judged against the live home by the guard
         os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self.root, "claude")  # never the real ~/.claude
         # the real checks (QuotaCase's own cleanup puts the originals back)
-        self.quota._xai_own, self.quota._claude_owned, self.quota._presence = (self.quota._default_xai_own, self.quota._default_claude_owned,
-                                                                              self.quota._default_presence)
-        self.quota._claude_token = self.quota._default_claude_token
+        self.quota._claude_owned, self.quota._presence = self.quota._default_claude_owned, self.quota._default_presence
+        self.quota._claude_accounts = self.quota._default_claude_accounts
 
     def use(self, home):
         os.environ["HERMES_HOME"] = home
@@ -66,132 +57,6 @@ class HomesCase(QuotaCase):
     def put_pool(self, home, rows):
         """A real auth.json under ``home`` that stock's ``read_credential_pool`` reads (the pool rows of anthropic)."""
         write_auth(home, {"version": 1, "credential_pool": {"anthropic": rows}})
-
-
-class XaiFloorTest(QuotaCase):
-    """M1: no bypass for SuperGrok."""
-
-    def test_xai_not_connected_polled_10_times_in_60_s_with_refresh_calls_the_resolver_once(self):
-        self.creds = dict(NO_XAI)  # the stub answers {"provider": "xai"}: stock found no xAI OAuth login
-        for _ in range(10):
-            self.get(refresh=1)
-            self.clock.advance(6)
-        self.assertEqual(self.creds_calls.count(1), 1)
-        self.assertEqual(self.net.requests, [])
-
-    def test_the_resolver_runs_again_after_the_floor(self):
-        self.creds = dict(NO_XAI)
-        self.get()
-        self.clock.advance(299)
-        self.get(refresh=1)
-        self.assertEqual(self.creds_calls.count(1), 1)
-        self.clock.advance(2)
-        self.get(refresh=1)
-        self.assertEqual(self.creds_calls.count(1), 2)
-
-    def test_a_login_that_appears_in_the_own_auth_json_is_read_at_once(self):
-        self.xai_own = {"pool": False, "state": False, "token": False}
-        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
-        self.assertEqual(self.creds_calls, [], "no own login: no resolver call at all (M2)")
-        self.clock.advance(10)
-        self.xai_own = {"pool": True, "state": True, "token": True}
-        self.present["xai-oauth"] = {"pool": True, "token": True}  # the presence stub: absent -> present
-        self.login_xai()
-        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
-        self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "ok")
-        self.assertEqual((self.creds_calls.count(1), len(self.net.calls(GROK_URL))), (1, 1))
-
-    def test_a_presence_that_was_already_there_does_not_reopen_the_floor(self):
-        self.creds = dict(NO_XAI)
-        self.present["xai-oauth"] = {"pool": True}  # an own row that stock could not use (a failed refresh): not_connected, present at that read
-        for _ in range(10):
-            self.get(refresh=1)
-            self.clock.advance(6)
-        self.assertEqual(self.creds_calls.count(1), 1)
-
-
-class XaiOwnHomeTest(HomesCase):
-    """M2: the grant must be in THIS home's own auth.json."""
-
-    def setUp(self):
-        super().setUp()
-        self.creds = dict(NO_XAI)
-        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
-        write_auth(self.root, {"version": 1, "credential_pool": {"xai-oauth": [xai_row()]},
-                               "providers": {"xai-oauth": {"tokens": {"access_token": TOKEN, "refresh_token": "rt-" + TOKEN}}}})  # the ROOT holds a grant
-
-    def test_a_named_profile_with_an_empty_auth_json_makes_no_resolver_call_and_is_not_connected(self):
-        write_auth(self.profile, {"version": 1})
-        self.use(self.profile)
-        self.login_xai()  # even a resolver that WOULD answer (stock's would, with the root's grant) is never asked
-        for _ in range(3):
-            row = self.row(self.get(refresh=1), "xai-oauth")
-            self.clock.advance(400)
-        self.assertEqual((row["state"], row["connected"], row["windows"]), ("not_connected", False, []))
-        self.assertEqual(self.creds_calls, [])
-        self.assertEqual(self.net.requests, [])
-
-    def test_a_named_profile_with_no_auth_json_at_all_is_the_same(self):
-        self.use(self.profile)
-        self.login_xai()
-        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
-        self.assertEqual((self.creds_calls, self.net.requests), ([], []))
-
-    def test_stock_would_have_lent_the_root_grant_to_the_profile(self):  # pins the premise: read_credential_pool falls back to the root, our own read does not
-        from hermes_cli.auth import read_credential_pool
-        write_auth(self.profile, {"version": 1})
-        self.use(self.profile)
-        self.assertTrue(read_credential_pool("xai-oauth"), "stock's read borrows the root's rows")
-        self.assertEqual(self.quota._default_xai_own(), {"pool": False, "state": False, "token": False})
-        self.assertEqual(self.quota._default_presence("xai-oauth"), {"pool": False, "token": False})
-
-    def test_a_profile_with_its_own_xai_row_still_reads(self):
-        write_auth(self.profile, {"version": 1, "credential_pool": {"xai-oauth": [xai_row()]}})
-        self.use(self.profile)
-        self.login_xai()
-        row = self.row(self.get(), "xai-oauth")
-        self.assertEqual((row["state"], row["connected"]), ("ok", True))
-        self.assertEqual((self.creds_calls.count(1), len(self.net.calls(GROK_URL))), (1, 1))
-
-    def test_a_profile_with_its_own_provider_state_still_reads(self):
-        write_auth(self.profile, {"version": 1, "providers": {"xai-oauth": {"tokens": {"access_token": TOKEN}}}})
-        self.use(self.profile)
-        self.login_xai()
-        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
-
-    def test_the_root_itself_with_its_own_grant_reads(self):
-        self.use(self.root)
-        self.login_xai()
-        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
-
-    def test_a_broken_or_odd_auth_json_is_no_login_and_no_resolver_call(self):
-        self.use(self.profile)
-        self.login_xai()
-        for text in ("{ not json", "[]", "null", json.dumps({"credential_pool": {"xai-oauth": "x"}, "providers": {"xai-oauth": []}}),
-                     json.dumps({"credential_pool": {"xai-oauth": []}, "providers": {"xai-oauth": {}}})):
-            with open(os.path.join(self.profile, "auth.json"), "w") as handle:
-                handle.write(text)
-            self.quota.reset()
-            self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected", text)
-        self.assertEqual(self.creds_calls, [])
-
-    def test_an_own_xai_check_that_raises_is_no_resolver_call(self):
-        self.login_xai()
-        self.quota._xai_own = lambda: (_ for _ in ()).throw(RuntimeError("boom " + TOKEN))
-        response = self.get()
-        self.assertEqual(self.row(response, "xai-oauth")["state"], "not_connected")
-        self.assertEqual(self.creds_calls, [])
-        self.assertNotIn(TOKEN, response.text)
-
-    def test_the_own_read_leaves_auth_json_untouched_and_keeps_no_token(self):
-        path = os.path.join(self.profile, "auth.json")
-        write_auth(self.profile, {"version": 1, "credential_pool": {"xai-oauth": [xai_row()]}})
-        before = pathlib.Path(path).read_bytes()
-        self.use(self.profile)
-        found = self.quota._default_xai_own()
-        self.assertEqual(pathlib.Path(path).read_bytes(), before)
-        self.assertTrue(all(isinstance(v, bool) for v in found.values()))
-        self.assertNotIn(TOKEN, json.dumps(found))
 
 
 class ClaudeOwnedLoginTest(QuotaCase):
@@ -230,7 +95,7 @@ class ClaudeOwnedLoginTest(QuotaCase):
             self.assertNotIn(CLAUDE_OWNED_TOKEN, repr([getattr(entry, name, None) for name in type(entry).__slots__]))
 
     def test_an_owned_check_that_raises_fails_closed(self):
-        self.quota._claude_token = lambda: (_ for _ in ()).throw(RuntimeError("boom " + TOKEN))
+        self.quota._claude_accounts = lambda: (_ for _ in ()).throw(RuntimeError("boom " + TOKEN))
         self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 20.0)])
         response = self.get()
         self.assertEqual(self.row(response, "anthropic")["state"], "not_connected")
@@ -339,10 +204,13 @@ class ClaudeRealOwnedTest(HomesCase):
         self.assertEqual(self.anthropic()["state"], "not_connected")
         self.assertEqual(self.claude_calls(), [])
 
-    def test_an_exhausted_row_and_a_row_with_no_token_are_not_owned_either(self):
-        self.put_pool(self.root, [self.oauth_row(last_status="exhausted"), self.oauth_row(id="b", access_token=""), self.oauth_row(id="c", access_token=None)])
+    def test_a_row_with_no_token_is_not_owned_but_an_exhausted_one_is_read_with_its_own_key(self):  # 0.9.0 (D4): exhausted is cooling down, not dead
+        self.put_pool(self.root, [self.oauth_row(id="b", access_token=""), self.oauth_row(id="c", access_token=None)])
         self.assertEqual(self.anthropic()["state"], "not_connected")
         self.assertEqual(self.claude_calls(), [])
+        self.quota.reset()
+        self.put_pool(self.root, [self.oauth_row(last_status="exhausted")])
+        self.assertEqual((self.anthropic()["state"], self.fetch_keys), ("ok", [self.oauth_row()["access_token"]]))
 
     def test_a_dead_row_is_skipped_and_the_next_usable_row_is_the_one_passed(self):
         self.put_pool(self.root, [self.oauth_row(last_status="dead"), self.oauth_row(id="b", access_token="sk-ant-oat-FIXTURE-SECOND")])
@@ -421,72 +289,6 @@ class DefaultFetcherExplicitKeyTest(unittest.TestCase):
         with self.assertRaises(ImportError):
             self.quota._default_usage_fetcher("anthropic", lambda exc: None, api_key="sk-ant-oat-K")
         self.assertEqual(seen, [])
-
-
-class XaiTokenlessBlockTest(HomesCase):
-    """F1: stock's own quarantine leaves ``providers.xai-oauth = {tokens: {}, last_auth_error}`` in a profile; that is no login."""
-
-    QUARANTINED = {"version": 1, "providers": {"xai-oauth": {"tokens": {}, "last_auth_error": {"code": "invalid_grant", "relogin_required": True,
-                                                                                            "at": "2026-12-14T10:00:00Z"}}}}
-
-    def setUp(self):
-        super().setUp()
-        self.creds = dict(NO_XAI)
-        self.login_xai()
-        write_auth(self.root, {"version": 1, "credential_pool": {"xai-oauth": [xai_row()]}})  # the ROOT holds a grant
-        write_auth(self.profile, self.QUARANTINED)
-        self.use(self.profile)
-
-    def test_a_tokenless_own_block_makes_no_resolver_call_and_is_not_connected(self):
-        for _ in range(3):
-            row = self.row(self.get(refresh=1), "xai-oauth")
-            self.clock.advance(400)
-        self.assertEqual((row["state"], row["connected"], row["windows"]), ("not_connected", False, []))
-        self.assertEqual((self.creds_calls, self.net.requests), ([], []))
-
-    def test_own_state_is_true_but_it_is_no_login(self):
-        self.assertEqual(self.quota._default_xai_own(), {"pool": False, "state": True, "token": False})
-        self.assertEqual(self.quota._default_presence("xai-oauth"), {"pool": False, "token": False})
-
-    def test_an_empty_own_pool_list_next_to_the_block_is_the_same(self):
-        write_auth(self.profile, {**self.QUARANTINED, "credential_pool": {"xai-oauth": []}})
-        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
-        self.assertEqual(self.creds_calls, [])
-
-    def test_the_block_with_a_token_put_back_by_a_new_login_reads(self):
-        self.net.routes[GROK_URL] = json_response(GROK_BILLING)
-        write_auth(self.profile, {"version": 1, "providers": {"xai-oauth": {"tokens": {"access_token": TOKEN}, "last_auth_error": {"relogin_required": True}}}})
-        self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "ok")
-        self.assertEqual(self.creds_calls.count(1), 1)
-
-
-class OwnHomeLoginHealthTest(HomesCase):
-    """F1's blue note: ``_hermes_login`` reads xAI pool rows and state from THIS home's own ``auth.json``, never the root's."""
-
-    def setUp(self):
-        super().setUp()
-        self.creds = dict(NO_XAI)
-        self.root_marker = {"tokens": {}, "last_auth_error": {"code": "invalid_grant", "relogin_required": True, "at": "2026-12-11T14:39:00Z"}}
-        write_auth(self.root, {"version": 1, "providers": {"xai-oauth": self.root_marker},
-                               "credential_pool": {"xai-oauth": [dict(xai_row(), last_status="dead", last_status_at=1.0e9, last_error_reason="refresh_failed")]}})
-        write_auth(self.profile, {"version": 1})
-
-    def login(self, home):
-        self.use(home)
-        self.quota.reset()
-        return self.row(self.get(), "xai-oauth")["login"]
-
-    def test_a_bot_with_no_xai_login_does_not_show_the_roots_relogin_alert(self):
-        self.assertEqual(self.login(self.profile)["state"], "unknown")
-
-    def test_the_root_itself_shows_its_own_dead_row(self):
-        self.assertEqual(self.login(self.root)["state"], "relogin")
-
-    def test_the_default_readers_for_xai_are_own_home_and_the_others_stay_stock(self):
-        self.use(self.profile)
-        self.assertEqual((self.quota._default_pool_entries("xai-oauth"), self.quota._default_auth_state("xai-oauth")), ([], None))
-        write_auth(self.profile, {"version": 1, "credential_pool": {"xai-oauth": [xai_row(), "junk"]}, "providers": {"xai-oauth": {"tokens": {}}}})
-        self.assertEqual((len(self.quota._default_pool_entries("xai-oauth")), self.quota._default_auth_state("xai-oauth")), (1, {"tokens": {}}))
 
 
 if __name__ == "__main__":

@@ -434,12 +434,12 @@ class RoutesTest(TempHome):
     def put(self, pin_id, body):
         return self.http.put(f"{self.base}/pins/{pin_id}", json=body)
 
-    def test_health_reports_api_7_and_the_features(self):
+    def test_health_reports_api_8_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 7)
-        self.assertEqual(body["version"], "0.8.2")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"])
+        self.assertEqual(body["api"], 8)
+        self.assertEqual(body["version"], "0.9.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm"])
 
     def test_put_and_get_round_trip(self):
         response = self.put(pid(1), pin_fields(row_id=2, note="n"))

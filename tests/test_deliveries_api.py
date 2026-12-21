@@ -91,15 +91,15 @@ class DeliveriesApiTest(unittest.TestCase):
         self.assertEqual(response.json(), {"delivery_id": delivery_id, "status": None})
 
     # ---- health ---------------------------------------------------------------------------------------------------
-    def test_health_lists_bot_delivery_and_reports_0_8_2_api_7(self):
+    def test_health_lists_bot_delivery_and_reports_0_9_0_api_8(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual(body["version"], "0.8.2")
-        self.assertEqual(body["api"], 7)
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"])
+        self.assertEqual(body["version"], "0.9.0")
+        self.assertEqual(body["api"], 8)
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm"])
 
-    def test_the_manifest_and_plugin_yaml_say_0_8_2(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.8.2")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.8\.2$")
+    def test_the_manifest_and_plugin_yaml_say_0_9_0(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.9.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.9\.0$")
 
     # ---- the owner ------------------------------------------------------------------------------------------------
     def test_the_owner_gets_the_status_from_to_and_the_record_files_mtime(self):
