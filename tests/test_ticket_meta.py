@@ -235,12 +235,12 @@ class RoutesTest(TempHome):
     def put(self, board, task_id, body):
         return self.http.put(f"{self.base}/ticket-meta/{board}/{task_id}", json=body)
 
-    def test_health_reports_api_7_and_the_features(self):
+    def test_health_reports_api_8_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 7)
-        self.assertEqual(body["version"], "0.8.2")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage"])
+        self.assertEqual(body["api"], 8)
+        self.assertEqual(body["version"], "0.9.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "needs_you"])
 
     def test_get_is_empty_before_anything_is_set(self):
         response = self.http.get(f"{self.base}/ticket-meta", params={"board": "scout"})

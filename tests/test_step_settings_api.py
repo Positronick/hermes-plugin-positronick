@@ -195,9 +195,9 @@ class RoutesTest(unittest.TestCase):
 
     def test_health_is_the_v0_8_answer(self):
         body = self.http.get("/api/plugins/positronick/health").json()
-        self.assertEqual(body["api"], 7)
+        self.assertEqual(body["api"], 8)
         self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery",
-                                            "app_chats", "plan_mode", "quota", "usage"])
+                                            "app_chats", "plan_mode", "quota", "usage", "needs_you"])
 
 
 if __name__ == "__main__":
