@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.11.0)
+# hermes-plugin-positronick (v0.11.1)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -28,6 +28,7 @@ Positronick Agent's companion plugin for Hermes.
   own `auth.json`; Claude's numbers come only from a Hermes-owned token passed to stock explicitly. See "The three sources" and "Login health".
 - **v0.10.0**: merges the 0.9.0 accounts / LiteLLM work with **Needs you**; api stays 8 and both sides' features are listed by `/health` (`quota_accounts`, `litellm`, `needs_you`).
 - **v0.11.0**: removes the unused step features (step settings, board digest, step journal and step cap: `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`) with their routes, hooks, tables' creation code, tests and README parts; existing stored data is left alone (no table is dropped, `steps.db` is not deleted). The proxy runtime now wraps the four Hermes functions only while a proxy setting is stored, and installs them when one is saved later; with no setting they are the stock originals. `plan_mode.py` reads sessions through Hermes's public `persistence_assembly` reader instead of `hermes_state` (its route projection still uses `persistence.gateway.routing.gateway_runtime`, which `hermes plugins validate` lists as a private core import). `api` stays 8.
+- **v0.11.1**: the dashboard API loads every helper from its own plugin folder even when the gateway's `sys.modules` already holds another version's copies (bot profiles on an older plugin register the same `positronick_*` helper names); its private copies do not touch the bot modules, so `GET /quota` and `GET /usage` work when bots run another version. `api` stays 8.
 - **v0.9** adds **Needs you**: one list of the kanban cards that wait on the person (blocked with kind `needs_input`) across every board, and
   an answer that is written as a comment and unblocks the card through Hermes's own kanban calls. Two REST routes, `needs_you.py`, and the
   plugin's first desktop half, `desktop/plugin.js` (a page in Hermes Desktop). No bot tool, no hook. `api` is 8. See "Needs you (v0.9)".
@@ -37,7 +38,7 @@ Install it from GitHub by `owner/repo` (or the full `https://github.com/Positron
 A commit cannot name its own sha, so look up the sha of the release tag first:
 
 ```sh
-git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.11.0   # the 40-hex sha is the first column
+git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.11.1   # the 40-hex sha is the first column
 hermes plugins install Positronick/hermes-plugin-positronick --ref <that full sha> --force --enable
 hermes gateway restart
 ```

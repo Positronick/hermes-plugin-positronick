@@ -81,9 +81,16 @@ _TARGETS = ("memory", "user")
 _ORIGIN = "background_review"  # the only origin this sweep decides: a person's own staged write is theirs to review
 
 
+def _sibling_module_name(filename: str) -> str:
+    """Sibling module name under this module's prefix (``positronick_<stem>``, or the API's folder-private prefix when it loaded private copies)."""
+    own = Path(__file__).stem
+    prefix = __name__[:-len(own)] if __name__.endswith(own) else "positronick_"
+    return prefix + Path(filename).stem
+
+
 def _load_ticket_meta():
     """Load ticket_meta.py by path (same module name and path as the dashboard and the other helpers)."""
-    name = "positronick_ticket_meta"
+    name = _sibling_module_name("ticket_meta.py")
     if name in sys.modules:
         return sys.modules[name]
     path = Path(__file__).resolve().parent / "ticket_meta.py"

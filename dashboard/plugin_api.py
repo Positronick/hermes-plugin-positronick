@@ -50,6 +50,7 @@ module (pure stdlib sqlite3) is loaded by file path because Hermes loads this fi
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import logging
@@ -66,19 +67,57 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.11.0"
+PLUGIN_VERSION = "0.11.1"
 API_VERSION = 8
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
 FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"]
 
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+HELPER_FILES = ("ticket_meta.py", "pins.py", "app_chats.py", "plan_mode.py", "proxy_settings.py", "proxy_runtime.py",
+                "quota.py", "litellm.py", "usage.py", "needs_you.py", "memory_review.py", "delivery_watch.py")
 
-def _load_ticket_meta():
-    """Load ticket_meta.py by path (Hermes loads this file outside a package), reusing sys.modules."""
-    name = "positronick_ticket_meta"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "ticket_meta.py"
+
+def _is_own_helper(module: Any, filename: str) -> bool:
+    """True when *module* was loaded from this plugin folder's *filename*."""
+    file = getattr(module, "__file__", None)
+    if not file:
+        return False
+    try:
+        return Path(file).resolve() == (PLUGIN_DIR / filename).resolve()
+    except OSError:
+        return False
+
+
+def _helper_namespace() -> str:
+    """Module-name prefix for this API's helpers.
+
+    Shared names (``positronick_ticket_meta`` ...) are used when nothing else holds them, so the test suite and the plugin half share one
+    copy as before. When another plugin version (a bot profile's older copy in the gateway) already holds a shared name, this API uses
+    its own folder-private names for every helper (``positronick__<folder id>__ticket_meta`` ...): it never returns or overwrites the other
+    version's module objects.
+    """
+    for filename in HELPER_FILES:
+        canonical = "positronick_" + Path(filename).stem
+        if canonical in sys.modules and not _is_own_helper(sys.modules.get(canonical), filename):
+            digest = hashlib.sha1(str(PLUGIN_DIR).encode("utf-8")).hexdigest()[:10]
+            return f"positronick__{digest}__"
+    return "positronick_"
+
+
+HELPER_NAMESPACE = _helper_namespace()
+
+
+def _load_helper(filename: str):
+    """Load a helper file from this plugin folder by path (Hermes loads this file outside a package).
+
+    A cached module is reused only when it came from this folder and this API's namespace; helpers load each other under the same
+    prefix (see their ``_sibling_module_name``)."""
+    name = HELPER_NAMESPACE + Path(filename).stem
+    module = sys.modules.get(name)
+    if module is not None and _is_own_helper(module, filename):
+        return module
+    path = PLUGIN_DIR / filename
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -86,171 +125,20 @@ def _load_ticket_meta():
     return module
 
 
-def _load_pins():
-    """Load pins.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
-    name = "positronick_pins"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "pins.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_proxy_settings():
-    """Load proxy_settings.py by path, reusing sys.modules (it reuses ticket_meta too)."""
-    name = "positronick_proxy_settings"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "proxy_settings.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_memory_review():
-    """Load memory_review.py by path, reusing sys.modules (it reuses ticket_meta too)."""
-    name = "positronick_memory_review"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "memory_review.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_app_chats():
-    """Load app_chats.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
-    name = "positronick_app_chats"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "app_chats.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_delivery_watch():
-    """Load delivery_watch.py by path, reusing sys.modules (the plugin's register() loads the same copy; it needs no other helper)."""
-    name = "positronick_delivery_watch"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "delivery_watch.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_plan_mode():
-    """Load plan_mode.py by path, reusing sys.modules (it reuses the ticket_meta and app_chats modules loaded above)."""
-    name = "positronick_plan_mode"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "plan_mode.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_proxy_runtime():
-    """Load proxy_runtime.py by path, reusing sys.modules (it reuses proxy_settings.py lazily)."""
-    name = "positronick_proxy_runtime"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "proxy_runtime.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-ticket_meta = _load_ticket_meta()
-pins = _load_pins()
-app_chats = _load_app_chats()
-plan_mode = _load_plan_mode()
-proxy_settings = _load_proxy_settings()
-proxy_runtime = _load_proxy_runtime()
-
-
-def _load_quota():
-    """Load quota.py by path, reusing sys.modules (pure stdlib + httpx; it reaches Hermes only through lazy imports inside its readers)."""
-    name = "positronick_quota"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "quota.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-quota = _load_quota()
-
-
-def _load_litellm():
-    """Load litellm.py by path, reusing sys.modules (it reuses the quota module loaded above; quota.build_answer reaches it the same way)."""
-    name = "positronick_litellm"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "litellm.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-litellm = _load_litellm()
-
-
-def _load_usage():
-    """Load usage.py by path, reusing sys.modules (it reuses the quota module loaded above for its TeamClaude read and cache)."""
-    name = "positronick_usage"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "usage.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-usage = _load_usage()
-
-
-def _load_needs_you():
-    """Load needs_you.py by path, reusing sys.modules (pure stdlib; it reaches stock's kanban only through imports inside its functions)."""
-    name = "positronick_needs_you"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "needs_you.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-needs_you = _load_needs_you()
-memory_review = _load_memory_review()
+ticket_meta = _load_helper("ticket_meta.py")
+pins = _load_helper("pins.py")
+app_chats = _load_helper("app_chats.py")
+plan_mode = _load_helper("plan_mode.py")
+proxy_settings = _load_helper("proxy_settings.py")
+proxy_runtime = _load_helper("proxy_runtime.py")
+quota = _load_helper("quota.py")
+litellm = _load_helper("litellm.py")
+usage = _load_helper("usage.py")
+needs_you = _load_helper("needs_you.py")
+memory_review = _load_helper("memory_review.py")
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
-delivery_watch = _load_delivery_watch()
+delivery_watch = _load_helper("delivery_watch.py")
 
 PRODUCTION_ORIGIN = "https://positronick.com"
 STAGING_ORIGIN = "https://positronick.ns.midika.it"

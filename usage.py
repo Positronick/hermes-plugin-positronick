@@ -59,9 +59,16 @@ REQUIRED: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def _sibling_module_name(filename: str) -> str:
+    """Sibling module name under this module's prefix (``positronick_<stem>``, or the API's folder-private prefix when it loaded private copies)."""
+    own = Path(__file__).stem
+    prefix = __name__[:-len(own)] if __name__.endswith(own) else "positronick_"
+    return prefix + Path(filename).stem
+
+
 def _load_quota():
-    """quota.py by path, reusing sys.modules (plugin_api loads it first; this is for a caller that did not)."""
-    name = "positronick_quota"
+    """quota.py by path, reusing sys.modules under this module's prefix (plugin_api loads it first; this is for a caller that did not)."""
+    name = _sibling_module_name("quota.py")
     if name in sys.modules:
         return sys.modules[name]
     path = Path(__file__).resolve().parent / "quota.py"
@@ -76,8 +83,8 @@ quota = _load_quota()
 
 
 def _load_litellm():
-    """litellm.py by path, reusing sys.modules (plugin_api loads it first; this is for a caller that did not)."""
-    name = "positronick_litellm"
+    """litellm.py by path, reusing sys.modules under this module's prefix (plugin_api loads it first; this is for a caller that did not)."""
+    name = _sibling_module_name("litellm.py")
     if name in sys.modules:
         return sys.modules[name]
     path = Path(__file__).resolve().parent / "litellm.py"

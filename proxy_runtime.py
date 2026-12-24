@@ -170,8 +170,15 @@ def current_profile() -> str:
         return "default"
 
 
+def _sibling_module_name(filename: str) -> str:
+    """Sibling module name under this module's prefix (``positronick_<stem>``, or the API's folder-private prefix when it loaded private copies)."""
+    own = Path(__file__).stem
+    prefix = __name__[:-len(own)] if __name__.endswith(own) else "positronick_"
+    return prefix + Path(filename).stem
+
+
 def _load_settings_module():
-    name = "positronick_proxy_settings"
+    name = _sibling_module_name("proxy_settings.py")
     if name in sys.modules:
         return sys.modules[name]
     path = PLUGIN_DIR / "proxy_settings.py"
