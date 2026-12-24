@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.10)
+# hermes-plugin-positronick (v0.10.0)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -36,7 +36,7 @@ Install it from GitHub by `owner/repo` (or the full `https://github.com/Positron
 A commit cannot name its own sha, so look up the sha of the release tag first:
 
 ```sh
-git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.9.0   # the 40-hex sha is the first column
+git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.10.0   # the 40-hex sha is the first column
 hermes plugins install Positronick/hermes-plugin-positronick --ref <that full sha> --force --enable
 hermes gateway restart
 ```
