@@ -68,8 +68,16 @@ MAX_QUESTIONS = 5
 MAX_QUESTION = 400
 
 
-def _load_helper(name: str, filename: str):
-    """Load a sibling module by path (Hermes loads a plugin's files outside a package), reusing sys.modules."""
+def _sibling_module_name(filename: str) -> str:
+    """Sibling module name under this module's prefix (``positronick_<stem>``, or the API's folder-private prefix when it loaded private copies)."""
+    own = Path(__file__).stem
+    prefix = __name__[:-len(own)] if __name__.endswith(own) else "positronick_"
+    return prefix + Path(filename).stem
+
+
+def _load_helper(filename: str):
+    """Load a sibling module by path (Hermes loads a plugin's files outside a package), reusing sys.modules under this module's prefix."""
+    name = _sibling_module_name(filename)
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / filename)
@@ -79,8 +87,8 @@ def _load_helper(name: str, filename: str):
     return module
 
 
-ticket_meta = _load_helper("positronick_ticket_meta", "ticket_meta.py")
-app_chats = _load_helper("positronick_app_chats", "app_chats.py")
+ticket_meta = _load_helper("ticket_meta.py")
+app_chats = _load_helper("app_chats.py")
 
 
 @contextmanager

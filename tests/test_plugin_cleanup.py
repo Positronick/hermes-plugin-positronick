@@ -84,13 +84,13 @@ class RemovedFeaturesTest(unittest.TestCase):
         self.assertIn("open_persistence_reader", text)
         self.assertIn("persistence.gateway.routing", text)
 
-    def test_plugin_metadata_is_0_11_0_and_lists_no_step_feature(self):
+    def test_plugin_metadata_is_0_11_1_and_lists_no_step_feature(self):
         yaml_text = (ROOT / "plugin.yaml").read_text()
-        self.assertIn("version: 0.11.0", yaml_text)
+        self.assertIn("version: 0.11.1", yaml_text)
         for word in ("board digest", "step journal", "step cap"):
             self.assertNotIn(word, yaml_text.lower())
         manifest = json.loads((ROOT / "dashboard" / "manifest.json").read_text())
-        self.assertEqual(manifest["version"], "0.11.0")
+        self.assertEqual(manifest["version"], "0.11.1")
 
 
 class DataPreservationTest(TempHome):

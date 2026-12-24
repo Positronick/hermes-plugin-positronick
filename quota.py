@@ -1584,6 +1584,13 @@ _guard = threading.Lock()
 _attempted: Dict[Tuple[str, str, str], float] = {}  # (profile, provider, login key) -> ``_clock()`` when a read of that login last STARTED (A5c); a login the deadline skipped has no new entry
 
 
+def _sibling_module_name(filename: str) -> str:
+    """Sibling module name under this module's prefix (``positronick_<stem>``, or the API's folder-private prefix when it loaded private copies)."""
+    own = os.path.splitext(os.path.basename(__file__))[0]
+    prefix = __name__[:-len(own)] if __name__.endswith(own) else "positronick_"
+    return prefix + os.path.splitext(filename)[0]
+
+
 def reset() -> None:
     """Forget everything (tests)."""
     with _guard:
@@ -1592,7 +1599,7 @@ def reset() -> None:
         _tc_attempts.clear()
         _row_cache.clear()
         _attempted.clear()
-    litellm = sys.modules.get("positronick_litellm")
+    litellm = sys.modules.get(_sibling_module_name("litellm.py"))
     if litellm is not None:
         litellm.reset()
 
@@ -1813,7 +1820,7 @@ def _litellm_module() -> Any:
     """litellm.py by path (it reuses this module), reusing sys.modules; None when it cannot be loaded (then there is no LiteLLM row)."""
     import importlib.util
 
-    name = "positronick_litellm"
+    name = _sibling_module_name("litellm.py")
     if name in sys.modules:
         return sys.modules[name]
     try:
