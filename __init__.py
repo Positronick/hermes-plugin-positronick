@@ -8,8 +8,11 @@ dashboard half (``dashboard/plugin_api.py``) serves the same rows over REST.
 
 v0.4 adds the proxy runtime (``proxy_runtime.py``): it lets a bot reach the Anthropic API through a
 loopback proxy (``127.0.0.1``) by wrapping four small Hermes functions, probe-then-wrap and
-fail-closed. ``register()`` applies it after the tools are registered and ties its liveness to the
-tool handle Hermes returns, so a ``plugins remove``/``disable`` makes the wrappers pass through.
+fail-closed. ``register()`` applies it after the tools are registered, but only when a proxy setting is
+stored; with no stored setting the four Hermes functions are left exactly as they are. When one is
+stored later (the dashboard's PUT route, or the next ``pre_llm_call`` in any other process), the
+wrappers are installed then. Their liveness is tied to the tool handle Hermes returns, so a
+``plugins remove``/``disable`` makes the wrappers pass through.
 
 v0.5 adds the memory review (``memory_review.py``, dashboard routes only): staged memory changes of a bot are applied or dropped by
 rules and logged, with an undo, always through Hermes's own ``apply_memory_pending``. See the README.
@@ -52,10 +55,6 @@ HELPER_MODULES = (
     ("positronick_delivery_watch", "delivery_watch.py"),
     ("positronick_app_chats", "app_chats.py"),
     ("positronick_plan_mode", "plan_mode.py"),
-    ("positronick_step_settings", "step_settings.py"),
-    ("positronick_board_digest", "board_digest.py"),
-    ("positronick_step_journal", "step_journal.py"),
-    ("positronick_step_cap", "step_cap.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -176,38 +175,6 @@ def _load_plan_mode():
 
 plan_mode = _load_plan_mode()
 
-
-def _load_step_settings():
-    """Load step_settings.py by path (same module name and path as dashboard/plugin_api.py)."""
-    return _load_helper("positronick_step_settings", "step_settings.py")
-
-
-step_settings = _load_step_settings()
-
-
-def _load_board_digest():
-    """Load board_digest.py by path (after step_settings, which it reuses)."""
-    return _load_helper("positronick_board_digest", "board_digest.py")
-
-
-board_digest = _load_board_digest()
-
-
-def _load_step_journal():
-    """Load step_journal.py by path (after ticket_meta, plan_mode and step_settings, which it reuses)."""
-    return _load_helper("positronick_step_journal", "step_journal.py")
-
-
-step_journal = _load_step_journal()
-
-
-def _load_step_cap():
-    """Load step_cap.py by path (after step_settings, plan_mode, board_digest and step_journal, which it reuses)."""
-    return _load_helper("positronick_step_cap", "step_cap.py")
-
-
-step_cap = _load_step_cap()
-
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
 RENDER_SECTION_MAX_CHARS = 2000
@@ -271,6 +238,12 @@ def on_pre_llm_call(session_id: Any = "", conversation_id: Any = "", parent_sess
     On the Codex runtime (any ``codex_app_server`` selector in the config: ``model.openai_runtime``, a provider or fallback entry; a stored route of ``codex_app_server`` on the chat's row, or a config or
     route that cannot be read) plan mode cannot be enforced, so the turn is vetoed with a message instead (stock: agent/turn_context.py:906-914 collects the veto, agent/conversation_loop.py:1621-1623 ends the turn).
     """
+    # A setting saved after this process registered (a gateway, CLI or dashboard process that did not have one at start) is picked up
+    # before the next model call. sync_with_store never raises and is a cheap read-only check when nothing is stored.
+    try:
+        proxy_runtime.sync_with_store()
+    except Exception:  # noqa: BLE001
+        pass
     # Stock's pre_llm_call kwargs carry no conversation_id (agent/turn_context.py:919-931) but do carry parent_session_id: the chat this one
     # was compacted from (or a delegating parent), so the lineage's marker and row are asked too. A conversation_id, if a Hermes sends one, counts.
     message = plan_mode.turn_block_message(session_id, conversation_id, parent_session_id)
@@ -305,11 +278,11 @@ def _board(args: Dict[str, Any]) -> str:
 
 
 def _updated_by() -> str:
-    """The bot's profile name (``step_settings.profile_name``: the dispatcher's env, else the session's own home).
+    """The bot's profile name (``ticket_meta.profile_name``: the dispatcher's env, else the session's own home).
 
-    An unreadable name is labelled ``"bot"`` here (a write's author label); ``step_settings.profile_name()`` itself answers ``""``.
+    An unreadable name is labelled ``"bot"`` here (a write's author label); ``ticket_meta.profile_name()`` itself answers ``""``.
     """
-    return step_settings.profile_name() or "bot"
+    return ticket_meta.profile_name() or "bot"
 
 
 def _not_found_reason(task_id: str, raw: Any) -> Optional[str]:
@@ -516,8 +489,9 @@ def register(ctx) -> None:
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
     ctx.register_system_prompt_section(id=RENDER_SECTION_ID, content=render_hint, max_chars=RENDER_SECTION_MAX_CHARS)
 
-    # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured. It probes each target first,
-    # declines and warns on any it does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
+    # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured, but only when a proxy
+    # setting is stored: with none, the functions stay the stock originals. It probes each target first, declines and warns on any it
+    # does not recognise, and never raises: a failure here must not stop the plugin's tools from loading.
     # Hermes sets the tool handle inactive when it disposes this plugin's registrations (`plugins remove`/`disable`); the wrappers then
     # pass through. An older Hermes returns no handle, which counts as alive.
     def probe() -> bool:
@@ -562,46 +536,6 @@ def register(ctx) -> None:
     # Plan mode (D-C2/D-C5, spec card 3). Each hook has its own try: a Hermes without one of them must not lose the other. A Hermes that
     # refuses pre_tool_call cannot enforce plan mode (requires_hermes >=0.23 has the hook).
     for hook_name, callback in (("pre_llm_call", on_pre_llm_call), ("pre_tool_call", on_pre_tool_call)):
-        try:
-            ctx.register_hook(hook_name, callback)
-        except Exception:  # noqa: BLE001
-            pass
-
-    # Conduit CD1: the board digest, after plan mode's pre_llm_call (its veto and its context come first; stock joins the contexts). Its own
-    # try: a Hermes without the hook, or a digest module that failed to load, must not cost plan mode or the tools. It never blocks.
-    try:
-        ctx.register_hook("pre_llm_call", board_digest.on_pre_llm_call)
-    except Exception:  # noqa: BLE001
-        pass
-
-    # Conduit CD3: the earlier-run note, after the digest's pre_llm_call (D6). Its own try, like the digest's: a Hermes without the hook must not
-    # cost the others. It reads steps.db only when the journal setting is on, adds at most one fenced note per session and never blocks.
-    try:
-        ctx.register_hook("pre_llm_call", step_journal.on_pre_llm_call)
-    except Exception:  # noqa: BLE001
-        pass
-
-    # Conduit CD2: the step journal. The schema is made here, never inside a hook; a failure only costs the journal (the hooks then keep
-    # steps in memory and drop them). Not gated on the journal setting: the setting can be switched on later, without a restart.
-    try:
-        step_journal.init_db()
-        step_journal.prune()
-    except Exception:  # noqa: BLE001
-        pass
-    # Each hook has its own try. pre_tool_call goes after plan mode's (its veto comes first in stock's result list), post_tool_call after the
-    # delivery watcher's. Both callbacks never raise and never block: a pre_tool_call callback that raised would block the tool on stock.
-    for hook_name, callback in (("pre_tool_call", step_journal.on_pre_tool_call), ("post_tool_call", step_journal.on_post_tool_call)):
-        try:
-            ctx.register_hook(hook_name, callback)
-        except Exception:  # noqa: BLE001
-            pass
-
-    # Conduit CD4: the step cap, LAST in every hook (D6): pre_llm_call after the earlier-run note (it only keeps the ask and returns None),
-    # pre_tool_call after the journal's (stock calls every callback and returns the FIRST block in result order, so plan mode's message wins
-    # over the cap's), post_tool_call after the journal's (it gives back a step another hook blocked). Each in its own try, so a Hermes
-    # without one of the hooks keeps the rest. The cap is off by default; its pre_tool_call returns None on every path before an over-limit decision.
-    for hook_name, callback in (("pre_llm_call", step_cap.on_pre_llm_call), ("pre_tool_call", step_cap.on_pre_tool_call),
-                                ("post_tool_call", step_cap.on_post_tool_call)):
         try:
             ctx.register_hook(hook_name, callback)
         except Exception:  # noqa: BLE001

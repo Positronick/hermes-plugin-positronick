@@ -2,7 +2,7 @@
 
 This module also owns the plugin database's schema and migration chain (v2 adds the ``pins`` and
 ``pin_keep`` tables used by ``pins.py``; v3 adds ``proxy_settings`` and ``proxy_runtime`` used by
-``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``; v5 adds ``memory_review_log.hold_hash``; v6 adds ``step_settings`` used by ``step_settings.py``; ``app_chats``, ``plan_mode`` and ``plan_mode_links`` are created on every open (additive, no version step) and used by ``app_chats.py`` and ``plan_mode.py``), so either module can open a database the other created.
+``proxy_settings.py``; v4 adds ``memory_review_log`` and ``memory_review_claim`` used by ``memory_review.py``; v5 adds ``memory_review_log.hold_hash``; v6 recorded the step-settings schema step, whose table is no longer created (an existing table is left untouched); ``app_chats``, ``plan_mode`` and ``plan_mode_links`` are created on every open (additive, no version step) and used by ``app_chats.py`` and ``plan_mode.py``), so either module can open a database the other created.
 
 Pure stdlib: sqlite3, no FastAPI, no Hermes internals (``hermes_constants`` is imported lazily, and
 only for the one documented helper). One database per Hermes ROOT home, not per profile:
@@ -33,7 +33,8 @@ from typing import Any, Dict, Iterable, List, Optional
 
 PLUGIN_NAME = "positronick"
 # One schema chain for the whole plugin database: v1 ticket_meta, v2 pins + pin_keep, v3 proxy
-# settings + runtime status, v4 memory-review log + claim, v5 a column on that log, v6 step settings. Every module opens through this one, so any of them can upgrade a
+# settings + runtime status, v4 memory-review log + claim, v5 a column on that log, v6 the step-settings step (no table is
+# created for it any more; existing data is left alone). Every module opens through this one, so any of them can upgrade a
 # database another created. Additive only: CREATE ... IF NOT EXISTS keeps existing rows.
 SCHEMA_VERSION = 6
 
@@ -157,20 +158,6 @@ CREATE TABLE IF NOT EXISTS plan_mode_links (
     PRIMARY KEY (old_id, new_id)
 );
 CREATE INDEX IF NOT EXISTS plan_mode_links_new ON plan_mode_links (new_id);
--- v6 (Conduit CD0): step settings. scope is 'global' or 'bot:<profile>'; a NULL column means "inherit" (a bot inherits global, global
--- inherits the built-in default). digest, journal and cap are 0/1; cap_steps is 3..50; handoff_mode is park, triage or start.
-CREATE TABLE IF NOT EXISTS step_settings (
-    scope            TEXT PRIMARY KEY,
-    digest           INTEGER,
-    journal          INTEGER,
-    cap              INTEGER,
-    cap_steps        INTEGER,
-    board            TEXT,
-    handoff_mode     TEXT,
-    handoff_assignee TEXT,
-    updated_at       INTEGER NOT NULL,
-    updated_by       TEXT
-);
 CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);
 """
 
@@ -251,12 +238,30 @@ def init_db(conn: Optional[sqlite3.Connection] = None) -> None:
                         except sqlite3.OperationalError as exc:  # another process added it between our check and our ALTER
                             if "duplicate column" not in str(exc).lower():
                                 raise
-                # current == 6: step_settings is a new table, and _SCHEMA above already created it (CREATE ... IF NOT EXISTS), so
-                # the step has nothing to alter; it only records the version.
+                # current == 6: step_settings used to be created here. The feature is gone, its table is no longer created and an
+                # existing one (with its rows) is left untouched; the step only records the version.
                 conn.execute("INSERT INTO schema_version (v) VALUES (?)", (current,))
     finally:
         if own:
             conn.close()
+
+
+def profile_name() -> str:
+    """The bot's profile: the dispatcher's env when it says, else the session's own home (``<root>/profiles/<name>``).
+
+    A chat session on the attached gateway has no ``HERMES_PROFILE*`` env (found in the dev rehearsal), but its Hermes home is the
+    profile's directory. The plain root home is the default profile. Never raises: a name that cannot be read is ``""``.
+    """
+    named = (os.environ.get("HERMES_PROFILE_NAME") or "").strip() or (os.environ.get("HERMES_PROFILE") or "").strip()
+    if named:
+        return named
+    try:
+        from hermes_constants import get_hermes_home  # lazy: the one documented helper, no Hermes import at module load
+
+        home = Path(get_hermes_home())
+    except Exception:  # noqa: BLE001 - a name is nice to have, never a reason to refuse a write
+        return ""
+    return home.name if home.parent.name == "profiles" else "default"
 
 
 # -- validation -------------------------------------------------------------------------------------------------------

@@ -17,12 +17,6 @@ Routes:
   /proxy/effective        -> GET the settings one bot would use, with their source
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
-  /steps-settings         -> GET global settings, every bot override and the defaults of the digest, journal and cap (Conduit CD0)
-  /steps-settings/global  -> PUT the global settings (declared before the bot routes)
-  /steps-settings/effective -> GET the settings one bot would use (?bot=), with their source
-  /steps-settings/bot/{name} -> PUT one bot's override, DELETE it to inherit global
-  /steps                  -> GET journal rows of one session or one kanban task, newest first, each with `uncertain` (?session=|task=&limit=; Conduit CD3)
-  /steps/uncertain        -> GET uncertain rows across sessions (?since=<epoch>&limit=); both routes: 400 wrong_profile, 503 when the store cannot be read
   /memory-review/sweep    -> POST decide the staged memory changes of the profile this route runs for, at most 10, and stop calling
                              the judge after 25 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
   /memory-review/log      -> GET what the sweep decided for that profile since a time (?profile=&since=<epoch s>), without the payloads
@@ -72,7 +66,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.10.0"
+PLUGIN_VERSION = "0.11.0"
 API_VERSION = 8
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
@@ -170,12 +164,12 @@ def _load_plan_mode():
     return module
 
 
-def _load_step_settings():
-    """Load step_settings.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
-    name = "positronick_step_settings"
+def _load_proxy_runtime():
+    """Load proxy_runtime.py by path, reusing sys.modules (it reuses proxy_settings.py lazily)."""
+    name = "positronick_proxy_runtime"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "step_settings.py"
+    path = Path(__file__).resolve().parent.parent / "proxy_runtime.py"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -188,23 +182,7 @@ pins = _load_pins()
 app_chats = _load_app_chats()
 plan_mode = _load_plan_mode()
 proxy_settings = _load_proxy_settings()
-step_settings = _load_step_settings()
-
-
-def _load_step_journal():
-    """Load step_journal.py by path, reusing sys.modules (it reuses the ticket_meta, plan_mode and step_settings modules)."""
-    name = "positronick_step_journal"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "step_journal.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-step_journal = _load_step_journal()
+proxy_runtime = _load_proxy_runtime()
 
 
 def _load_quota():
@@ -717,7 +695,20 @@ def proxy_delete_bot(name: str) -> JSONResponse:
         deleted = proxy_settings.delete_settings(f"bot:{name}")
     except ValueError as exc:
         return _meta_error(str(exc))
+    _sync_proxy_runtime()
     return JSONResponse({"ok": True, "deleted": deleted})
+
+
+def _sync_proxy_runtime() -> None:
+    """Install the runtime wrappers in this process now that a proxy setting changed (or remove them when none is stored).
+
+    Never raises: a setting is saved even if the runtime cannot be updated here; other processes pick it up on their next
+    ``pre_llm_call``.
+    """
+    try:
+        proxy_runtime.sync_with_store()
+    except Exception:  # noqa: BLE001 - a runtime refresh must never fail the write
+        pass
 
 
 def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
@@ -731,6 +722,7 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
                             status_code=409)
     except ValueError as exc:
         return _meta_error(str(exc))
+    _sync_proxy_runtime()
     return JSONResponse({"ok": True, "settings": settings})
 
 
@@ -873,7 +865,7 @@ def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONRespo
     """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in (spec D4). Hermes logins are per
     profile, so an explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before anything is read or called. ``refresh=1``
     asks for new numbers but never makes an upstream call less than 300 s after the last one (Nick, 14 Dec: at most every 5 minutes). Each row's ``login`` (Q2) is the login health, read only (see quota.py)."""
-    own = step_settings.profile_name() or "default"
+    own = ticket_meta.profile_name() or "default"
     if profile is not None and profile.strip():
         try:
             wanted = memory_review.normalize_profile(profile)
@@ -891,7 +883,7 @@ def get_usage(profile: Optional[str] = None, days: int = Query(30, ge=1, le=365)
     read only (see usage.py). An explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before the store is touched. A schema
     that lacks a column answers 200 ``{"ok": false, "error": "unsupported_schema", "missing": [...]}``; a store that cannot be read answers 503
     ``{"ok": false, "error": "state_unavailable"}`` (no path, no SQLite text). Cached 60 s per (profile, days)."""
-    own = step_settings.profile_name() or "default"
+    own = ticket_meta.profile_name() or "default"
     if profile is not None and profile.strip():
         try:
             wanted = memory_review.normalize_profile(profile)

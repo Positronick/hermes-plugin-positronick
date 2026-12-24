@@ -6,6 +6,10 @@ and a 429 from a local proxy is retried after the default 2 s. None of that is b
 and middleware, none of which sees or changes the base URL a client is built with), so this module wraps four small functions.
 
 How it stays safe across Hermes updates (every rule is tested):
+  * ONLY WHEN A SETTING IS STORED. The wrappers are installed only while ``proxy_settings`` has at least one stored row
+    (global or bot). With no stored setting the four Hermes functions are the stock originals and stay untouched. A setting
+    saved later is picked up by ``sync_with_store()`` (the dashboard's PUT route, and the plugin's next ``pre_llm_call`` in
+    every other process); deleting the last setting puts the originals back.
   * PROBE BEFORE WRAP. Each patch first checks that its target exists with the expected shape AND that stock behaviour is what we mean
     to change. A Hermes that already honours loopback (a fix upstream, or a locally patched build) is left alone: "already supported".
   * FAIL CLOSED. A target that is missing, has another signature, or answers unexpectedly is NOT wrapped: Hermes keeps its stock
@@ -176,6 +180,16 @@ def _load_settings_module():
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _has_stored_settings() -> bool:
+    """True when a proxy setting (global or bot) is stored. Read-only, never raises; missing helper or unreadable store answers False
+    (no wrappers on a guess: with no readable stored setting the Hermes functions stay the stock originals)."""
+    try:
+        check = getattr(_load_settings_module(), "has_stored_settings", None)
+        return bool(check()) if callable(check) else False
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def default_settings(profile: Optional[str] = None) -> Dict[str, Any]:
@@ -548,8 +562,14 @@ def apply(
     config: Optional[Callable[[], Any]] = None,
     force: bool = False,
     ready: Optional[Callable[[], None]] = None,
+    stored: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Probe each target and wrap those that need it. Never raises. Idempotent per process (``force`` re-runs, for tests).
+    """Probe each target and wrap those that need it, but only when a proxy setting is stored. Never raises.
+
+    ``stored`` answers whether a proxy setting is stored (the default, when no settings callable is injected, is
+    ``proxy_settings.has_stored_settings()``); with no stored setting nothing is wrapped and the Hermes functions are left as
+    the stock originals. Idempotent per process (``force`` re-runs, for tests). A skipped "no proxy setting stored" leaves
+    ``done`` False, so a later ``sync_with_store()`` (or ``apply()`` again) installs the wrappers once a setting is saved.
 
     ``ready`` runs before anything is wrapped (the default, when no settings callable is injected, is
     ``proxy_settings.ensure_ready()``); if it raises, nothing is wrapped and the reason is recorded.
@@ -560,6 +580,17 @@ def apply(
     _state.update(applied=[], skipped=[], hermes=_hermes_version(), at=int(time.time()), done=True)
     if _off_by_env():
         _state["skipped"].append({"patch": "all", "target": "-", "reason": f"switched off by {ENV_OFF}"})
+        return status()
+    stored_check = stored
+    if stored_check is None:
+        stored_check = (lambda: True) if settings is not None else _has_stored_settings
+    try:
+        is_stored = bool(stored_check())
+    except Exception:  # noqa: BLE001 - unknown: no wrappers, Hermes stays stock
+        is_stored = False
+    if not is_stored:
+        _state["skipped"].append({"patch": "all", "target": "-", "reason": "no proxy setting stored"})
+        _state["done"] = False  # a setting saved later installs the wrappers on the next sync
         return status()
     if ready is None and settings is None:
         ready = lambda: _load_settings_module().ensure_ready()  # noqa: E731 - the real default
@@ -646,12 +677,12 @@ def role() -> str:
     return "cli"
 
 
-def apply_and_record(alive: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+def apply_and_record(alive: Optional[Callable[[], Any]] = None, **apply_kwargs: Any) -> Dict[str, Any]:
     """Plugin entry point: install the liveness probe, apply, log one line, and leave a row for ``GET /proxy/status``. Never raises."""
     try:
         if alive is not None:
             set_alive(alive)
-        result = apply()
+        result = apply(**apply_kwargs)
         logger.info(
             "positronick proxy: applied=%s skipped=%s",
             [item["patch"] for item in result["applied"]], [f"{item['patch']} ({item['reason']})" for item in result["skipped"]],
@@ -668,6 +699,35 @@ def apply_and_record(alive: Optional[Callable[[], Any]] = None) -> Dict[str, Any
     except Exception as exc:  # noqa: BLE001
         logger.warning("positronick proxy: runtime not applied (%s); Hermes keeps its stock behaviour", exc)
         return {"applied": [], "skipped": [{"patch": "all", "reason": str(exc)}], "hermes": None, "at": None, "off_by_env": False}
+
+
+def sync_with_store(**apply_kwargs: Any) -> Dict[str, Any]:
+    """Install the wrappers when a proxy setting is stored and put the originals back when none is. Never raises.
+
+    Called by the dashboard after a proxy setting is saved or deleted, and by ``pre_llm_call`` in every other Hermes process so
+    a setting stored later (or deleted) takes effect without a restart. Cheap when nothing is stored and nothing is applied: one
+    read-only check of the store. ``apply_kwargs`` are for tests (resolve, settings, stored, ...); production calls it bare.
+    """
+    try:
+        if _off_by_env():
+            return status()
+        stored = bool(apply_kwargs.get("stored")()) if callable(apply_kwargs.get("stored")) else _has_stored_settings()
+        if stored:
+            if _state["applied"]:
+                return status()
+            return apply_and_record(**apply_kwargs)
+        if _state["applied"] or _state["originals"]:
+            revert()
+            try:
+                reason = "no proxy setting stored"
+                _load_settings_module().record_runtime(
+                    os.getpid(), role(), _state["hermes"], [], [{"patch": "all", "target": "-", "reason": reason}]
+                )
+            except Exception:  # noqa: BLE001 - recording is a convenience
+                pass
+        return status()
+    except Exception:  # noqa: BLE001 - a hook must never break a turn
+        return status()
 
 
 # Marks which copy of this file is loaded, so ``__init__`` can tell a stale module from the current file (a hot update in a running
