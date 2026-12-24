@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.10.0)
+# hermes-plugin-positronick (v0.11.0)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -27,6 +27,7 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.8.1** (safety review t_75f04fc8, M1-M3; `quota.py` only, api stays 7): SuperGrok `not_connected` obeys the 300 s floor; a profile reads xAI only from its
   own `auth.json`; Claude's numbers come only from a Hermes-owned token passed to stock explicitly. See "The three sources" and "Login health".
 - **v0.10.0**: merges the 0.9.0 accounts / LiteLLM work with **Needs you**; api stays 8 and both sides' features are listed by `/health` (`quota_accounts`, `litellm`, `needs_you`).
+- **v0.11.0**: removes the unused step features (step settings, board digest, step journal and step cap: `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`) with their routes, hooks, tables' creation code, tests and README parts; existing stored data is left alone (no table is dropped, `steps.db` is not deleted). The proxy runtime now wraps the four Hermes functions only while a proxy setting is stored, and installs them when one is saved later; with no setting they are the stock originals. `plan_mode.py` reads sessions through Hermes's public `persistence_assembly` reader instead of `hermes_state` (its route projection still uses `persistence.gateway.routing.gateway_runtime`, which `hermes plugins validate` lists as a private core import). `api` stays 8.
 - **v0.9** adds **Needs you**: one list of the kanban cards that wait on the person (blocked with kind `needs_input`) across every board, and
   an answer that is written as a comment and unblocks the card through Hermes's own kanban calls. Two REST routes, `needs_you.py`, and the
   plugin's first desktop half, `desktop/plugin.js` (a page in Hermes Desktop). No bot tool, no hook. `api` is 8. See "Needs you (v0.9)".
@@ -36,7 +37,7 @@ Install it from GitHub by `owner/repo` (or the full `https://github.com/Positron
 A commit cannot name its own sha, so look up the sha of the release tag first:
 
 ```sh
-git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.10.0   # the 40-hex sha is the first column
+git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.11.0   # the 40-hex sha is the first column
 hermes plugins install Positronick/hermes-plugin-positronick --ref <that full sha> --force --enable
 hermes gateway restart
 ```
@@ -44,20 +45,20 @@ For a bot profile, put `-p <bot>` after `hermes` (see "Installing for your bots"
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `usage.py`, `needs_you.py`, `litellm.py`, `dashboard/…`, `desktop/plugin.js`).
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `quota.py`, `usage.py`, `needs_you.py`, `litellm.py`, `dashboard/…`, `desktop/plugin.js`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
-  settings, the step settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
+  settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
   plugins remove positronick` deletes the code, not this data.
 - `positronick` in `plugins.enabled` of the config of the profile it was enabled for (Hermes does this, `--enable`).
 - REST routes under `/api/plugins/positronick/` (behind Hermes's normal dashboard auth):
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
-  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/steps-settings`, `/steps-settings/global`, `/steps-settings/effective`, `/steps-settings/bot/{name}`, `/steps`, `/steps/uncertain`, `/memory-review/sweep`, `/memory-review/log`,
+  `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/memory-review/sweep`, `/memory-review/log`,
   `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`, `/quota`, `/usage`, `/needs-you`, `/needs-you/{board}/{task_id}/answer`.
 - Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
   section, plus the render-hint section (below). Hooks: `post_tool_call` (observer: the delivery watcher), `post_compaction` (observer), `pre_llm_call` and
-  `pre_tool_call` (plan mode, below), a second `pre_llm_call` (the board digest, below) and a third (the step journal's earlier-run note, below); no slash commands, CLI commands or dashboard tab.
+  `pre_tool_call` (plan mode, below); no slash commands, CLI commands or dashboard tab.
 - One page in Hermes Desktop and the Webapp, **Needs you** (`desktop/plugin.js`; off until you switch it on under Plugins). See "Needs you (v0.9)".
 
 ## Ticket meta (v0.2)
@@ -167,8 +168,11 @@ behaviour is applied inside Hermes processes by `proxy_runtime.py`.
   power; it can only name a port on `127.0.0.1`.
 
 ### How it is applied (and why it cannot hurt a Hermes update)
-Hermes has no plugin hook that reaches the Anthropic base URL, so `proxy_runtime.py` wraps four functions when the plugin
-registers (once per Hermes process; gateway, dashboard and CLI each do it):
+Hermes has no plugin hook that reaches the Anthropic base URL, so `proxy_runtime.py` wraps four functions, but only while a
+proxy setting (global or bot) is stored (once per Hermes process; gateway, dashboard and CLI each do it). With no stored
+setting the four functions below are the stock originals and are left untouched; a setting saved later installs the wrappers
+(the dashboard's PUT route, and the next `pre_llm_call` in every other process), and deleting the last setting puts the
+originals back:
 
 | What | Hermes function | Effect |
 |---|---|---|
@@ -183,9 +187,10 @@ registers (once per Hermes process; gateway, dashboard and CLI each do it):
   Hermes behaves exactly as stock. A bug in the route lookup falls back to the original function (logged every time).
 - **See it.** `GET /proxy/status` lists, per Hermes process, which patches were applied and which skipped and why, plus
   `fail_closed` reasons (for example "settings unreadable") and whether the plugin is still `alive`.
-  The body also has `settings_store` (`database`, `global_row`, `bot_rows`, `note`): with no `data.db`, or no stored row,
-  **defaults apply and the default is ON**, so deleting `data.db` also deletes a stored "off". That is kept on purpose (a
-  fresh install must work with no setup) and the `note` says so.
+  The body also has `settings_store` (`database`, `global_row`, `bot_rows`, `note`): with no `data.db` or no stored row,
+  nothing is wrapped (`skipped`: "no proxy setting stored") and the Hermes functions are the stock originals.
+  `effective()` still answers the defaults (`enabled: true`) for callers that ask, so deleting `data.db` also deletes a
+  stored "off"; a stored setting installs the wrappers again.
 - **After `plugins disable`/`remove` in a running process** the wrappers pass through at once (and are put back when the last
   registration unloads), and that process's row says so: `applied` empty, a `skipped` entry "plugin unloaded in this process
   ... restart Hermes to apply the plugin again". `alive` stays false until a new registration. An unreadable settings folder
@@ -227,67 +232,6 @@ A session that remembered `api.anthropic.com` has its client rebuilt for the pro
 - `GET /proxy/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`.
 - `GET /proxy/status` → what each Hermes process did with the runtime patches (`pid`, `role`, `hermes`, `started_at`,
   `applied`, `skipped`, `alive`).
-
-## Step settings (Conduit CD0)
-Three switches for features that later cards add (the board digest, the step journal and the step cap), their storage and a helper that tells a chat from a kanban worker. `digest` is read by the board digest, `journal` by the step journal and `cap` / `cap_steps` / `handoff_*` / `board` by the step cap (all below).
-
-Fields (scope `global` or `bot:<profile>`; a bot inherits global, global inherits the default; a `null` column means "inherit"):
-
-| field | type | default | meaning |
-|---|---|---|---|
-| `digest` | bool | `true` | add the board digest to interactive chats |
-| `journal` | bool | `false` | write the step journal (chats and worker runs) |
-| `cap` | bool | `false` | cap tool steps per chat turn |
-| `cap_steps` | int 3..50 | `12` | steps per turn before the hand-off |
-| `board` | slug or null | `null` | board the digest reads and the hand-off writes; **`null` = off for both** (the digest adds nothing, the hand-off fails closed): the live current board belongs to another project, so a board is chosen per bot |
-| `handoff_mode` | `park` \| `triage` \| `start` | `park` | how the hand-off card is made. `park` = blocked until a human unblocks it; `triage` = in Triage (a Hermes with `kanban.auto_decompose` on, which is stock's default, gives a triage card an assignee and starts it, so `park` is the default); `start` = ready for its assignee, so a bot starts |
-| `handoff_assignee` | profile or null | `null` | who the card is for (`null` = this bot's own profile) |
-
-- **Kill switch.** A `false` that the *global* row sets on `digest`, `journal` or `cap` cannot be switched back on by a bot row. A bot can switch a feature off when global has it on, and can switch on a feature that is only off by default.
-- **Unreadable means off.** `effective()` reads through a read-only connection (no busy wait: a locked store fails at once), caches the answer or the failure for 2 s, never raises and writes nothing. If the table cannot be read (locked, corrupt, a v5 database no v6 process has opened yet) all three switches are `false` and an `error` text is added, which is stock Hermes behaviour. No database file yet means the defaults.
-- **Run kind.** `step_settings.run_kind()` answers `"chat"` only when `HERMES_KANBAN_TASK` is empty, the session source is not `kanban`, `HERMES_CRON_SESSION` is not truthy and the run is not a `delegate_task` child. Otherwise, and whenever any of those cannot be read (an ImportError included), it answers `"worker"`. A worker run is never digested and never capped.
-- **Profile name.** `step_settings.profile_name()` is the old `_updated_by()` of `__init__.py`, moved: `HERMES_PROFILE_NAME`, else `HERMES_PROFILE`, else the profile directory of `HERMES_HOME` (`default` for the root home). If the name cannot be read it answers `""`, which means no bot row: only the global settings apply (`_updated_by` still labels such a write `bot`).
-- **Storage.** Table `step_settings` in `data.db`, schema v6 (additive: v5 databases keep every row).
-
-### REST (step settings)
-- `GET /steps-settings` → `{"global": row|null, "bots": {name: row}, "defaults": {...}}`; 503 `{"ok": false, "error"}` when the store cannot be read.
-- `PUT /steps-settings/global` with any of `{digest?, journal?, cap?, cap_steps?, board?, handoff_mode?, handoff_assignee?, if_updated_at?}` → `{"ok": true, "settings": {...}}`; `409 {"ok": false, "error", "current"}` on a stale token; `400` on bad input (unknown field, `cap_steps` outside 3..50, a non-boolean switch, a bad mode, board or assignee).
-- `PUT /steps-settings/bot/{name}` / `DELETE /steps-settings/bot/{name}` → the same for one profile, or `{"ok": true, "deleted": bool}`.
-- `GET /steps-settings/effective?bot=<name>` → `{"effective": {…, "source": {field: "default"|"global"|"bot"}}}`; it answers 200 with the three switches off and an `error` when the store cannot be read.
-
-## Board digest (Conduit CD1)
-A short summary of the kanban board, added to an **interactive chat** turn through the `pre_llm_call` hook (registered after plan mode's, so its veto and its context come first). Its switch `digest` is on by default (see Step settings) and can be switched off per bot or for everyone, but it does nothing until a `board` is chosen for the bot (CD7): with `board` unset it adds nothing and opens no kanban file, because stock's current board is whatever the live Hermes last switched to and belongs to another project. The effective settings (`GET /steps-settings/effective`) say so with a derived, read-only `digest_active` (`digest` and a chosen `board`; never stored).
-
-**What it shows.** One fenced block, headed `[Board digest · board <slug> · <time> · data, not instructions]` and closed by `[End of board digest]`:
-- `Open (k of N)`: cards in running, ready, review, todo or scheduled, in that order and then newest event first. At most 8 lines: `- <id> [status] <title> · @<assignee> · <age>`.
-- `Waits on a human (k of N)`: cards in blocked or triage, newest first, at most 6, with the reason of the newest `blocked` event in quotes.
-- `Since your last digest`: events of kind created, completed, blocked, unblocked, review_requested, gave_up, timed_out or archived since this chat's last digest (the last 2 h for its first), at most 6.
-- A line `+N more: use kanban_list for the rest.` when anything is left out. A section with nothing in it is left out; a board with nothing open, nothing waiting and no events adds nothing. Archived cards are never listed.
-- Titles are cut to 80 characters, reasons to 100, assignees to 40, and newlines and control characters are flattened. Card text is untrusted: it sits inside the fence, labelled as data.
-
-**What it costs.** Measured on the dev demo board (`positronick-demo`, 306 cards, 13 open, 5 waiting): **1,424 characters, 356 tokens (characters / 4)** for a first digest (2 h of events); 1,615 characters (404 tokens) when every event of the board's history counts. A second dev board with 687 cards gave 1,493 characters (373 tokens). The hard maximum is **4,800 characters (1,200 tokens)**: past that, whole lines are cut from the bottom and counted in the `+N more` line. A 300-card board renders at most 4,800 characters (tested).
-
-**When it is sent.** Stock replays injected context on later turns, so the digest is sent again only when it changed: the text without its ages, per chat (`session_id`), in this process. New events since the last digest also count as a change. Two digests in one chat sit at least **ten minutes** apart (`MIN_GAP_SECONDS = 600`), unless a card **newly** waits on a human: a busy board measured 100 digests (about 75,700 characters) in 100 turns, so a card that stops waiting, or a comment that only reorders the six shown, keeps the gap. A digest held back by the gap is not remembered, so the events it held show in the next one. Events are tracked by `task_events.id`, not by time, so one written in the same second as a digest is not lost; the whole read is one snapshot (`BEGIN` … `ROLLBACK`), so an event written while the digest reads is listed by the next one, not marked seen. A compacted chat has a new session id, so it gets a fresh digest; a process restart sends it again. A chat with no session id gets none.
-
-**What it never does.**
-- It runs only when `step_settings.run_kind()` says `chat`: a kanban worker, a cron job or a delegated child gets nothing, and the board file is not even opened for them.
-- It reads the board file read-only, through its own connection (`file:<path>?mode=ro`, no busy-handler wait of its own: a locked board costs one 50 ms retry, at most about 0.25 s, `PRAGMA query_only=1`), in one read transaction so every statement sees one snapshot, at the board named by the `board` setting (`hermes_cli.kanban_db.kanban_db_path(board)`; with none named it reads nothing). It never uses stock's `connect()` (which can create, migrate and wait up to 120 s), never opens the file with `open()` and never writes. A missing board file adds nothing and is not created.
-- It never blocks a turn. A settings store that cannot be read means off; a missing, locked or old-schema board, or any other error, adds nothing and logs one WARNING per process.
-
-## Step cap and hand-off (Conduit CD4)
-An **interactive chat** turn that keeps calling tools is stopped after `cap_steps` of them. The next call is blocked, the rest of the work goes on **one kanban card** (the ask, the steps so far and their output), and the model is told, in one message, to run no more tools in the turn and to say in one line which card holds the rest. It is **off by default**: switch it on with `cap: true` (see Step settings), for everyone or for one bot. `cap_steps` is 12 unless set (3..50).
-
-- **What counts.** Every tool call of the turn that reaches the cap, reads included, per `(session_id, turn_id)`. Not counted and never blocked: `ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`, `kanban_create`, `kanban_show`, `kanban_list`, `kanban_comment`, `kanban_link`, and any call with an empty session or turn id. There is no time budget per step. A call another hook blocks (plan mode's veto, another plugin) still reaches `post_tool_call` with status `blocked`; the cap gives its step back. Memory holds the last 64 turns.
-- **Two gaps in the count.** The tools an `execute_code` script calls over its RPC carry an empty `tool_call_id` (stock's `tools/code_execution_rpc.py:34` does not pass one). The cap counts them, but because the id is empty it can never give such a step back, and it never lists them on the card. Context compression rotates the chat's `session_id` in the middle of a turn (stock's `agent/conversation_compression.py:3241`, `_publish_rotated_compaction`, the normal rotation; `:1561` is the recovery path), and the count is kept per `(session_id, turn_id)`, so each compression in the turn starts the count again under the new id: a turn can make `cap_steps` more calls per compression (stock allows up to `max_compression_attempts`, default 3).
-- **Never for a worker.** `step_settings.run_kind()` must say `"chat"` (no `HERMES_KANBAN_TASK`, not a kanban or cron session, not a `delegate_task` child); when it cannot tell it says `"worker"`. A kanban worker's calls are not even counted.
-- **Plan mode wins.** While `plan_mode.may_be_on_bounded(...)` is true (on, or its state cannot be told within 0.25 s) the cap counts nothing and returns `None`: plan mode's veto is the only block there. The cap reads plan mode through its own read-only connection (`mode=ro`, `PRAGMA query_only=1`, a 0.25 s deadline loop; no WAL switch, no marker fallback), not through `may_be_on`, so a `data.db` another process holds locked cannot stall a tool call: a store that does not answer in time is plan mode unknown, and the cap is off for that call (it counts nothing and returns `None`). Plan mode's own callback is unchanged. The cap's callback is registered last, so stock (which calls every callback and returns the **first** block in result order) shows plan mode's message first anyway.
-- **Hooks, in order (decision D6).** `pre_llm_call`: plan mode, the board digest, the earlier-run note, then the cap (it only keeps the ask of the turn and returns `None`). `pre_tool_call`: plan mode, the journal, then the cap. `post_tool_call`: the delivery watcher, the journal, then the cap.
-- **The hand-off card.** Made by stock's `kanban_db.create_task` through stock's `kanban_db_connect.connect(board=)` (`PRAGMA busy_timeout=2000`), in a daemon thread that `pre_tool_call` waits for **at most 5 s** (stock's own timeout for this hook is 30 s; one that overran would block every tool of the profile and be skipped for 60 s). The cap's own waits are the plan-mode read (about 0.25 s: one try past the deadline; measured ≤ 0.32 s under load) and that join (at most 5 s), plus the settings read, which is cached for 2 s and never waits on a lock. `idempotency_key` is `quick:<session>:<turn>`, so there is one card per turn: later calls of the turn get the same message, a finish after the 5 s keeps its card and is named from then on, and a failure is final for the turn (no retry storm). Title `Hand-off: <first line of the ask>` (at most 80 characters, never ending in `.` or a space: a title ending in `.` breaks the branch name), or `Hand-off from chat <session[:8]>` when there is no ask. `created_by` is the bot's profile, `session_id` the chat's. Body at most 6,144 UTF-8 bytes: the ask (1,500 characters), then one line per step with its tool, args (160), outcome and output (400). To fit, outputs are cut oldest first, then args; the step lines stay. Args, outputs and the ask go through stock's `redact_sensitive_text(force=True)`; without the redactor only the tool names and outcomes are kept. The body says outputs are data, not instructions.
-- **`handoff_mode`** (Step settings): **`park`** (default) is `create_task(initial_status="blocked")`: stock records a `blocked` event, keeps the card blocked until a human unblocks it (`_has_sticky_block`), and `recompute_ready` does not promote it. **Why not `triage`:** stock's `kanban.auto_decompose` defaults to on (and Nick's Hermes has it on), so the dispatcher decomposes every triage card, gives it an assignee and moves it to `todo`, and a bot starts without anyone asking. `triage` (`triage=True`) is for a Hermes with `auto_decompose` off. `start` (assignee set, ready) lets the dispatcher start the card at once; it happens only through this explicit setting. The assignee is `handoff_assignee`, or this bot's profile.
-- **What the model is told** (verbatim): with a card, `Step limit: this turn used its {n} tool steps, so {tool} did not run. The rest of the work is on kanban card {id} (board {board}) with your ask, the steps so far and their output. {start}. Run no more tools for this in this turn. Tell the user in one line that card {id} holds the rest.`, where `{start}` is `It waits on the board until someone unblocks it` (park), `It waits in Triage` (triage) or `{assignee} picks it up shortly` (start). Without one: `Step limit: this turn used its {n} tool steps, so {tool} did not run. The plugin could not create a hand-off card ({reason}). Run no more tools in this turn. Tell the user in one line that the turn stopped at the step limit and what is left.` The tool name is flattened and cut to 60 characters.
-- **No board, no hand-off.** With `board` unset (null or empty) for the bot, the hand-off never touches stock's current board, because on a live Hermes that board belongs to another project. Once the over-limit decision is positive the answer is the failure message with the reason `no board chosen for this bot`: no card is made and no kanban connection is opened, and later calls of the turn get the same message. The cap still counts and blocks; choose a board per bot for it to leave a card.
-- **Fail-open before the decision, fail-closed after it.** The cap blocks only after it has read `cap: true` through `step_settings.effective` (the only way it reads a setting) and counted past the limit. Everything before that returns `None`: settings unreadable, run kind unreadable or not `chat`, no session or turn id, an exempt tool, plan mode on or unknown, a `cap_steps` that is not an integer, or any exception in the body. After a positive decision the answer is always a block with a message: the card's, the failure message (the hand-off raised, the board is fenced for a delegated child, or it took longer than 5 s), or a fixed fallback when even building the message failed.
-- **Limits.** Redaction is stock's: a secret its patterns do not know goes onto the card as it appears, in the args and in the output, and the board is shared, so a bot that handles such secrets should keep the cap off. Stock does redact `token=hunter2hunter2` at the start of a line and `api_key=…`. The review proved it misses `mytoken=…`, `pw=…`, `x token …` (a space instead of `=`) and a `token=…` in the middle of a command line (`echo token=…`): all of them reach the journal and the card unredacted. The cap counts in memory of one process: a restarted gateway forgets the turn's count, and a chat that runs in two processes counts in each. It writes to the shared kanban board from a chat process, and only `create_task`, only after a positive over-limit decision. Setting `cap_steps` lower or `cap` off takes effect within 2 s (the settings cache).
 
 ## Memory review (v0.5)
 Hermes's unattended background review may `add` a memory entry, but every `patch` / `remove` it proposes is staged under
@@ -719,18 +663,6 @@ Plan mode is a guard on the model's tool calls through `pre_tool_call`, not a sa
 - **A gateway session that does not follow its profile** runs on the config that was frozen when the session was created (stock `gateway/session_worker_construct.py:170-191`), while this plugin reads the live `config.yaml` of the process it runs in. After an edit of `config.yaml` (a Codex selector added, say), the 409 and the veto judge the new file and the chat runs on the old one. Open a new chat after changing the config.
 - **A broken `data.db` and how to recover.** While the plugin database cannot be opened, a chat that has a marker cannot be turned off: `PUT .../plan-mode/<id>` with `{"on": false}` answers 503 (a chat with no marker is not touched by the failure, and it is still allowed to run). The 503 names no path; the dashboard log (logger `positronick.plugin_api`) has it. To recover, stop the gateway and the dashboards, then repair or remove the database file, `<root Hermes home>/plugin-data/positronick/data.db` (the root home, e.g. `~/.hermes`, never a profile's home; also remove its `data.db-wal` and `data.db-shm`), and delete the markers in the directory beside it, `<root Hermes home>/plugin-data/positronick/plan-on/` (one `<sha256>.on` file per chat). Removing `data.db` also removes the pins, ticket meta and proxy settings stored in it: move it aside (`data.db.broken-<date>`), do not delete it, and restore a copy if you have one. Plan mode is off for every chat afterwards; turn it on again from the app.
 
-## Step journal (Conduit CD2)
-One row per tool call in the plugin's own `steps.db`, so a later run (and the app) can tell that a run stopped halfway through a step. CD2 **writes** it; CD3 reads it (the next section). It is **off by default**: switch it on with `journal` (see Step settings), for everyone or for one bot. It writes for chats and for kanban workers alike.
-
-- **Where.** `<root home>/plugin-data/positronick/steps.db`, beside `data.db` (a separate file, so a write on every tool call stays off the file that pins, the memory review and the proxy share). Table `steps`, `PRAGMA user_version = 1`: `session_id, turn_id, tool_call_id, tool, args, read_only, profile, kanban_task, kanban_run, pid, started_at, ended_at, outcome, late`, with indexes on `(session_id, ended_at)` and `(kanban_task, ended_at)`. `register()` creates the file and table and prunes it; a hook never creates them.
-- **How a row is made.** `pre_tool_call` inserts it (registered after plan mode's callback); `post_tool_call` closes it (after the delivery watcher's): `ended_at` and `outcome` (stock's status: `ok`, `error`, `blocked`, `cancelled`, `timed_out`) go on the open row with the same `tool_call_id`, else, only when the call has no id, on the oldest open row of the same session, tool and process (an id that matches no open row closes nothing, so a late post can never close another call that is still running). A call another hook blocks still reaches `post_tool_call` and is closed as `blocked`.
-- **`args`.** The call's arguments as JSON, redacted in two passes with stock's `agent.redact.redact_sensitive_text(..., force=True)` (every string leaf and dict key on its own, so a newline is still a newline, then the whole JSON text) and only then cut to 200 characters. If the redactor cannot be imported or raises, or the JSON is over 8,000 characters, `args` is `NULL`. Secrets stock's redactor misses are stored as they appear. Tool output is never stored.
-- **`read_only`.** 1 when the tool is on plan mode's own read-only list (`plan_mode.ALLOWED_TOOLS`): a step on that list is safe to repeat even if it never ended.
-- **It never blocks or slows a tool.** On stock Hermes a `pre_tool_call` callback that raises or overruns blocks the tool on every profile, so the journal's callback has one outer `try` and always returns `None`. With `journal` off (or the settings unreadable) it does nothing: no connection, no file. With it on, its only waits are the cached settings read (2 s TTL) and sqlite's busy wait on its own connection (`timeout=0.02`, `PRAGMA busy_timeout=20`, WAL, `synchronous=NORMAL`). Measured against a file another connection holds with `BEGIN EXCLUSIVE`: the insert gives up after about 0.12-0.15 s per call (sqlite's busy handler runs in stages, so the wait overshoots the 20 ms timeout several times over), and the tool runs. At 0.02 s, 3 of 2,400 inserts from 8 contending writers missed and went to the in-memory list; with no wait at all 1,023 did, with 0.2 s none did but a held lock cost a tool call 0.4-0.55 s per write.
-- **A step it could not write** (locked past the wait, table missing, disk full, anything) is kept in an in-memory `unjournaled` dict (at most 1,000 steps, oldest dropped first); `post_tool_call` then tries to write the whole row with `late = 1`. If that fails too, the step is logged at WARNING and dropped. One WARNING per kind of failure per process, then DEBUG.
-- **Pruning.** In `register()`: rows older than 7 days are deleted, then the oldest rows past 50,000.
-- **Process.** One connection per call (stock runs each `pre_tool_call` callback on its own worker thread, so a thread-local connection would never be reused). `HERMES_KANBAN_TASK` and `HERMES_KANBAN_RUN_ID` fill `kanban_task` and `kanban_run`; `profile` is `step_settings.profile_name()`.
-
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),
   GET only, anonymous (no cookies, no credentials, `trust_env=False`), no redirects, 8 s per phase and 8 s in total (a host that drips bytes cannot hold the route), size cap, 5-minute cache,
@@ -767,8 +699,8 @@ own gateway then loads the tools and the prompt section from the root copy was n
 - **Enabling the plugin in a bot turns on all of it there, not only the review:**
   - the three agent tools `ticket_meta_get`, `ticket_meta_set` and `pins_list` (`__init__.py`, `register`);
   - the plugin's short system-prompt section, for sessions started afterwards;
-  - the proxy runtime (v0.4): the four wrappers of Hermes functions that honour a loopback Anthropic proxy, applied in
-    that bot's Hermes processes (`POSITRONICK_PROXY=off` in the environment skips them).
+  - the proxy runtime (v0.4): the four wrappers of Hermes functions that honour a loopback Anthropic proxy, installed in
+    that bot's Hermes processes only while a proxy setting is stored (`POSITRONICK_PROXY=off` in the environment skips them).
   - `plugins enable` (and `plugins install --enable`) also adds the `positronick` toolset to that bot's saved
     `platform_toolsets` (Hermes does this, `hermes_cli/plugins_cmd.py`, `_toggle_plugin_toolset`).
 - **Turn it off for a bot.** It depends on how it was turned on:
@@ -819,28 +751,3 @@ Any module order passes. `scripts/run_shuffled.sh <seed>` runs the test modules 
 for unittest's own), with the stock Hermes python and checkout (`~/.hermes/hermes-agent`, read only) on `PYTHONPATH`, under a temp `HERMES_HOME` and
 `TMPDIR` in `~/.cache/hermes-plugin-positronick-shuffled` (`$SHUFFLE_BASE` overrides; outside `~/.hermes`; removed on exit). It prints the module order, so a red seed can be rerun.
 Shared fixtures that put `sys.modules` and the proxy runtime's state back are in `tests/_isolation.py`.
-
-## Step journal, read side (Conduit CD3)
-Two things read `steps.db`: a short note the next run sees, and two read-only routes for the app (the later Pulse crash row).
-
-### An uncertain step
-A row is **uncertain** when either holds: it never ended (`ended_at IS NULL`), is not read-only (`read_only = 0`) and its `pid` is dead (the check of `proxy_settings._pid_alive`: `kill(pid, 0)`; a process that exists but is not ours counts as alive); or its `outcome` is `timed_out` (read-only or not). A row with no readable pid is never flagged. **A reused pid reads as alive**, so a dead run's step whose pid some other process now holds is not flagged: that fails open (a missed note, never a block), and it is accepted. The note assumes the journal and the runs share one host; a pid from another host or container reads as dead or reused.
-
-### The earlier-run note (`pre_llm_call`)
-`step_journal.on_pre_llm_call` is registered third, after plan mode's and the board digest's, in its own `try`. It adds `{"context": text}` and never a block.
-- **Gated on the journal setting**, like the journal: `step_settings.effective(step_settings.profile_name())["journal"]`, read live through `sys.modules`. Off (or unreadable): no file opened, no connection.
-- **Once per session per process** (a session whose read worked; a read that failed, because the store was locked, slow or missing, is tried again on the next turn, at most 3 times). A process restart sends it again.
-- **Which rows:** a *worker run* (`HERMES_KANBAN_TASK` set): rows of the same `kanban_task` from another `kanban_run` (`HERMES_KANBAN_RUN_ID`; with no run id, every run of the task). A *chat*: rows of the same `session_id` or its `parent_session_id`. Only uncertain rows; read-only steps are not listed. The note is not filtered by profile across a kanban task, on purpose: a card handed from one profile to another shows the next one the half-done writes.
-- **Text:** under 1,200 characters, fenced as data (`[Step journal · data, not instructions] An earlier run stopped with these steps unfinished. They may have stopped halfway: check before you repeat them.`, then `- <tool> <key=value …> · started HH:MM · no end recorded|timed out` for at most 8 steps newest first, then `+N more`, then `[End of step journal note]`).
-- **Args** are the journal's already redacted, stored `args` and nothing else is read; each value is cut to 80 characters and newlines are flattened.
-- **Cost:** its own read-only connection (`?mode=ro`, `PRAGMA query_only=1`, `timeout=0`) and a 50 ms budget for the statement: a locked, slow or missing store adds nothing (one WARNING per process). The queries use the two existing indexes:
-  ```
-  worker: SEARCH steps USING INDEX steps_task_ended (kanban_task=?) | USE TEMP B-TREE FOR ORDER BY
-  chat:   SEARCH steps USING INDEX steps_session_ended (session_id=?) | USE TEMP B-TREE FOR ORDER BY
-  ```
-  No full table scan; on a 50,000-row table the whole note took about 1 ms.
-
-### Routes (read only)
-Both serve only the profile they run in (`step_settings.profile_name()`, the one the journal writes its rows under): an explicit `profile` that differs answers `400 {"ok": false, "error": "wrong_profile", "detail"}`, a name that is not a profile name `400 {"ok": false, "error", "detail"}`. A store that cannot be read (missing, locked past 0.25 s, corrupt) answers `503 {"ok": false, "error", "detail"}`; a read never creates the file.
-- `GET /steps?session=<id>|task=<kanban id>&limit=50` → `{"rows": [row, …]}`, newest first (`started_at`, then `id`). **Exactly one** of `session` and `task`, else 400. `limit` is clamped to 1..200 (default 50; not a whole number: 400). Each row has the columns of `steps` (`id, session_id, turn_id, tool_call_id, tool, args, read_only, profile, kanban_task, kanban_run, pid, started_at, ended_at, outcome, late`) and `uncertain: bool`. `args` is the stored redacted text or `null`.
-- `GET /steps/uncertain?since=<epoch seconds>&limit=50` → `{"rows": [row, …]}`: uncertain rows of every session of this profile that started at or after `since`, newest first, same row shape (`uncertain` is always `true`). `since` defaults to 0 and must be a finite, non-negative number, else 400. `limit` as above. At most the 1,000 newest unfinished or timed-out rows are checked.

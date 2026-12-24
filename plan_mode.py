@@ -444,8 +444,10 @@ def configured_runtime() -> str:
 
 
 def _stored_route(record: Any) -> Dict[str, Any]:
-    """The runtime route of a session record, projected with Hermes's public ``persistence.gateway.routing.gateway_runtime``
-    (same precedence as a resumed chat: nested ``gateway_runtime`` first, then top-level fields, billing provider filling a gap)."""
+    """The runtime route of a session record, read through Hermes's public ``persistence_assembly.open_persistence_reader``
+    and projected with ``persistence.gateway.routing.gateway_runtime`` (not documented as a public API: ``hermes plugins
+    validate`` lists it as a private core import; same precedence as a resumed chat: nested ``gateway_runtime`` first, then
+    top-level fields, billing provider filling a gap)."""
     from persistence.gateway.routing import gateway_runtime
 
     route = gateway_runtime(record.model_config,

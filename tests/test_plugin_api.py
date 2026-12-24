@@ -72,7 +72,7 @@ class HealthHermesVersionTest(unittest.TestCase):
 
     def test_health_says_api_8_plugin_0_9_0_and_lists_quota_accounts_then_litellm(self):
         body = self.api.health()
-        self.assertEqual((body["version"], body["api"]), ("0.10.0", 8))
+        self.assertEqual((body["version"], body["api"]), ("0.11.0", 8))
         self.assertEqual(body["features"][-3:], ["quota_accounts", "litellm", "needs_you"])
 
 
