@@ -993,13 +993,13 @@ class RouteTest(QuotaCase):
 
     def test_health_says_api_8_plugin_0_9_0_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.9.0", 8))
+        self.assertEqual((body["version"], body["api"]), ("0.10.0", 8))
         self.assertIn("quota", body["features"])
-        self.assertEqual(body["features"][-4:], ["quota", "usage", "quota_accounts", "litellm"])  # U1 appends usage after quota; 0.9.0 appends quota_accounts, then litellm (A5)
+        self.assertEqual(body["features"][-5:], ["quota", "usage", "quota_accounts", "litellm", "needs_you"])  # 0.10.0 keeps both sides: quota/usage, accounts/litellm, needs_you
 
     def test_plugin_yaml_and_manifest_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.9.0")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.9\.0$")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.10.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.10\.0$")
 
 
 if __name__ == "__main__":

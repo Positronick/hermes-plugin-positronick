@@ -40,6 +40,11 @@ Routes:
                              400 wrong_profile; cached 5 min, an upstream read at most once per 5 minutes) (v0.7)
   /usage                  -> GET the subscription / API cost split per route and per day, and the top 20 chats, from this profile's state.db opened read only
                              (?profile=&days=1..365, default 30; 400 wrong_profile; 200 unsupported_schema; 503 state_unavailable; cached 60 s) (v0.8)
+  /needs-you              -> GET the kanban cards blocked on the person (block kind needs_input) on every board that is not archived, newest
+                             block first, each with the bot's reason, its last comment and the choices it offered; boards are opened read only (v0.9)
+  /needs-you/{board}/{task_id}/answer -> POST {text, resume?, author?}: the answer is written as a comment and the card is unblocked, both through
+                             stock's own kanban calls (resume false: comment only); 400 bad_request, 404 not_found, 409 not_waiting,
+                             409 / 503 not_resumed (the comment was saved; the unblock changed nothing / failed)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout per phase and 8 s in total, a size cap, and a cache (5 minutes
@@ -63,15 +68,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.9.0"
+PLUGIN_VERSION = "0.10.0"
 API_VERSION = 8
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"]
 
 
 def _load_ticket_meta():
@@ -248,6 +253,22 @@ def _load_usage():
 
 
 usage = _load_usage()
+
+
+def _load_needs_you():
+    """Load needs_you.py by path, reusing sys.modules (pure stdlib; it reaches stock's kanban only through imports inside its functions)."""
+    name = "positronick_needs_you"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "needs_you.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+needs_you = _load_needs_you()
 memory_review = _load_memory_review()
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
@@ -539,6 +560,59 @@ def ticket_meta_put(board: str, task_id: str, body: Dict[str, Any]) -> JSONRespo
     except ValueError as exc:
         return _meta_error(str(exc))
     return JSONResponse({"ok": True, "item": item})
+
+
+# -- needs you (v0.9) --------------------------------------------------------------------------------------------------
+# A sign-in that names a shared credential, not a person (the dashboard's session token): its answers are signed like a loopback one.
+_NON_PERSON_LOGINS = frozenset({"session-token"})
+
+
+def _needs_you_error(code: str, message: str, status: int) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": code, "detail": message}, status_code=status)
+
+
+def _answer_author(request: Request, client_author: Any) -> str:
+    """Who an answer is from: the signed-in person (never an e-mail address: a comment is task context sent to model providers), else the
+    name the client sent, else the OS account that runs this Hermes."""
+    session = getattr(request.state, "session", None)
+    if session is not None and getattr(session, "provider", "") not in _NON_PERSON_LOGINS:
+        for attr in ("display_name", "user_id"):
+            value = str(getattr(session, attr, "") or "").strip().partition("@")[0].strip()
+            if value:
+                return value[:80]
+    return (client_author.strip()[:80] if isinstance(client_author, str) else "") or needs_you.host_user() or "dashboard"
+
+
+@router.get("/needs-you")
+def needs_you_list() -> JSONResponse:
+    try:
+        return JSONResponse(needs_you.list_items())
+    except Exception as exc:  # noqa: BLE001 - stock's kanban missing or changed: a clear 503, never a 500 with a traceback
+        _log.warning("needs-you list unavailable: %s", exc)
+        return _needs_you_error("unavailable", f"The boards could not be read ({type(exc).__name__}).", 503)
+
+
+@router.post("/needs-you/{board}/{task_id}/answer")
+def needs_you_answer(board: str, task_id: str, request: Request, body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    payload = body if isinstance(body, dict) else {}
+    try:
+        result = needs_you.answer(board, task_id, payload.get("text"), author=_answer_author(request, payload.get("author")),
+                                  resume=payload.get("resume", True))
+    except needs_you.NotFound as exc:
+        return _needs_you_error("not_found", str(exc), 404)
+    except needs_you.NotWaiting as exc:
+        return _needs_you_error("not_waiting", str(exc), 409)
+    except needs_you.NotResumed as exc:  # the comment is on the card; the unblock is not done
+        if exc.failed:
+            _log.warning("needs-you answer saved but not resumed: %s", exc)
+        return JSONResponse({"ok": False, "error": "not_resumed", "detail": str(exc), "comment_saved": True, "status": exc.status},
+                            status_code=503 if exc.failed else 409)
+    except ValueError as exc:
+        return _needs_you_error("bad_request", str(exc), 400)
+    except Exception as exc:  # noqa: BLE001 - a board that cannot be written (locked, read-only, stock changed)
+        _log.warning("needs-you answer failed: %s", exc)
+        return _needs_you_error("unavailable", f"The card could not be updated ({type(exc).__name__}).", 503)
+    return JSONResponse(result)
 
 
 # -- pins (v0.3) -------------------------------------------------------------------------------------------------------

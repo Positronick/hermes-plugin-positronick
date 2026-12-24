@@ -1121,17 +1121,16 @@ class NoSecretTest(UsageCase):
 
 
 class HealthTest(UsageCase):
-    def test_health_says_api_8_plugin_0_9_0_and_lists_usage_before_quota_accounts_and_litellm(self):
+    def test_health_says_api_8_plugin_0_10_0_and_lists_usage_before_quota_accounts_litellm_and_needs_you(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.9.0", 8))
-        self.assertEqual(body["features"][-3:], ["usage", "quota_accounts", "litellm"])  # 0.9.0 appends quota_accounts after usage, A5 appends litellm
-        self.assertEqual(body["features"][-4], "quota")
+        self.assertEqual((body["version"], body["api"]), ("0.10.0", 8))
+        self.assertEqual(body["features"][-5:], ["quota", "usage", "quota_accounts", "litellm", "needs_you"])
 
     def test_plugin_yaml_and_manifest_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.9.0")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.10.0")
         import re
 
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.9\.0$")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.10\.0$")
         self.assertIsNone(re.search(r"0\.7\.1", (ROOT / "plugin.yaml").read_text().split("\n", 2)[1]))
 
     def test_the_route_is_get_only(self):

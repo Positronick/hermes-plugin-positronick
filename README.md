@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.8)
+# hermes-plugin-positronick (v0.10.0)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -26,13 +26,17 @@ Positronick Agent's companion plugin for Hermes.
   A5 (feature `litellm`, still api 8) adds the spend and budget of each LiteLLM key a route uses to `/quota`, and `litellm_key` to `/usage`. See "LiteLLM keys".
 - **v0.8.1** (safety review t_75f04fc8, M1-M3; `quota.py` only, api stays 7): SuperGrok `not_connected` obeys the 300 s floor; a profile reads xAI only from its
   own `auth.json`; Claude's numbers come only from a Hermes-owned token passed to stock explicitly. See "The three sources" and "Login health".
+- **v0.10.0**: merges the 0.9.0 accounts / LiteLLM work with **Needs you**; api stays 8 and both sides' features are listed by `/health` (`quota_accounts`, `litellm`, `needs_you`).
+- **v0.9** adds **Needs you**: one list of the kanban cards that wait on the person (blocked with kind `needs_input`) across every board, and
+  an answer that is written as a comment and unblocks the card through Hermes's own kanban calls. Two REST routes, `needs_you.py`, and the
+  plugin's first desktop half, `desktop/plugin.js` (a page in Hermes Desktop). No bot tool, no hook. `api` is 8. See "Needs you (v0.9)".
 
 ## Install
 Install it from GitHub by `owner/repo` (or the full `https://github.com/Positronick/hermes-plugin-positronick` URL), pinned to a full commit sha.
 A commit cannot name its own sha, so look up the sha of the release tag first:
 
 ```sh
-git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.9.0   # the 40-hex sha is the first column
+git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.10.0   # the 40-hex sha is the first column
 hermes plugins install Positronick/hermes-plugin-positronick --ref <that full sha> --force --enable
 hermes gateway restart
 ```
@@ -40,7 +44,7 @@ For a bot profile, put `-p <bot>` after `hermes` (see "Installing for your bots"
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `litellm.py`, `dashboard/…`).
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `usage.py`, `needs_you.py`, `litellm.py`, `dashboard/…`, `desktop/plugin.js`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
   settings, the step settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
@@ -50,10 +54,11 @@ For a bot profile, put `-p <bot>` after `hermes` (see "Installing for your bots"
   `/health`, `/catalog/listings`, `/catalog/skill-index`, `/ticket-meta`, `/ticket-meta/export`,
   `/ticket-meta/{board}/{task_id}`, `/ticket-meta/prune`, `/pins`, `/pins/export`, `/pins/{pin_id}`,
   `/pin-keep/{chat}`, `/proxy`, `/proxy/global`, `/proxy/effective`, `/proxy/status`, `/proxy/bot/{name}`, `/steps-settings`, `/steps-settings/global`, `/steps-settings/effective`, `/steps-settings/bot/{name}`, `/steps`, `/steps/uncertain`, `/memory-review/sweep`, `/memory-review/log`,
-  `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`, `/quota`.
+  `/memory-review/undo/{decision_id}`, `/deliveries/{delivery_id}?bot=<name>`, `/app-chats/{session_id}`, `/plan-mode/{session_id}`, `/quota`, `/usage`, `/needs-you`, `/needs-you/{board}/{task_id}/answer`.
 - Four agent tools in toolset `positronick` (`ticket_meta_get`, `ticket_meta_set`, `pins_list`, `propose_plan`) and one system-prompt
   section, plus the render-hint section (below). Hooks: `post_tool_call` (observer: the delivery watcher), `post_compaction` (observer), `pre_llm_call` and
   `pre_tool_call` (plan mode, below), a second `pre_llm_call` (the board digest, below) and a third (the step journal's earlier-run note, below); no slash commands, CLI commands or dashboard tab.
+- One page in Hermes Desktop and the Webapp, **Needs you** (`desktop/plugin.js`; off until you switch it on under Plugins). See "Needs you (v0.9)".
 
 ## Ticket meta (v0.2)
 ### What it stores
@@ -603,6 +608,50 @@ model, api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_wri
 estimated_cost_usd, actual_cost_usd, cost_status`. Stock's own query for `/api/analytics/usage` (`hermes_cli/web_routers/analytics.py` :80-113 and :115, both versions) is
 `persistence/sqlite/conversation/usage_analytics.py` `daily_usage` / `session_usage_totals` (`FROM sessions WHERE started_at > ?`), which the by-day tokens and the route totals match.
 Imported lazily: `hermes_constants.get_hermes_home`, `hermes_cli.auth.read_credential_pool`.
+
+## Needs you (v0.9)
+A bot that cannot go on without you blocks its kanban card with kind `needs_input` (stock `kanban_block`). Those cards sit in the blocked
+column of whichever board they are on. This feature shows them in one list across every board, and lets you answer each one.
+
+**The list.** `GET /needs-you` answers `{items, boards, errors, kind}`. An item is a card with `status = blocked` and `block_kind = needs_input`
+on a board that is not archived: `board`, `board_name`, `id`, `title`, `assignee`, `priority`, `reason` (what the bot wrote when it blocked),
+`body`, `last_comment` (`{author, body, at}` or `null`), `choices`, `question` and `blocked_at`. Newest block first, at most 300. `boards` has
+each board's `waiting` count; a board that cannot be read is named in `errors` and the others still answer. Every board is opened through a
+read-only connection (`mode=ro`, `query_only`): the list cannot write. Cards blocked for another reason (`capability`, `transient`, or a card
+the failure breaker parked with no kind) are not listed: they do not wait on an answer.
+
+**The answer.** `POST /needs-you/{board}/{task_id}/answer` with `{"text": "...", "resume": true}`:
+1. the card is read again, and refused unless it is still blocked on `needs_input` (`409 not_waiting`; nothing is written);
+2. the text is written as a comment, `ANSWER: <text>`, with stock's `kanban_db.add_comment`;
+3. the card is unblocked with stock's `kanban_db.unblock_task`, on a connection from stock's `kanban_db_connect.connect(board=)`.
+
+So the board's events, its guards and the dispatcher see what a comment and an unblock made on the board itself would give them: the card goes
+back to `ready` (or to `todo` while a parent is open) and **its assignee is started again** with your answer in the comments. `"resume": false`
+writes only the comment and leaves the card blocked, for a card that should stay parked. The comment's author is the signed-in person's name
+(never an e-mail address), else `author` from the body, else the OS account that runs Hermes. Refusals: `400 bad_request` (empty text, more
+than 4,000 characters, a `resume` that is not a boolean, a board name that is not one), `404 not_found` (no such board or card; a missing board
+is never created), `409 not_waiting`, `503 unavailable` (the board could not be written; when it is the comment that fails, the unblock
+is never tried and nothing changes). If the comment is written and the unblock then changes nothing (`409`) or fails (`503`), the answer
+is `{"ok": false, "error": "not_resumed", "comment_saved": true, "status": "blocked", "detail"}`: never a success, and the card can be
+answered again.
+
+**Choices (optional, for the bot that blocks).** One line `Choices: first | second | third` in the block reason, or in a later comment, is
+shown as buttons; pressing one sends it as the answer. At most 6, each up to 80 characters. `question` is true when there are choices or the
+reason or the last comment contains a question mark; the page shows those cards first and folds the rest under "parked without a question".
+
+**The page.** `desktop/plugin.js` is the plugin's desktop half: a page at `/needs-you` with a sidebar entry and a ⌘K command ("Open Needs
+you"). It reads the list every 30 seconds while it is open and after each answer. Hermes Desktop copies the half out of the installed package
+and lists it under Plugins, **off until you switch it on**; the Webapp serves the same copy. A Desktop connected to a remote Hermes does not
+see that machine's `plugins/` folder: install the desktop half there with **Install from Git** and the Desktop target checked.
+
+**Limits.** It lists kanban cards only. A question a bot asks inside a chat (`clarify`) is held by that chat's session and is not in any store
+this plugin can read, so it is not on the page. On a busy fleet many `needs_input` cards are parked work with no question written; the page
+folds them, it does not hide them. An answer cannot be taken back from here: comment on the card, or block it again from the board.
+
+**What it relies on in stock Hermes (v1.0.8, read and run):** `hermes_cli.kanban_db`: `list_boards(include_archived=False)`,
+`kanban_db_path(board)`, `get_task`, `add_comment`, `unblock_task`, the `tasks.status` / `tasks.block_kind` columns, `task_events` rows of kind
+`blocked` with a JSON `reason`, and `task_comments`; `hermes_cli.kanban_db_connect.connect(board=)`. All are imported inside the functions, so a
+Hermes without them answers `503 unavailable` on these two routes and the rest of the plugin is unaffected.
 
 ## Bot delivery receipts (v0.5)
 `delivery_watch.py` follows a `message_agent` send. A `post_tool_call` hook acts only on a `message_agent` result whose top-level
