@@ -110,6 +110,28 @@ _MISSING = object()
 CLAUDE_OWNED_TOKEN = "sk-ant-oat-FIXTURE-OWNED"
 
 
+def claude_row(key, token, **over):
+    """One owned Claude login as ``quota._default_claude_accounts`` builds it."""
+    row = {"key": key, "label": None, "token": token, "status": None, "status_at": None, "status_reason": None, "reset_at": None, "inherited": False, "dead": False}
+    row.update(over)
+    return row
+
+
+def xai_account(key, token, **over):
+    """One SuperGrok login as ``quota._default_xai_accounts`` builds it (A2)."""
+    row = {"key": key, "label": None, "token": token, "sub": None, "email": None, "status": None, "status_at": None, "status_reason": None, "reset_at": None,
+           "inherited": False, "dead": False}
+    row.update(over)
+    return row
+
+
+def codex_account(key, principal, **over):
+    """One Codex login as ``quota._default_codex_accounts`` builds it (A2): no token, a principal, an email claim."""
+    row = {"key": key, "label": None, "principal": principal, "email": None, "status": None, "status_at": None, "status_reason": None, "inherited": False, "dead": False}
+    row.update(over)
+    return row
+
+
 class QuotaCase(unittest.TestCase):
     def setUp(self):
         self._env = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
@@ -124,13 +146,15 @@ class QuotaCase(unittest.TestCase):
         self.net = Net()
         self.usage_calls = []
         self.usage = {}  # provider -> snapshot | Exception | None
-        self.creds_calls = []
-        self.creds = {"provider": "xai", "api_key": "", "base_url": "https://api.x.ai/v1"}
+        self.xai_rows = []  # the SuperGrok logins as ``quota._default_xai_accounts`` builds them (A2): none unless a test calls login_xai()
+        self.codex_rows = []  # the Codex logins as ``quota._default_codex_accounts`` builds them (A2)
+        self.codex_credential = {"token": CODEX_TOKEN, "base_url": None, "principal": None}  # the login ``quota._default_codex_credential`` hands the fetcher (None: no Codex login)
+        self.codex_calls = []  # api_key / base_url / read_only of every CODEX fetcher call, in order
         self.model_cfg = {}
         self.present = {}  # provider -> {name: bool}: the stub of the local credential presence check (a fingerprint of booleans)
-        self.xai_own = {"pool": True, "state": True, "token": True}  # what THIS home's own auth.json holds for xai-oauth (0.8.1, M2): the default is "has its own login"
         self.claude_owned = {"pool": True}  # the HERMES-OWNED Claude credentials (0.8.1, M3): the default is "has one", so the stock fetcher is called
         self.claude_token = CLAUDE_OWNED_TOKEN  # the owned token handed to stock explicitly (None: nothing owned, no fetcher call)
+        self.claude_rows = None  # a list of claude_row(...) dicts: the owned logins in the order stock serves them (None: the one row of claude_token)
         self.fetch_keys = []  # the api_key of every ANTHROPIC fetcher call, in order (None: no explicit key)
         self.presence_calls = []
         self.warn = {}  # provider -> number | Exception | None (the stub of the stock policy lookup)
@@ -138,14 +162,16 @@ class QuotaCase(unittest.TestCase):
             "_clock": self.clock,
             "_client_factory": self.net.factory,
             "_usage_fetcher": self._fetch,
-            "_xai_credentials": self._xai,
+            "_xai_accounts": lambda: [dict(r) for r in self.xai_rows],
+            "_codex_accounts": lambda: [dict(r) for r in self.codex_rows],
+            "_codex_credential": lambda: dict(self.codex_credential) if self.codex_credential is not None else None,
             "_xai_headers": lambda: {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"},
             "_read_config": lambda: self.model_cfg,
             "_warn_percent": self._warn_percent,
             "_presence": self._presence,
-            "_xai_own": lambda: dict(self.xai_own),
             "_claude_owned": lambda: dict(self.claude_owned),
-            "_claude_token": lambda: self.claude_token,
+            "_claude_accounts": self._claude_accounts,
+            "_process_route": lambda cfg: None,  # 0.9.0: no external-process Claude route unless a test names one
         }
         for name, value in self.patches.items():
             old = getattr(self.quota, name, _MISSING)  # a seam that an older quota.py lacks (the 0.8.1 tests run red on it, not as an import error)
@@ -163,15 +189,23 @@ class QuotaCase(unittest.TestCase):
                 os.environ[key] = value
 
     # stubs -------------------------------------------------------------------------------------------------------------
-    def _fetch(self, provider, on_error, api_key=None):
+    def _fetch(self, provider, on_error, api_key=None, base_url=None, read_only=False):
         self.usage_calls.append(provider)
         if provider == "anthropic":
             self.fetch_keys.append(api_key)
+        elif provider == "openai-codex":
+            self.codex_calls.append({"api_key": api_key, "base_url": base_url, "read_only": read_only})
         answer = self.usage.get(provider)
         if isinstance(answer, Exception):
             on_error(answer)
             return None
         return answer
+
+    def _claude_accounts(self):
+        """The stub of the owned-login list: one row for ``claude_token`` (None: nothing owned), or the rows a test put in ``claude_rows``."""
+        if self.claude_rows is not None:
+            return [dict(r) for r in self.claude_rows]
+        return [] if self.claude_token is None else [claude_row("r1", self.claude_token)]
 
     def claude_calls(self):
         return [c for c in self.usage_calls if c == "anthropic"]
@@ -186,15 +220,8 @@ class QuotaCase(unittest.TestCase):
             raise answer
         return answer
 
-    def _xai(self):
-        self.creds_calls.append(1)
-        answer = self.creds
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
     def login_xai(self):
-        self.creds = {"provider": "xai-oauth", "api_key": TOKEN, "base_url": "https://cli-chat-proxy.grok.com/v1"}
+        self.xai_rows = [xai_account("x1", TOKEN)]
 
     def get(self, **params):
         return self.http.get(f"{BASE}/quota", params=params)
@@ -213,7 +240,8 @@ class ShapeTest(QuotaCase):
         self.assertEqual(set(body), {"profile", "fetched_at", "providers"})
         self.assertRegex(body["fetched_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         for p in body["providers"]:
-            self.assertEqual(set(p), {"id", "label", "connected", "source", "account_key", "plan", "windows", "as_of", "state", "reason", "login", "warn_used_percent"})
+            self.assertEqual(set(p), {"id", "label", "connected", "source", "account_key", "plan", "windows", "as_of", "state", "reason", "login", "warn_used_percent", "accounts"})
+            self.assertEqual(p["accounts"], [])
             self.assertEqual(p["login"], {"state": "unknown", "since": None, "code": None, "why": None, "expires_at": None, "command": None})
             self.assertIsNone(p["warn_used_percent"], "no policy declared by the stub: null")
 
@@ -310,7 +338,7 @@ class ClaudeTest(QuotaCase):
     def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # QA probe A: stock counts a ``cc-`` key as OAuth and sends it to Anthropic
         self.tc(TC_GOOD)
         sent = []
-        self.quota._usage_fetcher = lambda provider, on_error, api_key=None: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
+        self.quota._usage_fetcher = lambda provider, on_error, api_key=None, **kw: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
         old = os.environ.get("ANTHROPIC_API_KEY")
         os.environ["ANTHROPIC_API_KEY"] = "cc-" + TOKEN
         self.addCleanup(lambda: os.environ.pop("ANTHROPIC_API_KEY", None) if old is None else os.environ.__setitem__("ANTHROPIC_API_KEY", old))
@@ -617,12 +645,12 @@ class DefaultWarnPercentTest(unittest.TestCase):
     def test_the_route_answers_null_on_a_hermes_without_the_function(self):
         self.install({"display_mode": "persistent", "warn_used_percent": 70}, normalize=False)
         api = load_api()
-        saved = {name: getattr(api.quota, name) for name in ("_usage_fetcher", "_xai_credentials", "_read_config", "_clock")}
+        saved = {name: getattr(api.quota, name) for name in ("_usage_fetcher", "_xai_accounts", "_read_config", "_clock")}
         self.addCleanup(lambda: [setattr(api.quota, k, v) for k, v in saved.items()])
         api.quota.reset()
         self.addCleanup(api.quota.reset)
-        api.quota._usage_fetcher = lambda provider, on_error, api_key=None: None
-        api.quota._xai_credentials = lambda: {}
+        api.quota._usage_fetcher = lambda provider, on_error, api_key=None, **kw: None
+        api.quota._xai_accounts = lambda: []
         api.quota._read_config = lambda: {}
         old = {key: os.environ.get(key) for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE")}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in old.items()])
@@ -678,11 +706,10 @@ class SuperGrokTest(QuotaCase):
         self.assertEqual((request.headers["x-grok-client-mode"], request.headers["x-grok-client-version"]), ("cli", "1.0.4"))
         self.assertEqual(request.extensions.get("timeout", {}).get("read"), 8.0)
 
-    def test_api_key_only_or_no_login_makes_no_call_and_is_not_connected(self):
-        for creds in ({"provider": "xai", "api_key": "xai-api-key", "base_url": "https://api.x.ai/v1"},
-                      {"provider": "xai", "api_key": "", "base_url": ""}, {}):
+    def test_no_login_makes_no_call_and_is_not_connected(self):
+        for rows in ([], [xai_account("x1", "")]):  # no row, or a row with no token (an API key is not a pool row of auth_type oauth: _default_xai_accounts drops it)
             self.quota.reset()
-            self.creds = creds
+            self.xai_rows = rows
             self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
         self.assertEqual(self.net.requests, [])
 
@@ -708,7 +735,7 @@ class SuperGrokTest(QuotaCase):
                 response = self.get()
                 row = self.row(response, "xai-oauth")
                 self.assertEqual((row["state"], row["windows"]), ("unknown", []))
-                self.assertTrue(row["reason"].startswith("SuperGrok"), row["reason"])
+                self.assertTrue(row["reason"].startswith("SuperGrok") or (name == "401" and row["reason"] == self.quota.WHY_RENEWS), row["reason"])  # a 401 is an old token (A2, D4)
                 self.assertNotIn(BODY_MARK, response.text)
                 self.assertNotIn("evil.example", response.text)
                 self.assertNotIn(TOKEN, response.text)
@@ -747,20 +774,15 @@ class SuperGrokTest(QuotaCase):
         window_ = self.row(self.get(), "xai-oauth")["windows"][0]
         self.assertEqual((window_["used_percent"], window_["resets_at"]), (100.0, None))
 
-    def test_credentials_that_cannot_be_resolved_are_unknown_not_a_500(self):
-        self.creds = RuntimeError(f"{TOKEN} broke")
+    def test_a_login_list_that_cannot_be_read_is_not_connected_not_a_500_and_makes_no_request(self):
+        def boom():
+            raise RuntimeError(f"{TOKEN} broke")
+        self.quota._xai_accounts = boom
         response = self.get()
         row = self.row(response, "xai-oauth")
-        self.assertEqual(row["state"], "unknown")
-        self.assertNotIn(TOKEN, response.text)
-
-    def test_a_hermes_without_the_credentials_function_says_so(self):
-        def missing():
-            raise ImportError("no resolve_xai_http_credentials")
-        self.quota._xai_credentials = missing
-        row = self.row(self.get(), "xai-oauth")
-        self.assertEqual((row["state"], row["reason"]), ("unknown", "this Hermes cannot read SuperGrok usage"))
+        self.assertEqual((row["state"], row["accounts"]), ("not_connected", []))
         self.assertEqual(self.net.requests, [])
+        self.assertNotIn(TOKEN, response.text)
 
 
 class CacheTest(QuotaCase):
@@ -827,18 +849,18 @@ class CacheTest(QuotaCase):
         self.assertEqual(self.grok_calls(), 2)
 
     def test_a_not_connected_row_obeys_the_floor_and_is_read_again_early_only_when_a_login_appears_and_a_connected_one_obeys_the_floor(self):  # M1: no bypass
-        self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
+        self.xai_rows = []
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
         self.clock.advance(100)
         self.login_xai()
         self.get(refresh=1)
-        self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (1, 0), "a login that the presence check cannot see changes nothing inside the floor")
+        self.assertEqual(self.grok_calls(), 0, "a login that the presence check cannot see changes nothing inside the floor")
         self.present["xai-oauth"] = {"pool": True}  # absent -> present: the fingerprint flipped
         self.assertEqual(self.row(self.get(refresh=1), "xai-oauth")["state"], "ok")
-        self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (2, 1))
+        self.assertEqual(self.grok_calls(), 1)
         self.clock.advance(150)  # 150 s after the connected read: the floor holds again
         self.get(refresh=1)
-        self.assertEqual((self.creds_calls.count(1), self.grok_calls()), (2, 1))
+        self.assertEqual(self.grok_calls(), 1)
         self.clock.advance(151)
         self.get(refresh=1)
         self.assertEqual(self.grok_calls(), 2)
@@ -868,7 +890,7 @@ class CacheTest(QuotaCase):
     def test_logging_out_clears_the_good_copy(self):
         self.get()
         self.clock.advance(301)
-        self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
+        self.xai_rows = []
         self.assertEqual(self.row(self.get(), "xai-oauth")["state"], "not_connected")
 
     def test_a_clock_that_moves_back_does_not_freeze_the_cache(self):
@@ -894,10 +916,10 @@ class CacheTest(QuotaCase):
         self.get()
         self.assertIsNone(self.quota.last_failure("default", "xai-oauth"))
         self.clock.advance(301)
-        self.net.routes[GROK_URL] = httpx.Response(401, text="")
+        self.net.routes[GROK_URL] = httpx.Response(403, text="")
         self.get()
         failure = self.quota.last_failure("default", "xai-oauth")
-        self.assertEqual(failure["status"], 401)
+        self.assertEqual(failure["status"], 403)
         self.assertEqual(sorted(failure), ["at", "detail", "status"])
         self.assertIsNone(self.quota.last_failure("default", "anthropic"))
         self.clock.advance(301)
@@ -943,7 +965,7 @@ class RouteTest(QuotaCase):
         self.assertEqual(response.status_code, 400)
         body = response.json()
         self.assertEqual((body["ok"], body["error"]), (False, "wrong_profile"))
-        self.assertEqual((self.net.requests, self.usage_calls, self.creds_calls), ([], [], []))
+        self.assertEqual((self.net.requests, self.usage_calls), ([], []))
 
     def test_the_own_profile_and_an_empty_one_are_served(self):
         self.assertEqual(self.get(profile="default").status_code, 200)
@@ -971,13 +993,13 @@ class RouteTest(QuotaCase):
 
     def test_health_says_api_8_plugin_0_9_0_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.9.0", 8))
+        self.assertEqual((body["version"], body["api"]), ("0.10.0", 8))
         self.assertIn("quota", body["features"])
-        self.assertEqual(body["features"][-3:-1], ["quota", "usage"])  # U1 appends usage after quota
+        self.assertEqual(body["features"][-5:], ["quota", "usage", "quota_accounts", "litellm", "needs_you"])  # 0.10.0 keeps both sides: quota/usage, accounts/litellm, needs_you
 
     def test_plugin_yaml_and_manifest_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.9.0")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.9\.0$")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.10.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.10\.0$")
 
 
 if __name__ == "__main__":

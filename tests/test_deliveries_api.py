@@ -93,13 +93,13 @@ class DeliveriesApiTest(unittest.TestCase):
     # ---- health ---------------------------------------------------------------------------------------------------
     def test_health_lists_bot_delivery_and_reports_0_9_0_api_8(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual(body["version"], "0.9.0")
+        self.assertEqual(body["version"], "0.10.0")
         self.assertEqual(body["api"], 8)
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "needs_you"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"])
 
     def test_the_manifest_and_plugin_yaml_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.9.0")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.9\.0$")
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.10.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.10\.0$")
 
     # ---- the owner ------------------------------------------------------------------------------------------------
     def test_the_owner_gets_the_status_from_to_and_the_record_files_mtime(self):

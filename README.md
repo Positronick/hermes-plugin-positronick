@@ -1,4 +1,4 @@
-# hermes-plugin-positronick (v0.9)
+# hermes-plugin-positronick (v0.10)
 
 Positronick Agent's companion plugin for Hermes.
 
@@ -22,8 +22,11 @@ Positronick Agent's companion plugin for Hermes.
 - **v0.7** adds **quota**: `GET /quota`, the subscription numbers of Claude, SuperGrok and ChatGPT / Codex in one answer. See "Quota (v0.7)".
 - **v0.8** adds **usage**: `GET /usage`, the subscription / API cost split per route and per day, and the top chats, read from the profile's own
   `state.db`. See "Usage (v0.8)".
+- **v0.9.0** (accounts spec, api 8): A2 reads SuperGrok per login (inherited ones too, each with its own token, no resolver) and lists Codex's logins. See "Accounts".
+  A5 (feature `litellm`, still api 8) adds the spend and budget of each LiteLLM key a route uses to `/quota`, and `litellm_key` to `/usage`. See "LiteLLM keys".
 - **v0.8.1** (safety review t_75f04fc8, M1-M3; `quota.py` only, api stays 7): SuperGrok `not_connected` obeys the 300 s floor; a profile reads xAI only from its
   own `auth.json`; Claude's numbers come only from a Hermes-owned token passed to stock explicitly. See "The three sources" and "Login health".
+- **v0.10.0**: merges the 0.9.0 accounts / LiteLLM work with **Needs you**; api stays 8 and both sides' features are listed by `/health` (`quota_accounts`, `litellm`, `needs_you`).
 - **v0.9** adds **Needs you**: one list of the kanban cards that wait on the person (blocked with kind `needs_input`) across every board, and
   an answer that is written as a comment and unblocks the card through Hermes's own kanban calls. Two REST routes, `needs_you.py`, and the
   plugin's first desktop half, `desktop/plugin.js` (a page in Hermes Desktop). No bot tool, no hook. `api` is 8. See "Needs you (v0.9)".
@@ -33,7 +36,7 @@ Install it from GitHub by `owner/repo` (or the full `https://github.com/Positron
 A commit cannot name its own sha, so look up the sha of the release tag first:
 
 ```sh
-git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.8.2   # the 40-hex sha is the first column
+git ls-remote https://github.com/Positronick/hermes-plugin-positronick refs/tags/v0.9.0   # the 40-hex sha is the first column
 hermes plugins install Positronick/hermes-plugin-positronick --ref <that full sha> --force --enable
 hermes gateway restart
 ```
@@ -41,7 +44,7 @@ For a bot profile, put `-p <bot>` after `hermes` (see "Installing for your bots"
 
 ## What it adds to a Hermes home
 - `<HERMES_HOME>/plugins/positronick/` (files only: `plugin.yaml`, `__init__.py`, `ticket_meta.py`, `pins.py`,
-  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `usage.py`, `needs_you.py`, `dashboard/…`, `desktop/plugin.js`).
+  `proxy_settings.py`, `proxy_runtime.py`, `memory_review.py`, `delivery_watch.py`, `step_settings.py`, `board_digest.py`, `step_journal.py`, `step_cap.py`, `quota.py`, `usage.py`, `needs_you.py`, `litellm.py`, `dashboard/…`, `desktop/plugin.js`).
 - `<ROOT home>/plugin-data/positronick/data.db` — the plugin sqlite database (WAL) holding ticket meta, pins, proxy
   settings, the step settings and the memory-review log. **This is the one folder to delete by hand** to drop every stored value. It lives at the Hermes *root* home,
   not inside the active profile, so a tool running in profile `scout` and the dashboard read the same file. `hermes
@@ -369,16 +372,18 @@ providers, always all three in this order: `anthropic` (Claude), `xai-oauth` (Su
       "as_of", "state": "ok"|"stale"|"unknown"|"not_connected", "reason", "login": {"state": "unknown", ...},
       "warn_used_percent": number 0..100 | null}]}
 
+**Time limit (0.9.0, A5b).** The whole answer has ONE deadline, `QUOTA_TOTAL_SECONDS = 10` s (the app's read limit is 15 s, so 5 s are left for local work and the network), set when the answer starts and shared by every reader: Claude pool rows, TeamClaude, Codex, every SuperGrok login and LiteLLM. Each request waits `min(5 s, time left)`. A row whose turn comes after the deadline is not asked: `stale` with its old numbers, or `unknown` if it was never read, with the fixed reason `did not answer in time`; it counts as attempted, so the 300 s floor stands and the next poll does not pile on.
+
 Window ids: `five_hour`, `week`, `opus_week`, `sonnet_week`, `fable_week`, and for Codex `session` / `week`. Each row's `login` is the login health (v0.7.1, see "Login health"). `warn_used_percent` (Q1b, an optional field: no api bump) is the warn threshold of that provider's
 `account_usage_policy()` run through stock `agent.account_usage.normalize_account_usage_policy`, and only when its `display_mode` is `persistent`;
-otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when the lookup raises. It is read when the answer is built, not cached. The answer carries no token, no upstream body, no header and no URL; the app needs no secret. `/health` lists `quota`
-(`api` 6). An explicit `profile` that is not the one this route runs in answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read
+otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when the lookup raises. It is read when the answer is built, not cached. The answer carries no token, no upstream body, no header and no URL; the app needs no secret. `/health` lists `quota` and, from 0.9.0, `quota_accounts`
+(`api` 8). An explicit `profile` that is not the one this route runs in answers `400 {"ok": false, "error": "wrong_profile"}` before anything is read
 (Hermes logins are per profile; same rule as `/memory-review`).
 
 ### The three sources
 - **Claude (Q1b: the route decides the source).** On a **TeamClaude route** (this profile's `model.provider` is `anthropic` and its `model.base_url`
   is on the literal `127.0.0.1`, never `localhost`, `::1`, another host or a URL with a password) the plugin asks `GET <that origin>/teamclaude/quota`
-  (2 s, no key, no cookie, no redirect, 256 KB cap) and **only that**: it never calls Hermes's `fetch_account_usage("anthropic")` there, not even
+  (2 s per phase and 5 s in total, no key, no cookie, no redirect, 256 KB cap) and **only that**: it never calls Hermes's `fetch_account_usage("anthropic")` there, not even
   after a TeamClaude failure. Why: stock's resolver counts the proxy's `cc-` key as OAuth and would send it to `api.anthropic.com` every 5 minutes,
   and with no env key it reads (and can refresh) Claude Code's own login, which is not the account TeamClaude serves. It reads
   `aggregate.fiveHour` / `weeklyShared` / `weeklySonnet` / `weeklyFable` (`utilization` 0..1 becomes a percent, `nextResetAt` milliseconds become a time;
@@ -388,6 +393,7 @@ otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when 
   reads a live "Current week"); an API key there has no plan limits: `unknown`, reason "API key, no plan limits", and TeamClaude is not asked (there is
   no loopback to ask). A failed read (either source), or a config that cannot be read (the route cannot be told, so neither source is called), answers
   `Claude usage not readable: <status phrase | class name | config unreadable>` and the last good numbers stay as `stale` for up to 6 h.
+  **0.9.0:** on a direct route each owned login is read on its own and listed in `accounts` (see "Accounts"); the row's own numbers are the active account's.
   **0.8.1 (M3): Claude's numbers on a direct route come only from a login Hermes itself holds, passed to stock explicitly; Claude Code's own login is never used.**
   On a route that is not TeamClaude the plugin calls `fetch_account_usage("anthropic", api_key=<token>)` and never without the key, so stock does not resolve a
   credential: it reads neither `~/.claude/.credentials.json` nor the macOS Keychain, refreshes nothing and rewrites no file. The token, first match:
@@ -396,21 +402,92 @@ otherwise `null`, and `null` on a Hermes without that function (0.23.6) or when 
   `claude_code` nor `env:*`. With none of them the row is `not_connected` and the fetcher is **not called**. The token lives in a local variable for that one call:
   never in the cache, the presence fingerprint, the answer or a log. The TeamClaude route is unchanged. The presence check that reopens the floor for a login made
   a minute ago counts the same credentials only.
-- **ChatGPT / Codex.** `fetch_account_usage("openai-codex")`, source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
-  token). Windows `session` (5 h) and `week`. A profile with no Codex login answers `not_connected`.
+- **ChatGPT / Codex.** `fetch_account_usage("openai-codex", api_key=<this home's own Codex token>, base_url=<its host>, read_only=True)` (0.9.0: the token is read from the file, never through stock's resolver, `load_pool().select()` or a refresh; a 401 is an old token, so that account is `unknown` "Not read: its sign-in renews when Hermes next uses it.", never `relogin`; a Hermes that cannot take all three keywords is not called), source `hermes`, `account_key` = the snapshot's identity (Hermes's decoded principal, never a
+  token). Windows `session` (5 h) and `week`. A profile with no Codex login answers `not_connected`. 0.9.0 (A2) adds `accounts`: see "Accounts".
 - **SuperGrok.** Stock Hermes has no xAI usage fetcher, so the plugin makes the call itself: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
-  (fixed URL, GET, 8 s, 64 KB cap, no redirect, no env proxy), bearer from `hermes_cli.auth_xai.resolve_xai_http_credentials()` and only when that
-  answers `provider == "xai-oauth"` (an `XAI_API_KEY` alone is the pay-per-token API: `not_connected`). The one window is `week`:
-  `config.creditUsagePercent` and `config.currentPeriod.end` (else `config.billingPeriodEnd`); a missing percent next to a `currentPeriod` reads as 0 %
-  (xAI leaves it out at zero); any other shape is `unknown`. Source `grok-billing`.
-  **0.8.1 (M2): only a login in this profile's OWN `auth.json`.** Stock's `read_credential_pool` lends a named profile the root's xAI rows, and the resolver above
-  runs `load_pool().select()`, which refreshes and saves. So the plugin first reads `<this home>/auth.json` itself (a direct JSON read, not `read_credential_pool`):
-  with no `xai-oauth` pool row and no stored access or refresh token there, the row is `not_connected` and the resolver is **not called**: a bot profile never polls or
-  refreshes the root's grant. A provider-state block with no token does not count: stock's own quarantine writes `{tokens: {}, last_auth_error}` into a profile that
-  borrowed the root's grant. Login health (`login`) for SuperGrok reads this home's own `auth.json` too, so a bot with no login of its own never shows the root's
-  re-login alert. The profile that owns the grant (usually the default one) reads as before.
-  **0.8.1 (M1): a `not_connected` SuperGrok row obeys the 300 s floor** like the others (the resolver can refresh, and a failed refresh answers `not_connected`
-  too): it is asked again sooner only when this home's own `auth.json` gained an xAI login since the last read.
+  (fixed URL, GET, 8 s per phase and 5 s in total for all the logins together, 64 KB cap, no redirect, no env proxy), **once per login, with that login's own access token** (0.9.0, A2). The logins are the
+  `xai-oauth` rows of stock `read_credential_pool("xai-oauth")`, which gives this profile's rows, else the **default profile's** (read only). The old resolver
+  (`resolve_xai_http_credentials`, which runs `load_pool().select()`: it refreshes and saves, the root's grant too for an inherited row) is **no longer called**,
+  and neither is `load_pool`, `select()`, a refresh or a save. The 0.8.1 rule "only this home's own `auth.json`" is gone with it: reading an inherited row with its
+  own token borrows nothing. A login this home holds ONLY as provider state (its own `auth.json` `providers.xai-oauth.tokens.access_token`, no pool row) is read as
+  one more account, `inherited: false`, with that token; it is listed once when a pool row holds the same token or `sub`, and the root's state token is never borrowed. The row's `windows` are the active account's. One `week` window per account: `config.creditUsagePercent` and
+  `config.currentPeriod.end` (else `config.billingPeriodEnd`); a missing percent next to a `currentPeriod` reads as 0 % (xAI leaves it out at zero); any other
+  shape is `unknown`. Source `grok-billing`. A `not_connected` row (no row with a token that is not dead) still obeys the 300 s floor, and is read sooner only when
+  such a row appeared since the last read (a presence check: a file read).
+
+### Accounts (0.9.0, api 8, feature `quota_accounts`)
+Every provider row gains `accounts` (an older plugin has none; the app reads a missing `accounts` as an older plugin). The Claude (A1), SuperGrok and Codex (A2) rows fill it. A `not_connected` row has `[]`. At most 16 per row, the active one first, then the source's own order:
+
+    "accounts": [{"id": "tc:<16 hex>" | "pool:<row id>" | "env:<16 hex>" | "proc:<16 hex>" | "xai:<16 hex>" | "codex:<16 hex>", "email": string | null, "label": string | null, "active": bool,
+      "plan": "Max 20x" | null, "state": "ok"|"stale"|"unknown", "windows": [...], "as_of": ISO | null, "reason": string | null,
+      "inherited": bool, "login": {the login object of this one account}}]
+
+- **`id` is never an email and never `account_key`.** TeamClaude: `tc:` + the first 16 hex of `sha256(<host:port> + "\n" + <account name>)`. Hermes pool:
+  `pool:` + the row's own stable id; a Hermes-owned env or `.env` key (not a pool row) `env:` + a hash. Process route: `proc:` + `sha256(<route slug>)[:16]`. SuperGrok: `xai:` + `sha256(<the access token's sub>)[:16]` (a row with no readable `sub`: `sha256("row\n" + <row id>)`). Codex: `codex:` + `sha256(<chatgpt_account_id>:<user id>)[:16]`, never the principal itself (the OpenAI account and user ids) and never `account_key`.
+- **`email`** only when it is already there, never looked up: TeamClaude's account name (or the email part of `email (Org)`), or a pool row's label when
+  that label is an email (a full match of `[^\s@]{1,64}@[^\s@]{1,190}`, at most 254 characters). Else `null`, and `label` is the source's own name
+  (`anthropic-oauth-2`, the org, the route's display name).
+- **Codex (A2):** the one account Hermes read, named by the snapshot's `identity`, with the numbers; its email is the `https://api.openai.com/profile` `email` claim of the pool row
+  whose own token has that principal (decoded by the plugin's own stdlib code, display only, no signature check, no network). The other pool rows (the default
+  profile's included, `inherited: true`) are listed `unknown` "Not read: Hermes reads the numbers of the account in use only." with their `label` and the login from their
+  `last_status`; no request is made for them (stock's fetcher answers for the account in use only).
+- **SuperGrok (A2):** one billing GET per row (at most 16, one after another), each with its own token; `inherited: true` on a row the profile only borrows. `email` is the
+  `id_token` email (the row's own, else `providers.xai-oauth.tokens.id_token`) only when its `sub` is the row's access-token `sub`; a label that is not an email
+  (`device_code`, `xai-oauth-oauth-1`) goes out as `label` with `email: null`. A 401 on a row is "Not read: its sign-in renews when Hermes next uses it." (not a dead
+  login); a row Hermes marked `dead` is not read and its login is `relogin`. Each row has its own 300 s floor (one upstream read per origin per 300 s) and 6 h stale window.
+- **TeamClaude route:** no extra request. `/teamclaude/quota` `accounts[].buckets` (`resetAt`) give each account's windows, `/teamclaude/status` the
+  `currentAccounts.anthropic` (the `active` one) and each account's own `login`. The row itself keeps TeamClaude's `aggregate`.
+- **Hermes route:** one explicit-key `fetch_account_usage("anthropic", api_key=<that row's token>)` per owned pool row that is not dead, one after another,
+  in the pool's order (a Hermes-owned env or `.env` key first). Stock's explicit path resolves, refreshes and rotates nothing (v1.0.3
+  `agent/account_usage.py` :672-686), and the rows come from stock `read_credential_pool` (a read-only file read, :931-948). The plugin never calls
+  `load_pool`, `select()`, `resolve_anthropic_token` or any refresh, and never writes `auth.json`. A row the profile only **inherits** from the default
+  profile is listed with `inherited: true` and read with its own token as it stands (never through the root's grant, never refreshed). Each row has its own
+  300 s floor and 6 h stale window. A 401 on one **pool** row is that account `unknown` ("Not read: its sign-in renews when Hermes next uses it."), not a dead login; a 401 on an
+  **env or `.env` key** is `relogin` / `http_401` as in 0.8.2 (nothing ever renews that key).
+  **A row whose read fails** keeps its old numbers (`stale`, its own 6 h window) but never its old login verdict: its `login` is that of the newest read
+  that answered (`ok` after a good read, `unknown` when there never was one), and a dead row stays `relogin`. Provider `source` is `null` while no row has ever answered, as in 0.8.2.
+  `active` is the first row that is not dead and not cooling down under `fill_first`; under another strategy no account is `active`, and the row is the
+  first readable account, as before.
+- **TeamClaude, a failed `/quota` read:** when the same poll's `/status` answered, its verdict per account (matched by `name`) wins over the old one: a dead
+  account is `relogin` ("teamclaude login") with no numbers, a live one stays `stale` with its own old numbers and login `ok`. Only when `/status` did not
+  answer either does the old verdict carry over.
+- **Process route (an external-process setup):** when the main model's provider is registered `auth_type: external_process` and its slug starts with `claude-`, the plugin
+  asks `fetch_account_usage(<slug>)` with no key, which goes to that provider plugin's own usage hook. Source `process`, one account
+  (`proc:`, `label` = the provider's display name, `email` null). With no answer it is `unknown` but connected: "Claude via <name>: Hermes can't read its
+  limits", never `not_connected`. "Fable week" maps to `fable_week` there.
+- **An account's `reason`** is one sentence that ends with a full stop (an app may show another sentence after it); `null` when there is nothing to say.
+- **The provider row's `login` (D2), on every route (TeamClaude included):** `relogin` only when **every** Claude account is dead; when some are, `expiring` with `why` "1 of 2 Claude accounts
+  needs a new login" (remedy: `teamclaude login` behind TeamClaude, Hermes's `auth add` otherwise), so an older app shows the dot and that line, never a false LOG IN. Only fresh verdicts count: an account that is `stale` or `unknown`
+  is neither dead nor alive.
+- **Privacy.** Emails travel only in this authenticated answer; the plugin never logs one and never stores one (the cache keeps ids and numbers). No token,
+  header, URL or upstream body is in the answer; a row's token lives in a local variable for its one call.
+
+`/health` also reads Hermes's version from `hermes_cli.version_info.get_version_info().base_version` first (since 1.0 the package metadata can be stale),
+then the package metadata, else `unknown`.
+
+### LiteLLM keys (0.9.0, A5, feature `litellm`)
+A route that goes through a LiteLLM proxy has a key, and LiteLLM knows what that key has spent. After the three subscription rows `/quota` appends one row
+`{id: "litellm", label: "LiteLLM", source: "litellm", windows: [], accounts: [...]}`, **only when a key was detected**. No square for it (it is money, not a plan).
+- **Candidates.** Every distinct `(base URL origin, key)` among `model`, `providers.*` and `custom_providers` of this profile's config, http(s) only (a `providers.*` or `custom_providers` entry's URL is its `api`, else `url`, else `base_url`, as stock's route resolver reads it; the `model` section's `base_url` only, because its `api` is a key), with an
+  `api_key` (a literal or `${VAR}`) or a `key_env` / `api_key_env` that resolves in this profile (its environment, then its `.env`). The key is resolved **in this
+  process** (`quota._env_value`) and lives in a local for the one request: the plugin never calls `/api/env/reveal` or any dashboard route for it. The TeamClaude
+  loopback route is not a candidate. At most 8 candidates.
+- **Detection.** `GET <origin>/key/info` with the route's own key answers **200** with JSON `{"key": <string>, "info": {"spend": <number>, "status": <string>}}`. The
+  `x-litellm-version` header (a gateway behind Cloudflare may show none), `/health/readiness` and the URL **never count**; the header is sent as `version` when it comes, else
+  `null`. A 404 or a 401 is "not LiteLLM, or a key it does not know": no row, **no retry for 6 hours**.
+- **How it calls.** GET only, no body, no query, 5 s in total per request (a wall clock, so an upstream that drips a byte every few seconds is cut at 5 s too), 64 KB cap, no redirect, at most once per 300 s per candidate (`refresh=1` and a failure included), at most
+  8 candidates; its own cache with a 300 s floor and 6 h of `stale` (fixed text: "LiteLLM key usage not readable: HTTP 500 Internal Server Error.").
+- **One account per key.** `id` = `"llm:" + sha256(origin + "\n" + sha256(key))[:16]` (never the key), `email` null, `label` = `key_alias` else "LiteLLM key" (the same fixed label when the alias holds any 8 characters of the key; a route name that does is left out),
+  `spend_usd`, `budget_usd` (`max_budget`, when above 0), `resets_at` (`budget_reset_at`), `version`, `routes` (the Hermes route names that use this key; two routes with
+  one key are one account), `base_url` (the route's normalised base URL), and, with a budget, one window `{id: "budget", used_percent: spend / budget, resets_at,
+  length_seconds}` (`length_seconds` from `budget_duration` such as `30d`, `12h`, `1mo`; left out when LiteLLM sent none or one we do not know).
+- **`/usage`.** A `by_route` row whose normalised `billing_base_url` (scheme, host, port, path, no trailing `/`, lower-case host) equals a detected key's `base_url` gets
+  `litellm_key: <account id>` (and stays a row of its own). Provider names are never compared (one gateway's calls can sit under `custom:litellm-gateway` and bare `custom`); a row with
+  an empty base URL is never merged. `/usage` never calls LiteLLM: it reads the keys a `/quota` already detected from the cache (so a slow LiteLLM cannot slow it); before the first `/quota` the rows carry no `litellm_key`, and they get it on the next poll.
+- **Routes called:** `GET <origin>/key/info`, nothing else. **Never called:** a master key, an admin route, `/global/*`, `/spend/logs`, `/spend/keys`, `/user/info`,
+  `/model/info`, `/health/*`, `/key/generate|update|delete`, any POST, `/api/env/reveal`. Nothing is written anywhere.
+- **Privacy.** The key is never in an answer, an error text or a log, and the plugin logs nothing here; the cache keeps ids, numbers and route names, never the key.
+  An upstream body, header or exception text never reaches the answer.
 
 ### The identity decision (D2), and its limit
 This is a decision against the letter of this plugin's "no client impersonation" line. Nick said yes to the ToS risk of the undocumented SuperGrok and ChatGPT endpoints on 14 Dec 2026, read only and at most every 5 minutes; an install on a real Hermes still needs a safety review and his OK.
@@ -441,12 +518,12 @@ a short snake_case word; no token, refresh token, preview or upstream body is ev
 `relogin` comes from one of four signals:
 1. a persisted pool row of the provider with `last_status == "dead"` (read from auth.json by `read_credential_pool`, as an attribute, never via `select()`);
 2. `get_provider_auth_state(id)["last_auth_error"]` with `relogin_required: true` (`code`, `at` = `since`); ignored when the same state still holds a token
-   (a later login leaves the marker behind);
+   (a later login leaves the marker behind), and ignored when an account of the row answered `ok` in this poll (a fresh read beats the marker, D2);
 3. the 401 or 403 that the usage or billing read of the quota itself got (`code` `http_401` / `http_403`, `since` = the first poll of the run);
 4. TeamClaude's `GET /teamclaude/status` with every Claude account in `error` or `subscriptionLost`. TeamClaude's `remedy` becomes `command` only when it
    matches `teamclaude [a-z -]+`, else `teamclaude login`.
 
-`expiring` is a TeamClaude `refreshTokenExpiresAt` within 72 h (of an account that is still alive). Otherwise `ok` when the row is connected, `unknown` when not.
+`expiring` is a TeamClaude `refreshTokenExpiresAt` within 72 h (of an account that is still alive), or some but not all TeamClaude accounts dead ("1 of 2 Claude accounts needs a new login", D2). Otherwise `ok` when the row is connected, `unknown` when not.
 
 **The route decides Claude's source.** On a TeamClaude loopback route Claude's login health comes ONLY from `/teamclaude/status` on the same `127.0.0.1`
 origin (2 s, no key, no redirect), read in the same call as `/teamclaude/quota`: one poll is one read, under the same 300 s floor and cache entry. The
@@ -456,8 +533,8 @@ never `expiring`, only `relogin` after Hermes or the provider has refused them. 
 `not_connected` row re-checks local credentials only: inside the 300 s floor it looks at the presence of a credential (pool rows, a stored token, a Hermes-owned env
 key or the profile's `.env`; file reads, never a resolver, never a refresh) and calls the usage fetcher again only when one
 appeared that was not there at the last read (a login made a minute ago shows at once). Stock's resolvers behind a "no login" can refresh (Claude Code's
-token POST, `select()` for Codex and for xAI), so a poll that merely repeats it would break the floor; that holds for SuperGrok too (0.8.1). Claude Code's
-credentials file does not count as a presence (0.8.1: the plugin never reads it), and SuperGrok's presence is this home's own `auth.json` only.
+token POST; Codex's own resolver and `select()` too, before 0.9.0 passed its token explicitly), so a poll that merely repeats it would break the floor. Claude Code's
+credentials file does not count as a presence (0.8.1: the plugin never reads it); SuperGrok's presence is a pool row or an own provider-state token, with a token and not dead, the default profile's rows included (0.9.0).
 An upstream read never comes sooner than 300 s after the last one otherwise.
 
 ### The ToS line
@@ -467,8 +544,7 @@ with their clients' identities (Claude Code, Codex CLI, Grok Build). Risk: mediu
 
 ### What it relies on in stock Hermes (v0.23.6)
 `agent.account_usage.normalize_account_usage_policy` and `providers.get_provider_profile(...).account_usage_policy()` (v1.0.3 only; SuperGrok is looked up as stock's profile `xai`; both optional: `warn_used_percent` is `null` without them),
-`agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`; the `on_error` argument is newer than v0.23.0, and without it a failed fetch reads as `not_connected`, not `unknown`), `hermes_cli.auth_xai.resolve_xai_http_credentials()` (`:683`),
-`hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
+`agent.account_usage.fetch_account_usage(provider, on_error=)` (`:686`; the `on_error` argument is newer than v0.23.0, and without it a failed fetch reads as `not_connected`, not `unknown`), `hermes_cli.auth_xai.xai_grok_proxy_headers_for` (absent before 1.0.3, optional), `hermes_cli.config.load_config_readonly` (else `load_config`), all imported lazily inside the reader; a missing import is a row of `unknown`, never an error.
 
 ## Usage (v0.8)
 `GET /api/plugins/positronick/usage?days=30` (spec U1; `days` 1 to 365, default 30, anything else is 422). Stock's analytics add up Hermes's price for every
@@ -499,7 +575,7 @@ stock's tokens); a store that cannot be opened or read answers `503 {"ok": false
 First match wins; per `session_model_usage` row:
 1. **subscription**: `cost_status == "included"`, or `billing_mode == "subscription_included"`, or provider `openai-codex` or `xai-oauth`.
 2. **Anthropic on a loopback base URL**: **subscription** when that origin is TeamClaude, else **unknown**. Q1's cached good read of that origin (`quota.py`) answers
-   first, with no request; otherwise one `GET <origin>/teamclaude/quota` (2 s, no key, no cookie, no redirect), **only on the literal `127.0.0.1`**, at most once per 300 s
+   first, with no request; otherwise one `GET <origin>/teamclaude/quota` (2 s per phase and 5 s in total, no key, no cookie, no redirect), **only on the literal `127.0.0.1`**, at most once per 300 s
    per origin, **one floor shared with `/quota`** (any attempt, good or failed, stamps the origin: inside 300 s `/usage` makes no request and uses the last answer, `unknown` when it was
    not a good one). `localhost`, `::1`, `127.0.0.2` and every other host are never asked; a loopback that is not TeamClaude, or does not answer, is `unknown`.
    Any other provider on a loopback URL (a local model server) is `unknown`.
@@ -657,7 +733,7 @@ One row per tool call in the plugin's own `steps.db`, so a later run (and the ap
 
 ## What v0.1's catalog proxy does, exactly
 - Fetches `https://positronick.com/api/listings` and `/.well-known/skills/index.json` (fixed paths, no caller-supplied URL/path/query),
-  GET only, anonymous (no cookies, no credentials, `trust_env=False`), no redirects, 8 s timeout, size cap, 5-minute cache,
+  GET only, anonymous (no cookies, no credentials, `trust_env=False`), no redirects, 8 s per phase and 8 s in total (a host that drips bytes cannot hold the route), size cap, 5-minute cache,
   last good copy (up to 24 h) served as `stale` when positronick.com is down.
 - Never reads your config, `.env`, sessions or any other plugin's data. Runs in-process like every Hermes plugin (not sandboxed).
 

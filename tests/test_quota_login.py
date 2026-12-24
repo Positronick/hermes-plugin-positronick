@@ -102,9 +102,10 @@ class TeamClaudeLoginTest(LoginCase):
                 self.tc({"accounts": [dead(errorReason={"code": "refresh_failed", "remedy": remedy})]})
                 self.assertEqual(self.login(self.get())["command"], "teamclaude login")
 
-    def test_one_dead_account_among_live_ones_is_not_relogin(self):
+    def test_one_dead_account_among_live_ones_is_expiring_not_relogin(self):
         self.tc({"accounts": [dead(), account()]})
-        self.assertEqual(self.login(self.get())["state"], "ok")
+        login = self.login(self.get())
+        self.assertEqual((login["state"], login["why"], login["command"]), ("expiring", "1 of 2 Claude accounts needs a new login", "teamclaude login"))
 
     def test_every_account_subscription_lost_is_relogin(self):
         self.tc({"accounts": [account(subscriptionLost=True), account(subscriptionLost=True)]})
@@ -127,7 +128,8 @@ class TeamClaudeLoginTest(LoginCase):
 
     def test_an_expiry_of_a_dead_account_does_not_count(self):
         self.tc({"accounts": [dead(refreshTokenExpiresAt=NOW_MS + HOUR_MS), account()]})
-        self.assertEqual(self.login(self.get())["state"], "ok")
+        login = self.login(self.get())  # the provider is expiring because one account is dead (D2), not because of the dead one's expiry date
+        self.assertEqual((login["state"], login["why"], login["expires_at"]), ("expiring", "1 of 2 Claude accounts needs a new login", None))
 
     def test_an_unreadable_status_is_unknown_and_the_numbers_still_come(self):
         for answer in (httpx.Response(500, text=BODY_MARK), httpx.Response(200, text="not json"), json_response({"nothing": 1}), json_response({"accounts": []})):
@@ -237,13 +239,12 @@ class HermesLoginTest(LoginCase):
         self.assertEqual(self.login(self.get(), "openai-codex")["state"], "ok")
         self.assertEqual(self.login(self.get(), "xai-oauth")["state"], "unknown")
 
-    def test_billing_401_is_relogin_with_http_401(self):
+    def test_billing_401_is_an_old_token_not_a_dead_login(self):  # A2, D4: Hermes renews a pool row when it next uses it, so one row's 401 is "Not read", never LOG IN
         self.login_xai()
         self.net.routes[GROK_URL] = httpx.Response(401, text=BODY_MARK)
         response = self.get()
-        login = self.login(response, "xai-oauth")
-        self.assertEqual(login, {"state": "relogin", "since": "2026-12-11T14:40:00Z", "code": "http_401", "why": "Usage check answered 401",
-                                 "expires_at": None, "command": "hermes auth add xai-oauth"})
+        row = self.row(response, "xai-oauth")
+        self.assertEqual((row["login"]["state"], row["accounts"][0]["login"]["state"], row["accounts"][0]["reason"]), ("unknown", "unknown", self.quota.WHY_RENEWS + "."))
         self.assertNotIn(BODY_MARK, response.text)
 
     def test_403_is_relogin_with_http_403_and_since_is_the_first_poll_of_the_run(self):
@@ -260,12 +261,18 @@ class HermesLoginTest(LoginCase):
     def test_a_500_is_not_a_login_problem(self):
         self.login_xai()
         self.net.routes[GROK_URL] = httpx.Response(500, text="")
-        self.assertEqual(self.login(self.get(), "xai-oauth")["state"], "ok")
+        self.assertEqual(self.login(self.get(), "xai-oauth")["state"], "unknown", "never relogin; and a failed read with no account that ever answered says nothing (A1's rule)")
 
-    def test_a_codex_401_from_the_usage_fetcher_is_relogin(self):
+    def test_a_codex_401_from_the_usage_fetcher_is_an_old_token_not_relogin(self):  # 0.9.0: read_only, no refresh: a 401 is the token, not the login (D4)
         self.usage["openai-codex"] = httpx.HTTPStatusError("401", request=httpx.Request("GET", "https://x"), response=httpx.Response(401))
+        row = self.row(self.get(), "openai-codex")
+        self.assertEqual((row["login"]["state"], row["login"]["code"]), ("unknown", None))
+        self.assertEqual((row["accounts"][0]["state"], row["accounts"][0]["reason"]), ("unknown", "Not read: its sign-in renews when Hermes next uses it."))
+
+    def test_a_codex_403_from_the_usage_fetcher_is_still_relogin(self):
+        self.usage["openai-codex"] = httpx.HTTPStatusError("403", request=httpx.Request("GET", "https://x"), response=httpx.Response(403))
         login = self.login(self.get(), "openai-codex")
-        self.assertEqual((login["state"], login["code"]), ("relogin", "http_401"))
+        self.assertEqual((login["state"], login["code"]), ("relogin", "http_403"))
 
     def test_a_non_default_profile_prefixes_the_command(self):
         os.environ["HERMES_PROFILE_NAME"] = "qa"
@@ -297,7 +304,7 @@ class HermesLoginTest(LoginCase):
 
 class NotConnectedRecheckTest(LoginCase):
     def test_not_connected_then_a_login_at_10_s_then_refresh_at_11_s_is_connected_within_the_floor(self):
-        self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
+        self.xai_rows = []
         first = self.row(self.get(), "xai-oauth")
         self.assertEqual((first["state"], first["login"]["state"]), ("not_connected", "unknown"))
         self.assertEqual(self.net.requests, [])
@@ -314,12 +321,11 @@ class NotConnectedRecheckTest(LoginCase):
         self.assertEqual(len(self.net.calls(GROK_URL)), 1, "the upstream read obeys the floor once connected")
 
     def test_a_not_connected_row_makes_no_upstream_call_however_often_it_is_polled(self):
-        self.creds = {"provider": "xai", "api_key": "", "base_url": ""}
+        self.xai_rows = []
         for _ in range(4):
             self.get(refresh=1)
             self.clock.advance(5)
         self.assertEqual(self.net.requests, [])
-        self.assertEqual(self.creds_calls.count(1), 1, "and the resolver, which can refresh, ran once")
 
 
 class NotConnectedFloorTest(LoginCase):
@@ -420,7 +426,7 @@ class DefaultPresenceTest(unittest.TestCase):
     def test_nothing_present(self):
         self.assertEqual(self.quota._default_presence("anthropic"), {"pool": False, "env": False})  # 0.8.1 (M3): no Claude Code file entry
         self.assertEqual(self.quota._default_presence("openai-codex"), {"pool": False, "token": False})
-        self.assertEqual(self.quota._default_presence("xai-oauth"), {"pool": False, "token": False})  # 0.8.1 (M1): this home's own auth.json
+        self.assertEqual(self.quota._default_presence("xai-oauth"), {"pool": False})  # A2: a pool row with a token that is not dead, the default profile's included
 
     def test_owned_env_and_dotenv_keys_count_by_prefix_and_claude_codes_file_changes_nothing_and_only_booleans(self):  # 0.8.1 (M3)
         os.environ["ANTHROPIC_API_KEY"] = "sk-ant-api03-" + TOKEN

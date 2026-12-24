@@ -75,6 +75,22 @@ def _load_quota():
 quota = _load_quota()
 
 
+def _load_litellm():
+    """litellm.py by path, reusing sys.modules (plugin_api loads it first; this is for a caller that did not)."""
+    name = "positronick_litellm"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent / "litellm.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+litellm = _load_litellm()
+
+
 class StateUnavailable(Exception):
     """The store cannot be read now (missing file, locked, malformed). Carries no path and no SQLite text."""
 
@@ -235,6 +251,7 @@ class _Judge:
         self.profile = profile
         self._credential: Tuple[bool, Optional[str]] = (False, None)
         self._origins: Dict[str, bool] = {}
+        self._keys: Optional[Dict[str, str]] = None
 
     def credential(self) -> Optional[str]:
         if not self._credential[0]:
@@ -245,6 +262,20 @@ class _Judge:
         if base_url not in self._origins:
             self._origins[base_url] = teamclaude_confirmed(self.profile, base_url)
         return self._origins[base_url]
+
+    def load_litellm_keys(self) -> None:
+        """D13: the detected LiteLLM keys, by normalised base URL, from ``litellm``'s cache ONLY: no request, no config read. ``/quota`` does the fetch (its 300 s floor
+        per candidate), so a slow LiteLLM never slows ``/usage``; before the first ``/quota`` the rows carry no ``litellm_key`` and they get it on the next poll."""
+        try:
+            self._keys = litellm.keys_by_base_url(self.profile)
+        except Exception:  # noqa: BLE001 - a field of the answer, never a reason to lose it
+            self._keys = {}
+
+    def litellm_key(self, base_url: Any) -> Optional[str]:
+        """The account id of the detected key whose base URL equals this row's normalised ``billing_base_url``, else None. Provider names are never compared; an
+        empty base URL is never merged. No request."""
+        url = litellm.normalise_base_url(base_url)
+        return (self._keys or {}).get(url) if url else None
 
     def billing(self, provider: Any, base_url: Any, mode: Any, status: Any) -> str:
         provider, mode, status = _text(provider), _text(mode), _text(status)
@@ -316,17 +347,18 @@ GROUP BY 1, s.model, s.billing_provider, s.billing_base_url, s.billing_mode, s.c
 
 
 def _by_route_and_day(conn: sqlite3.Connection, cutoff: float, judge: _Judge) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    routes: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    routes: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     days: Dict[str, Dict[str, Any]] = {}
     rows = list(conn.execute(_ROUTE_SQL, (cutoff,))) + list(conn.execute(_LEGACY_SQL, (cutoff,)))
     for (day, model, provider, base_url, mode, status, t_in, t_out, t_cache, t_cw, t_reason, calls, sessions, est, act) in rows:
         billing = judge.billing(provider, base_url, mode, status)
         cost, kind = _money(billing, status, est, act)
         tokens = _int(t_in) + _int(t_out)
-        route = routes.setdefault((str(model or ""), _text(provider), billing), {
+        llm_key = judge.litellm_key(base_url)  # 0.9.0 (A5, D13): rows of one detected LiteLLM key by base URL stay apart from the rest and carry that key's account id
+        route = routes.setdefault((str(model or ""), _text(provider), billing, llm_key or ""), {
             "model": str(model or ""), "provider": _text(provider), "billing": billing, "host_kind": "default", "_best": -1,
             "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "api_calls": 0, "sessions": 0,
-            "cost_usd": None, "cost_kind": None})
+            "cost_usd": None, "cost_kind": None, **({"litellm_key": llm_key} if llm_key else {})})
         for name, value in (("input", t_in), ("output", t_out), ("cache_read", t_cache), ("cache_write", t_cw), ("reasoning", t_reason)):
             route["tokens"][name] += _int(value)
         route["api_calls"] += _int(calls)
@@ -342,7 +374,7 @@ def _by_route_and_day(conn: sqlite3.Connection, cutoff: float, judge: _Judge) ->
         if kind is not None:  # the route rule, per day: any estimated priced row makes the day estimated; no priced row leaves it null
             entry["cost_kind"] = "estimated" if entry["cost_kind"] == "estimated" or kind == "estimated" else "actual"
     by_route = []
-    for route in sorted(routes.values(), key=lambda r: (-(r["tokens"]["input"] + r["tokens"]["output"]), r["model"], r["provider"], r["billing"])):
+    for route in sorted(routes.values(), key=lambda r: (-(r["tokens"]["input"] + r["tokens"]["output"]), r["model"], r["provider"], r["billing"], r.get("litellm_key", ""))):
         route.pop("_best")
         if route["cost_usd"] is not None:
             route["cost_usd"] = round(route["cost_usd"], 6)
@@ -456,6 +488,8 @@ def _top_chats(conn: sqlite3.Connection, cutoff: float, judge: _Judge) -> List[D
 def compute(profile: str, days: int) -> Dict[str, Any]:
     """The answer for ``profile`` and ``days`` straight from the store (no cache). Raises StateUnavailable when the store cannot be read."""
     now = _clock()
+    judge = _Judge(profile)
+    judge.load_litellm_keys()
     conn = _connect(_state_db())
     try:
         try:
@@ -464,7 +498,6 @@ def compute(profile: str, days: int) -> Dict[str, Any]:
             if missing:
                 return {"ok": False, "error": "unsupported_schema", "missing": missing}
             cutoff = now - days * 86400
-            judge = _Judge(profile)
             by_route, by_day = _by_route_and_day(conn, cutoff, judge)
             top_chats = _top_chats(conn, cutoff, judge)
         except sqlite3.Error:
