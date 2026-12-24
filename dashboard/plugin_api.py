@@ -17,12 +17,6 @@ Routes:
   /proxy/effective        -> GET the settings one bot would use, with their source
   /proxy/status           -> GET what each Hermes process did with the runtime patches
   /proxy/bot/{name}       -> PUT one bot's override, DELETE it to inherit global
-  /steps-settings         -> GET global settings, every bot override and the defaults of the digest, journal and cap (Conduit CD0)
-  /steps-settings/global  -> PUT the global settings (declared before the bot routes)
-  /steps-settings/effective -> GET the settings one bot would use (?bot=), with their source
-  /steps-settings/bot/{name} -> PUT one bot's override, DELETE it to inherit global
-  /steps                  -> GET journal rows of one session or one kanban task, newest first, each with `uncertain` (?session=|task=&limit=; Conduit CD3)
-  /steps/uncertain        -> GET uncertain rows across sessions (?since=<epoch>&limit=); both routes: 400 wrong_profile, 503 when the store cannot be read
   /memory-review/sweep    -> POST decide the staged memory changes of the profile this route runs for, at most 10, and stop calling
                              the judge after 25 s (?profile=&dry_run=; 409 busy, 400 bad profile, 400 wrong_profile) (v0.5)
   /memory-review/log      -> GET what the sweep decided for that profile since a time (?profile=&since=<epoch s>), without the payloads
@@ -72,7 +66,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.10.0"
+PLUGIN_VERSION = "0.11.0"
 API_VERSION = 8
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
@@ -170,12 +164,12 @@ def _load_plan_mode():
     return module
 
 
-def _load_step_settings():
-    """Load step_settings.py by path, reusing sys.modules (it reuses the ticket_meta module loaded above)."""
-    name = "positronick_step_settings"
+def _load_proxy_runtime():
+    """Load proxy_runtime.py by path, reusing sys.modules (it reuses proxy_settings.py lazily)."""
+    name = "positronick_proxy_runtime"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "step_settings.py"
+    path = Path(__file__).resolve().parent.parent / "proxy_runtime.py"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -188,23 +182,7 @@ pins = _load_pins()
 app_chats = _load_app_chats()
 plan_mode = _load_plan_mode()
 proxy_settings = _load_proxy_settings()
-step_settings = _load_step_settings()
-
-
-def _load_step_journal():
-    """Load step_journal.py by path, reusing sys.modules (it reuses the ticket_meta, plan_mode and step_settings modules)."""
-    name = "positronick_step_journal"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent.parent / "step_journal.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-step_journal = _load_step_journal()
+proxy_runtime = _load_proxy_runtime()
 
 
 def _load_quota():
@@ -717,7 +695,20 @@ def proxy_delete_bot(name: str) -> JSONResponse:
         deleted = proxy_settings.delete_settings(f"bot:{name}")
     except ValueError as exc:
         return _meta_error(str(exc))
+    _sync_proxy_runtime()
     return JSONResponse({"ok": True, "deleted": deleted})
+
+
+def _sync_proxy_runtime() -> None:
+    """Install the runtime wrappers in this process now that a proxy setting changed (or remove them when none is stored).
+
+    Never raises: a setting is saved even if the runtime cannot be updated here; other processes pick it up on their next
+    ``pre_llm_call``.
+    """
+    try:
+        proxy_runtime.sync_with_store()
+    except Exception:  # noqa: BLE001 - a runtime refresh must never fail the write
+        pass
 
 
 def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
@@ -731,140 +722,8 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
                             status_code=409)
     except ValueError as exc:
         return _meta_error(str(exc))
+    _sync_proxy_runtime()
     return JSONResponse({"ok": True, "settings": settings})
-
-
-# -- step settings (Conduit CD0) ---------------------------------------------------------------------------------------
-# Same shape as the proxy routes. Literal routes are declared before /steps-settings/bot/{name}. The settings are only read by the
-# digest, journal and cap of later cards; nothing reads them yet.
-@router.get("/steps-settings")
-def steps_settings_get() -> JSONResponse:
-    try:
-        listed = step_settings.list_settings()
-    except ValueError as exc:
-        return _meta_error(str(exc))
-    except sqlite3.Error as exc:
-        return _meta_error(f"The step settings cannot be read: {exc}", 503)
-    return JSONResponse({**listed, "defaults": step_settings.DEFAULTS})
-
-
-@router.put("/steps-settings/global")
-def steps_settings_put_global(body: Dict[str, Any]) -> JSONResponse:
-    return _steps_settings_put("global", body)
-
-
-@router.get("/steps-settings/effective")
-def steps_settings_effective(bot: Optional[str] = None) -> JSONResponse:
-    return JSONResponse({"effective": step_settings.effective(bot)})
-
-
-@router.put("/steps-settings/bot/{name}")
-def steps_settings_put_bot(name: str, body: Dict[str, Any]) -> JSONResponse:
-    return _steps_settings_put(f"bot:{name}", body)
-
-
-@router.delete("/steps-settings/bot/{name}")
-def steps_settings_delete_bot(name: str) -> JSONResponse:
-    try:
-        deleted = step_settings.delete_settings(f"bot:{name}")
-    except ValueError as exc:
-        return _meta_error(str(exc))
-    return JSONResponse({"ok": True, "deleted": deleted})
-
-
-def _steps_settings_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
-    payload = dict(body)
-    if_updated_at = payload.pop("if_updated_at", None)
-    try:
-        settings = step_settings.put_settings(scope, payload, if_updated_at=if_updated_at, updated_by="app")
-    except step_settings.ConflictError as exc:
-        return JSONResponse({"ok": False, "error": exc.message, "detail": exc.message, "current": exc.current},
-                            status_code=409)
-    except ValueError as exc:
-        return _meta_error(str(exc))
-    return JSONResponse({"ok": True, "settings": settings})
-
-
-# -- step journal (Conduit CD3): read only -----------------------------------------------------------------------------
-# The rows are the journal's own, already redacted ``args`` and nothing else. Like the memory-review routes these serve only the profile they
-# run in: an explicit ``profile`` that differs answers 400 {"error": "wrong_profile"}. A store that cannot be read answers 503 {"error"}.
-def _steps_own_profile(profile: Optional[str]) -> str:
-    """The profile these routes serve: the one the journal writes its rows under (``step_settings.profile_name()``). Raises
-    ``memory_review.WrongProfile`` for any other explicit name and ``ValueError`` for one that is not a profile name."""
-    own = step_settings.profile_name()
-    if profile is None or not profile.strip():
-        return own
-    name = memory_review.normalize_profile(profile)
-    if name != own:
-        raise memory_review.WrongProfile(f"this process serves profile {own!r} only; {name!r} is another bot's.")
-    return own
-
-
-def _steps_limit(raw: Optional[str]) -> int:
-    """``limit`` clamped to 1..200 (default 50); a value that is not a whole number is a ValueError (400)."""
-    if raw is None or not raw.strip():
-        return step_journal.ROUTE_LIMIT_DEFAULT
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise ValueError("limit must be a whole number.") from None
-    return max(1, min(step_journal.ROUTE_LIMIT_MAX, value))
-
-
-def _steps_since(raw: Optional[str]) -> float:
-    """``since`` as epoch seconds: a finite, non-negative number (default 0, everything the journal keeps); anything else is a ValueError (400)."""
-    if raw is None or not raw.strip():
-        return 0.0
-    try:
-        value = float(raw.strip())
-    except ValueError:
-        raise ValueError("since must be a number of seconds since the epoch.") from None
-    if not (value >= 0) or value == float("inf"):
-        raise ValueError("since must be a finite, non-negative number of seconds since the epoch.")
-    return value
-
-
-def _steps_unavailable(exc: Exception) -> JSONResponse:
-    message = f"The step journal cannot be read: {type(exc).__name__}: {exc}"
-    return JSONResponse({"ok": False, "error": message, "detail": message}, status_code=503)
-
-
-@router.get("/steps")
-def steps_list(session: Optional[str] = None, task: Optional[str] = None, limit: Optional[str] = None,
-               profile: Optional[str] = None) -> JSONResponse:
-    try:
-        own = _steps_own_profile(profile)
-        count = _steps_limit(limit)
-        wanted_session = session.strip() if session and session.strip() else None
-        wanted_task = task.strip() if task and task.strip() else None
-        if (wanted_session is None) == (wanted_task is None):
-            raise ValueError("Give exactly one of session and task.")
-    except memory_review.WrongProfile as exc:
-        return _wrong_profile(exc)
-    except ValueError as exc:  # includes BadProfile
-        return _meta_error(str(exc))
-    try:
-        rows = step_journal.list_steps(session=wanted_session, task=wanted_task, profile=own, limit=count)
-    except (sqlite3.Error, OSError) as exc:
-        return _steps_unavailable(exc)
-    return JSONResponse({"rows": rows})
-
-
-@router.get("/steps/uncertain")
-def steps_uncertain(since: Optional[str] = None, limit: Optional[str] = None, profile: Optional[str] = None) -> JSONResponse:
-    try:
-        own = _steps_own_profile(profile)
-        count = _steps_limit(limit)
-        started = _steps_since(since)
-    except memory_review.WrongProfile as exc:
-        return _wrong_profile(exc)
-    except ValueError as exc:
-        return _meta_error(str(exc))
-    try:
-        rows = step_journal.list_uncertain(since=started, profile=own, limit=count)
-    except (sqlite3.Error, OSError) as exc:
-        return _steps_unavailable(exc)
-    return JSONResponse({"rows": rows})
 
 
 # -- quota (v0.7) -------------------------------------------------------------------------------------------------------
@@ -873,7 +732,7 @@ def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONRespo
     """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in (spec D4). Hermes logins are per
     profile, so an explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before anything is read or called. ``refresh=1``
     asks for new numbers but never makes an upstream call less than 300 s after the last one (Nick, 14 Dec: at most every 5 minutes). Each row's ``login`` (Q2) is the login health, read only (see quota.py)."""
-    own = step_settings.profile_name() or "default"
+    own = ticket_meta.profile_name() or "default"
     if profile is not None and profile.strip():
         try:
             wanted = memory_review.normalize_profile(profile)
@@ -891,7 +750,7 @@ def get_usage(profile: Optional[str] = None, days: int = Query(30, ge=1, le=365)
     read only (see usage.py). An explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before the store is touched. A schema
     that lacks a column answers 200 ``{"ok": false, "error": "unsupported_schema", "missing": [...]}``; a store that cannot be read answers 503
     ``{"ok": false, "error": "state_unavailable"}`` (no path, no SQLite text). Cached 60 s per (profile, days)."""
-    own = step_settings.profile_name() or "default"
+    own = ticket_meta.profile_name() or "default"
     if profile is not None and profile.strip():
         try:
             wanted = memory_review.normalize_profile(profile)

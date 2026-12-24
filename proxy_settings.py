@@ -25,6 +25,10 @@ Failing closed: :func:`effective` runs on every Anthropic request inside Hermes.
 be read (database locked, tables missing, bad path) it answers ``enabled: False`` with an ``error`` text,
 so Hermes keeps its stock behaviour; it never silently answers "on". A global ``enabled: false`` is a kill
 switch that no bot row can switch back on.
+
+No stored setting, no wrappers: :func:`has_stored_settings` tells ``proxy_runtime.py`` whether the user
+has ever stored a proxy setting (global or bot). With none, the runtime wrappers are not installed and the
+four Hermes functions stay the stock originals; :data:`DEFAULTS` applies only once a row exists.
 """
 from __future__ import annotations
 
@@ -312,6 +316,25 @@ def reset_cache() -> None:
     _cache.clear()
 
 
+def has_stored_settings() -> bool:
+    """True when at least one proxy setting row (global or bot) is stored; read-only, never creates the database, never raises.
+
+    ``proxy_runtime.py`` installs its wrappers only when this answers True. Any error answers False: with no readable
+    stored setting the Hermes functions stay the stock originals (no wrapper installed on a guess).
+    """
+    try:
+        path = db_path()
+        if not path.exists():
+            return False
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=_READ_TIMEOUT_SECONDS)
+        try:
+            return conn.execute("SELECT 1 FROM proxy_settings LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - an unreadable store means no stored setting: keep Hermes stock
+        return False
+
+
 def _read_rows(scopes: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
     """The raw rows of *scopes* through a READ-ONLY connection (no schema script, no commit, a short busy timeout).
 
@@ -482,16 +505,17 @@ def record_runtime(pid: Any, role: Any, hermes: Any, applied: Any, skipped: Any)
 def _store_note() -> Dict[str, Any]:
     """Where the stored settings stand, read-only and without creating the database. Never raises.
 
-    No database (or no stored row) means DEFAULTS apply, and the default is ON: deleting ``data.db`` also deletes a stored "off". That
-    is kept on purpose (a fresh install has to work with no setup) and is said here so nobody is surprised. A folder or file that cannot
-    be read is reported with its reason (``error``), not raised.
+    No database (or no stored row) means the runtime wrappers are off (there is no setting to honour); if a stored row
+    later says ``enabled`` it is on. The field default is ON once a row exists, so deleting ``data.db`` also deletes a
+    stored "off"; that is kept on purpose and is said here so nobody is surprised. A folder or file that cannot be read
+    is reported with its reason (``error``), not raised.
     """
     present = False
     try:
         path = db_path()
         if not path.exists():
             return {"database": False, "global_row": False, "bot_rows": 0,
-                    "note": "No settings database yet: defaults apply (the proxy is on)."}
+                    "note": "No stored settings: defaults apply, and the runtime wrappers stay off until one is saved."}
         present = True
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=_READ_TIMEOUT_SECONDS)
         try:
@@ -504,7 +528,7 @@ def _store_note() -> Dict[str, Any]:
                 "note": f"Stored settings cannot be read: {reason}"}
     has_global = "global" in scopes
     bots = sum(1 for scope in scopes if scope.startswith("bot:"))
-    note = None if scopes else "No stored settings: defaults apply (the proxy is on)."
+    note = None if scopes else "No stored settings: defaults apply, and the runtime wrappers stay off until one is saved."
     return {"database": True, "global_row": has_global, "bot_rows": bots, "note": note}
 
 

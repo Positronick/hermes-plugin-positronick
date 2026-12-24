@@ -443,26 +443,16 @@ def configured_runtime() -> str:
     return CODEX if _any_entry_says_codex(cfg) else "auto"
 
 
-def _stored_route(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """The runtime route of a session row, as stock projects it. Stock moved the projection: ``SessionDB.session_gateway_runtime`` (older)
-    became ``persistence.gateway.routing.gateway_runtime`` (stock b6777300664: persistence/gateway/routing.py:170-208, same precedence, a frozen
-    ``GatewayRuntime``; ``hermes_state.SessionDB`` no longer has the method). Either is used; with neither, this raises and the caller vetoes."""
-    from hermes_state import SessionDB
-
-    old = getattr(SessionDB, "session_gateway_runtime", None)
-    if old is not None:
-        return old(row)
+def _stored_route(record: Any) -> Dict[str, Any]:
+    """The runtime route of a session record, read through Hermes's public ``persistence_assembly.open_persistence_reader``
+    and projected with ``persistence.gateway.routing.gateway_runtime`` (not documented as a public API: ``hermes plugins
+    validate`` lists it as a private core import; same precedence as a resumed chat: nested ``gateway_runtime`` first, then
+    top-level fields, billing provider filling a gap)."""
     from persistence.gateway.routing import gateway_runtime
 
-    raw = (row or {}).get("model_config")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            raw = None
-    route = gateway_runtime(raw if isinstance(raw, dict) else None,
-                            billing_provider=str((row or {}).get("billing_provider") or ""),
-                            billing_base_url=str((row or {}).get("billing_base_url") or ""))
+    route = gateway_runtime(record.model_config,
+                            billing_provider=str(record.billing_provider or ""),
+                            billing_base_url=str(record.billing_base_url or ""))
     return {"provider": route.provider, "base_url": route.base_url, "api_mode": route.api_mode}
 
 
@@ -472,23 +462,23 @@ def stored_runtime(*ids: Any) -> str:
     Stock keeps a chat's runtime on its session row, and a resumed chat applies the stored route over the live config: ``/codex-runtime`` only
     sets ``requires_new_session`` (hermes_cli/codex_runtime_switch.py:203), the TUI row stores ``api_mode`` (tui_gateway/agent_factory.py:212),
     resume reads it back (agent_factory.py:146,181) and applies it over the live resolution (agent_factory.py:603), and a gateway ``/model``
-    override is written to the same row (gateway/slash_commands_model.py:229-233 ``update_session_model(..., api_mode=)``) and read by
-    ``SessionDB.session_gateway_runtime`` (hermes_state_gateway.py:912-958: nested ``gateway_runtime`` first, then top-level ``api_mode``).
-    This reads the row with stock's own API, opened read-only (``SessionDB(read_only=True)``, hermes_state.py:584,731: ``mode=ro``, no
-    schema init, no write lock) and closed again. Only non-empty string ids are read; a chat with no row has no stored route (``auto``)."""
+    override is written to the same row (gateway/slash_commands_model.py:229-233 ``update_session_model(..., api_mode=)``).
+    This reads the row through Hermes's public persistence API (``persistence_assembly.open_persistence_reader``: read-only, never
+    creates, migrates or repairs, closed again — the same reader ``lineage_ids`` uses) and projects the route with ``gateway_runtime``.
+    Only non-empty string ids are read; a chat with no row has no stored route (``auto``)."""
     wanted = [i for i in ids if isinstance(i, str) and i]
     if not wanted:
         return "auto"
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence_reader, profile_scope
 
-    db = SessionDB(read_only=True)
-    try:
+    with open_persistence_reader(profile_scope().profile_dir) as store:
         for session_id in wanted:
-            route = _stored_route(db.get_session(session_id))
+            record = store.sessions.get(session_id)
+            if record is None:
+                continue
+            route = _stored_route(record)
             if str(route.get("api_mode") or "").strip().lower() == "codex_app_server":
                 return "codex_app_server"
-    finally:
-        db.close()
     return "auto"
 
 

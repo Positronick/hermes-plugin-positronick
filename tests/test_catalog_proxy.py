@@ -416,11 +416,9 @@ class PluginFilesTest(unittest.TestCase):
         self.addCleanup(sys.modules["positronick_delivery_watch"].stop)
         self.assertEqual(calls, ["register_tool", "register_tool", "register_tool", "register_tool",
                                  "register_system_prompt_section", "register_system_prompt_section",
-                                 "register_hook", "register_hook", "register_hook", "register_hook", "register_hook",
-                                 "register_hook", "register_hook", "register_hook", "register_hook", "register_hook", "register_hook"],
+                                 "register_hook", "register_hook", "register_hook", "register_hook"],
                          "four tools (three plus propose_plan), the ticket-meta and render-hint prompt sections and the post_tool_call, "
-                         "post_compaction, pre_llm_call, pre_tool_call hooks, the board digest's second pre_llm_call, the step journal's earlier-run note (a third pre_llm_call) and its "
-                         "second pre_tool_call and post_tool_call, and the step cap's three (pre_llm_call, pre_tool_call, post_tool_call); no commands")
+                         "post_compaction, pre_llm_call and pre_tool_call hooks; no commands")
 
     def test_it_imports_no_hermes_internals_at_module_level(self):
         source = (ROOT / "dashboard" / "plugin_api.py").read_text()
