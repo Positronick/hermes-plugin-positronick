@@ -1,15 +1,15 @@
-"""No file of the plugin or its suite imports PyYAML at module level (t_296989d9).
+"""No file of the plugin or its suite imports PyYAML at module level.
 
 Stock Hermes 1.0 does not ship PyYAML: its venv reads YAML through ``ruamel.yaml`` behind ``hermes_yaml`` (hermes_cli/config.py:30,
 ``import hermes_yaml as yaml``). 0.23.6 only has PyYAML as somebody else's dependency. A module-level ``import yaml`` in a test file errors that file's
-import on 1.0.x (the one error of t_4c604ac0); in a plugin module it would stop the plugin loading. Both are caught here, by name, on any Hermes.
+import on 1.0.x; in a plugin module it would stop the plugin loading. Both are caught here, by name, on any Hermes.
 
 What to use instead: a test reads YAML with ``tests/_yaml_read.py`` (``hermes_yaml.safe_load`` when a Hermes tree is on the path, else ruamel);
 plugin code reads config through stock's own loaders (``hermes_cli.config``) and never parses YAML itself. A function-level import is not
 flagged (it only breaks the code path that runs it); an import that runs when the module loads is, wherever it sits (top, ``try``, ``if``,
 ``match``/``case``, and a class body: a class body executes on import).
 
-Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_no_pyyaml_import -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_no_pyyaml_import.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401

@@ -3,9 +3,8 @@
 #   scripts/run_shuffled.sh <seed|discover>
 # `cases <seed>` shuffles the single test cases across all modules instead (scripts/run_shuffled_cases.py):
 #   scripts/run_shuffled.sh cases <seed>
-# Uses the stock Hermes python and checkout (read only) on PYTHONPATH. Override: HERMES_PY, HERMES_AGENT_DIR.
-# The temp dirs go under $SHUFFLE_BASE (default ${XDG_CACHE_HOME:-~/.cache}/hermes-plugin-positronick-shuffled), never under ~/.hermes: stock maps a home
-# there to the live root (tests/_live_home_guard.py ends the run if it would be). They are removed on exit.
+# Runs through scripts/run_stock.sh, so on macOS the sandbox denies every write under ~/.hermes, and the temp dirs are made and removed there.
+# Uses the stock Hermes checkout ~/.hermes/hermes-agent and its python. Override: HERMES_AGENT_DIR, HERMES_PY; SHUFFLE_BASE (or RUN_BASE) for the temp dirs.
 set -eu
 usage="usage: scripts/run_shuffled.sh <seed|discover> | cases <seed>"
 runner=run_shuffled.py
@@ -18,13 +17,6 @@ else
   seed="${1:?$usage}"
 fi
 here="$(cd "$(dirname "$0")/.." && pwd)"
-agent="${HERMES_AGENT_DIR:-$HOME/.hermes/hermes-agent}"
-py="${HERMES_PY:-$agent/venv/bin/python}"
-base="${SHUFFLE_BASE:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-plugin-positronick-shuffled}"
-mkdir -p "$base"
-work="$(mktemp -d "$base/run-XXXXXX")"
-trap 'rm -rf "$work"' EXIT INT TERM
-mkdir "$work/home" "$work/tmp"
+[ -z "${SHUFFLE_BASE:-}" ] || export RUN_BASE="$SHUFFLE_BASE"
 cd "$here"
-HERMES_HOME="$work/home" TMPDIR="$work/tmp" PYTHONPATH="$agent" PYTHONDONTWRITEBYTECODE=1 \
-  "$py" "$here/scripts/$runner" "$seed"
+exec sh "$here/scripts/run_stock.sh" "${HERMES_AGENT_DIR:-$HOME/.hermes/hermes-agent}" "$here/scripts/$runner" "$seed"

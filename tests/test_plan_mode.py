@@ -1,8 +1,8 @@
-"""Plan mode (spec card 3, D-C2/D-C3/D-C5): the per-chat flag the app sets over REST, the pre_tool_call block, the pre_llm_call line,
+"""Plan mode (D-C2/D-C3/D-C5): the per-chat flag the app sets over REST, the pre_tool_call block, the pre_llm_call line,
 propose_plan, and the post_compaction carry.
 
 Everything runs against a TEMP HERMES_HOME.
-Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_plan_mode -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_plan_mode.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -97,7 +97,7 @@ class TempHome(unittest.TestCase):
     def hook(self, name):
         ctx = FakeCtx()
         self.plugin.register(ctx)
-        return next(callback for hook_name, callback in ctx.hooks if hook_name == name)  # the FIRST one: plan mode's (the digest's pre_llm_call is registered after it)
+        return next(callback for hook_name, callback in ctx.hooks if hook_name == name)  # the FIRST one: plan mode's (the cards' pre_llm_call is registered after it)
 
     def pre_tool(self, tool, **ids):
         """What stock Hermes does with the hook's answer: a block directive's message, else None (hermes_cli/plugins.py:1139-1163)."""
@@ -315,9 +315,9 @@ class PreToolCallTest(TempHome):
         for tool in D_C5:
             self.assertIsNone(self.pre_tool(tool, session_id="sess-1"), tool)
 
-    def test_the_allowlist_is_d_c5_plus_the_two_bridge_reads_and_nothing_else(self):
+    def test_the_allowlist_is_d_c5_plus_the_two_bridge_reads_plus_reading_cards_and_nothing_else(self):
         self.assertEqual(sorted(self.plan.D_C5_TOOLS), sorted(D_C5))
-        self.assertEqual(sorted(self.plan.ALLOWED_TOOLS), sorted(D_C5 + BRIDGE_READ))
+        self.assertEqual(sorted(self.plan.ALLOWED_TOOLS), sorted(D_C5 + BRIDGE_READ + ["positronick_cards"]))
 
     def test_the_tool_search_bridge_reads_are_allowed_so_propose_plan_can_be_found_but_tool_call_is_not(self):
         self.plan.set_mode("sess-1", True)
@@ -527,7 +527,7 @@ class CompactionTest(TempHome):
 
 
 class LineageOffTest(TempHome):
-    """QA's round-2 finding: after a compaction there are two ``on`` rows (old id, new id) and the hook matches session_id OR conversation_id
+    """After a compaction there are two ``on`` rows (old id, new id) and the hook matches session_id OR conversation_id
     (the lineage root), so an off for one id left the other blocking while GET said off. Off must clear the whole lineage, whichever id the app sends."""
 
     def compact(self, old, new):

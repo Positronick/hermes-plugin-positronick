@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional
 PLUGIN_NAME = "positronick"
 _log = logging.getLogger("positronick.plan_mode")
 
-# D-C5: everything else is blocked, unknown and MCP tools included. The shell (`terminal`) is NOT here: Q1 was decided as "blocked entirely".
+# D-C5: everything else is blocked, unknown and MCP tools included. The shell (`terminal`) is NOT here: it is blocked entirely.
 D_C5_TOOLS = frozenset({
     "read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list",
     "vision_analyze", "todo_list", "clarify", "propose_plan", "ticket_meta_get", "pins_list",
@@ -45,19 +45,21 @@ D_C5_TOOLS = frozenset({
 # ``tool_call``, is NOT here: stock unwraps it before the hook runs, so the hook sees (and blocks) the real tool it wraps, and a ``tool_call``
 # that reaches the hook as itself (a connector batch) stays blocked.
 BRIDGE_READ_TOOLS = frozenset({"tool_search", "tool_describe"})
-ALLOWED_TOOLS = D_C5_TOOLS | BRIDGE_READ_TOOLS
+# A bot may read its own cards while it plans, so it does not ask what was already answered. Posting and closing one stay blocked.
+CARD_READ_TOOLS = frozenset({"positronick_cards"})
+ALLOWED_TOOLS = D_C5_TOOLS | BRIDGE_READ_TOOLS | CARD_READ_TOOLS
 
 BLOCKED_MESSAGE = "Plan mode is on: {tool} can change things, so it is not run. Read and plan only, then call propose_plan."
 UNKNOWN_MESSAGE = ("Plan mode could not be checked ({reason}), so {tool} is not run. Read and plan only, then call propose_plan.")
 PLAN_CONTEXT = "PLAN MODE is on. Read and investigate only; change nothing. Finish with propose_plan, then stop."
 CODEX_MESSAGE = ("Plan mode is on, but this chat may run on the Codex runtime ({reason}), where Codex's own shell and file edits cannot be stopped, "
                  "so this turn is not run. Turn plan mode off, or switch with /codex-runtime auto.")
-# The 409 of ``PUT on`` opens with this sentence (Daneel's ruling on t_63a8e7e7, option A): the README says the same.
+# The 409 of ``PUT on`` opens with this sentence: the README says the same.
 CODEX_REFUSAL = ("Plan mode is off on this Hermes while any provider or fallback in its config uses the Codex runtime (`codex_app_server`): "
                  "Codex's own tools can't be blocked.")
 PROPOSE_PLAN_RESULT = "Plan shown to the person. Stop here and wait for their reply; do not start the work."
 
-# D-C3 caps. The spec gives no cap for a step id or a question's length: 64 and 400 are this module's choice.
+# D-C3 caps. 64 for a step id and 400 for a question are this module's own choice.
 MAX_TITLE = 120
 MAX_SUMMARY = 1000
 MAX_STEPS = 40
@@ -397,7 +399,7 @@ def _section(cfg: Dict[str, Any], key: str, kinds: tuple, shape: str) -> Any:
 
 
 def _any_entry_says_codex(cfg: Dict[str, Any]) -> bool:
-    """True when ANY provider entry or fallback entry anywhere in the config selects the Codex runtime (option A, Daneel's ruling on t_63a8e7e7:
+    """True when ANY provider entry or fallback entry anywhere in the config selects the Codex runtime (on purpose:
     plan mode no longer works out which provider a chat will use, it refuses when any selector could be it). Stock picks the provider per chat,
     not only from ``model.provider``: a launch flag (``HERMES_TUI_PROVIDER``, hermes_cli/main_tui_launch.py:611 -> tui_gateway/agent_factory.py:57-59,
     579,584), a composer pick on ``session.create`` (tui_gateway/methods_session_model_guard.py:39 -> agent_factory.py:556-558) and the fallback
@@ -464,6 +466,21 @@ def _stored_route(record: Any) -> Dict[str, Any]:
     return {"provider": route.provider, "base_url": route.base_url, "api_mode": route.api_mode}
 
 
+def session_records(*ids: Any, patience_s: Optional[float] = None) -> List[Any]:
+    """The stored session record of each of these chats; an id that is no non-empty string, or has no record, gives none. The one place where the
+    plugin reads session records through Hermes's public persistence API (``persistence_assembly.open_persistence_reader``: read-only, never
+    creates, migrates or repairs, closed again; the same reader ``lineage_ids`` uses); ``usage.py`` reads the ``sessions`` table with its own SQL.
+    *patience_s* is how long it waits for a store another process holds; None is stock's own wait. Raises when the store can't be read, also on a
+    Hermes without that reader (0.23.2 and older): the caller decides what unknown means."""
+    wanted = [i for i in ids if isinstance(i, str) and i]
+    if not wanted:
+        return []
+    from persistence_assembly import open_persistence_reader, profile_scope
+
+    with open_persistence_reader(profile_scope().profile_dir, patience_s=patience_s) as store:
+        return [record for record in map(store.sessions.get, wanted) if record is not None]
+
+
 def stored_runtime(*ids: Any) -> str:
     """``codex_app_server`` when the stored route of any given chat says so, else ``auto``. Raises when a route cannot be read.
 
@@ -471,22 +488,11 @@ def stored_runtime(*ids: Any) -> str:
     sets ``requires_new_session`` (hermes_cli/codex_runtime_switch.py:203), the TUI row stores ``api_mode`` (tui_gateway/agent_factory.py:212),
     resume reads it back (agent_factory.py:146,181) and applies it over the live resolution (agent_factory.py:603), and a gateway ``/model``
     override is written to the same row (gateway/slash_commands_model.py:229-233 ``update_session_model(..., api_mode=)``).
-    This reads the row through Hermes's public persistence API (``persistence_assembly.open_persistence_reader``: read-only, never
-    creates, migrates or repairs, closed again — the same reader ``lineage_ids`` uses) and projects the route with ``gateway_runtime``.
-    Only non-empty string ids are read; a chat with no row has no stored route (``auto``)."""
-    wanted = [i for i in ids if isinstance(i, str) and i]
-    if not wanted:
-        return "auto"
-    from persistence_assembly import open_persistence_reader, profile_scope
-
-    with open_persistence_reader(profile_scope().profile_dir) as store:
-        for session_id in wanted:
-            record = store.sessions.get(session_id)
-            if record is None:
-                continue
-            route = _stored_route(record)
-            if str(route.get("api_mode") or "").strip().lower() == "codex_app_server":
-                return "codex_app_server"
+    The records come from ``session_records`` and the route is projected with ``gateway_runtime`` (``_stored_route``). Only non-empty string
+    ids are read; a chat with no record has no stored route (``auto``)."""
+    for record in session_records(*ids):
+        if str(_stored_route(record).get("api_mode") or "").strip().lower() == "codex_app_server":
+            return "codex_app_server"
     return "auto"
 
 
@@ -553,7 +559,7 @@ def turn_block_message(session_id: Any, conversation_id: Any = "", parent_sessio
         try:
             ids += lineage_ids(session_id)
         except Exception as exc:  # noqa: BLE001 - no lineage: the chat's root is unknown, so it cannot be proven outside plan mode
-            # Fail closed (M1, t_22e12a97): a chat on only through its lineage root (R -> S -> T, on via R) is not found by the given ids, and
+            # Fail closed (M1): a chat on only through its lineage root (R -> S -> T, on via R) is not found by the given ids, and
             # judging by them let its turn run on Codex. Skip ``may_be_on`` and let ``codex_reason`` below decide: a Codex selector (config or a
             # stored route) vetoes the turn; without one it is None and the turn runs, as before (the tool hook covers every other runtime) -
             # unless the state.db that failed the lineage read also fails ``stored_runtime``, which raises and vetoes below even with no Codex selector.

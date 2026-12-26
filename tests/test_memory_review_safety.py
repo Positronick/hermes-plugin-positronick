@@ -8,9 +8,11 @@ M4  when a private Hermes name the plugin uses is gone, ``FEATURES`` loses ``mem
 
 The judge is the same FAKE ``agent.auxiliary_client`` as in test_memory_review_judge.py; no model is ever called.
 
-Run: PYTHONDONTWRITEBYTECODE=1 HERMES_HOME=$(mktemp -d) PYTHONPATH=<a Hermes checkout> <hermes python> \\
-         -m unittest discover -s tests -p 'test_memory_review*.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_memory_review*.py' -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import contextlib
 import os
 import sys

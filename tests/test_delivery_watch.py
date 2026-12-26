@@ -3,8 +3,11 @@
 Fake receipt reader, fake broadcast, fake clock: nothing here reads a Hermes home or sends a frame. The thread tests use the real
 clock with a short stop deadline.
 
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import importlib.util
 import json
 import os
@@ -23,7 +26,8 @@ os.environ.setdefault("POSITRONICK_PROXY", "off")  # importing __init__.py must 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime",
-           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode")  # = HELPER_MODULES of __init__.py
+           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode",
+           "positronick_cards", "positronick_account_rules", "positronick_account_switch")  # = HELPER_MODULES of __init__.py
 D1 = "a" * 32
 D2 = "b" * 40
 SECRET_KEYS = ("message", "reply", "principal_id", "profile_home", "admission_id", "operator")
@@ -56,7 +60,7 @@ def ack(delivery_id=D1, **extra):
     return json.dumps({"status": "queued", "delivery_id": delivery_id, "to": "@scout", **extra})
 
 
-def record(status, author="bot:daneel", **extra):
+def record(status, author="bot:alice", **extra):
     return {"delivery_id": D1, "status": status, "author": {"id": author}, "message": "SECRET TEXT", "reply": "SECRET REPLY",
             "principal_id": "p-1", "profile_home": "/secret/home", "session_id": "target-session", "admission_id": "adm-1",
             "operator": {"x": 1}, **extra}
@@ -113,7 +117,7 @@ class WatchTestCase(unittest.TestCase):
         kw.setdefault("tool_name", "message_agent")
         kw.setdefault("session_id", "sess-1")
         kw.setdefault("tool_call_id", "call-1")
-        self.watch.set_sender(lambda: "daneel")
+        self.watch.set_sender(lambda: "alice")
         self.watch.on_post_tool_call(**kw)
 
 
@@ -132,7 +136,7 @@ class StatusFramesTest(WatchTestCase):
         for frame in self.fake.frames:
             self.assertEqual(set(frame), D9_KEYS)
             self.assertEqual(frame["delivery_id"], D1)
-            self.assertEqual((frame["from"], frame["to"]), ("daneel", "scout"))
+            self.assertEqual((frame["from"], frame["to"]), ("alice", "scout"))
             self.assertEqual((frame["session_id"], frame["tool_call_id"]), ("sess-1", "call-1"))
             self.assertEqual(frame["updated_at"], 1700000000)
         blob = json.dumps(self.fake.frames)
@@ -145,9 +149,9 @@ class StatusFramesTest(WatchTestCase):
     def test_from_is_the_record_author_without_the_bot_prefix_and_to_is_default_for_the_root_home(self):
         self.watch._ensure_thread = lambda: None
         self.hook(result=ack())
-        self.fake.put("claimed", home="root", author="bot:muso")
+        self.fake.put("claimed", home="root", author="bot:bob")
         self.fake.tick()
-        self.assertEqual((self.fake.frames[0]["from"], self.fake.frames[0]["to"]), ("muso", "default"))
+        self.assertEqual((self.fake.frames[0]["from"], self.fake.frames[0]["to"]), ("bob", "default"))
 
     def test_a_terminal_status_seen_first_is_sent_once_and_the_watch_ends(self):
         self.watch._ensure_thread = lambda: None
@@ -238,7 +242,7 @@ class CapAndBackoffTest(WatchTestCase):
         ids = [f"{i:032x}" for i in range(1, 34)]
         with self.assertLogs("positronick.delivery_watch", level="INFO") as logs:
             for delivery_id in ids:
-                self.watch.watch(delivery_id, sender="daneel", session_id="s", tool_call_id="c")
+                self.watch.watch(delivery_id, sender="alice", session_id="s", tool_call_id="c")
         self.assertEqual(self.watch.watching(), ids[1:])
         self.assertEqual(len(self.watch.watching()), 32)
         self.assertTrue(any(ids[0] in line for line in logs.output))
@@ -454,7 +458,7 @@ class HotRefreshTest(unittest.TestCase):
         ctx = FakeCtx()
         plugin.register(ctx)
         self.assertEqual([name for name, _ in ctx.hooks],
-                         ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call"])
+                         ["post_tool_call", "post_compaction", "pre_llm_call", "pre_tool_call", "pre_llm_call"])
         self.assertIs(ctx.hooks[0][1], plugin.delivery_watch.on_post_tool_call)
         watch = plugin.delivery_watch
         watch._ensure_thread = lambda: None

@@ -30,6 +30,11 @@ Routes:
   /deliveries/{id}?bot=   -> GET how one message_agent send is getting on, for the bot that sent it (v0.5)
   /app-chats/{session_id} -> PUT marks a chat as made by the Positronick app, GET {marked} (D-C8; the prompt hint keys on it)
   /plan-mode/{session_id} -> PUT {on} switches plan mode for a chat, GET {on, since} (D-C2; the pre_tool_call hook keys on it)
+  /cards                  -> GET the cards of every bot, newest change first, at most 100 (?state=open|answered|all&bot=&since=<unix ms>) (v0.12)
+  /cards/{bot}/{id}       -> GET one card with its versions and lines
+  /cards/{bot}/{id}/choice -> POST the person's answer, stored once (409 answered / changed / closed)
+  /cards/{bot}/{id}/undelivered -> POST the answer did not reach the chat: leave it to the bot's next turn
+  /cards/{bot}/{id}/reply, /seen, /read -> POST a line under the card, a version was shown, a note was read
   /quota                  -> GET the subscription numbers of Claude, SuperGrok and ChatGPT/Codex for the profile this route runs in (?profile=&refresh=1;
                              400 wrong_profile; cached 5 min, an upstream read at most once per 5 minutes) (v0.7)
   /usage                  -> GET the subscription / API cost split per route and per day, and the top 20 chats, from this profile's state.db opened read only
@@ -39,6 +44,12 @@ Routes:
   /needs-you/{board}/{task_id}/answer -> POST {text, resume?, author?}: the answer is written as a comment and the card is unblocked, both through
                              stock's own kanban calls (resume false: comment only); 400 bad_request, 404 not_found, 409 not_waiting,
                              409 / 503 not_resumed (the comment was saved; the unblock changed nothing / failed)
+  /accounts/rules         -> GET the rules for switching accounts: global, every bot override and the defaults
+  /accounts/rules/global  -> PUT the global rules
+  /accounts/rules/bot/{name} -> PUT this bot's override, DELETE it to inherit global (400 wrong_profile for another bot)
+  /accounts/state         -> GET what each of this bot's accounts can do now (?profile=; 400 wrong_profile, 503 when the account file cannot be read)
+  /accounts/undo          -> POST {provider, account}: try a set-aside account now (?profile=; 404 unknown, 409 inherited: it is the default bot's)
+  (a write under /accounts/rules with a stale if_updated_at answers 409)
 
 The proxy is incapable of anything else: GET only, https, one pinned host, two fixed upstream paths chosen by us (the caller
 supplies no URL, path or query), no cookies or credentials, no redirects, an 8 s timeout per phase and 8 s in total, a size cap, and a cache (5 minutes
@@ -59,27 +70,29 @@ import sqlite3
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse
 
 PLUGIN_NAME = "positronick"
-PLUGIN_VERSION = "0.11.1"
-API_VERSION = 8
+PLUGIN_VERSION = "0.12.0"
+API_VERSION = 9
 # app_chats and plan_mode are listed so the answer is complete (the app finds them by a 404 today, not by this list). memory_review is dropped
 # below if Hermes's internals changed.
-FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"]
+FEATURES = ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"]
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 HELPER_FILES = ("ticket_meta.py", "pins.py", "app_chats.py", "plan_mode.py", "proxy_settings.py", "proxy_runtime.py",
-                "quota.py", "litellm.py", "usage.py", "needs_you.py", "memory_review.py", "delivery_watch.py")
+                "quota.py", "litellm.py", "usage.py", "needs_you.py", "memory_review.py", "delivery_watch.py",
+                "cards.py", "account_rules.py", "account_state.py", "account_switch.py")
 
 
 def _is_own_helper(module: Any, filename: str) -> bool:
-    """True when *module* was loaded from this plugin folder's *filename*."""
+    """True when *module* was loaded from this plugin folder's *filename*, also when that file has changed since (see ``_is_current``)."""
     file = getattr(module, "__file__", None)
     if not file:
         return False
@@ -108,11 +121,53 @@ def _helper_namespace() -> str:
 HELPER_NAMESPACE = _helper_namespace()
 
 
+def _is_current(module: Any, filename: str) -> bool:
+    """True when *module* carries the fingerprint of *filename* as it is on disk now. A copy without one is old, or did not load to its end."""
+    try:
+        now = (PLUGIN_DIR / filename).stat()
+    except OSError:
+        return False
+    return getattr(module, "_positronick_fingerprint", None) == (now.st_mtime_ns, now.st_size)
+
+
+def _drop_old_helpers() -> None:
+    """After an update in place, forget the helpers under this API's names that are not the files on disk any more, so they are loaded anew.
+
+    Helpers hold on to each other from the moment they load, so one that holds an old helper, or one that was replaced meanwhile, goes too.
+    What the bot half has just loaded is current and stays: both halves share it. The bot half may not run in this process, so the old
+    proxy wrappers are taken off and the old watcher's thread is stopped here too.
+    """
+    names = {HELPER_NAMESPACE + Path(filename).stem: filename for filename in HELPER_FILES}
+    loaded = {name: sys.modules[name] for name in names if name in sys.modules}
+    old = {name for name, module in loaded.items() if not _is_current(module, names[name])}
+
+    def holds_an_old_one(module: Any) -> bool:
+        held = [value for value in list(vars(module).values()) if isinstance(value, types.ModuleType) and value.__name__ in names]
+        return any(value.__name__ in old or sys.modules.get(value.__name__) is not value for value in held)
+
+    while True:
+        more = {name for name, module in loaded.items() if name not in old and holds_an_old_one(module)}
+        if not more:
+            break
+        old |= more
+    for stem, clean_up in (("proxy_runtime", "revert"), ("delivery_watch", "stop")):
+        if HELPER_NAMESPACE + stem in old:
+            try:
+                getattr(loaded[HELPER_NAMESPACE + stem], clean_up)()
+            except Exception:  # noqa: BLE001 - an old copy that cannot clean up must not stop the new one
+                pass
+    for name in old:
+        sys.modules.pop(name, None)
+
+
+_drop_old_helpers()
+
+
 def _load_helper(filename: str):
     """Load a helper file from this plugin folder by path (Hermes loads this file outside a package).
 
-    A cached module is reused only when it came from this folder and this API's namespace; helpers load each other under the same
-    prefix (see their ``_sibling_module_name``)."""
+    A cached module is reused only when it came from this folder and this API's namespace (``_drop_old_helpers`` has removed the old ones);
+    helpers load each other under the same prefix (see their ``_sibling_module_name``)."""
     name = HELPER_NAMESPACE + Path(filename).stem
     module = sys.modules.get(name)
     if module is not None and _is_own_helper(module, filename):
@@ -135,6 +190,10 @@ quota = _load_helper("quota.py")
 litellm = _load_helper("litellm.py")
 usage = _load_helper("usage.py")
 needs_you = _load_helper("needs_you.py")
+cards = _load_helper("cards.py")
+account_rules = _load_helper("account_rules.py")
+account_state = _load_helper("account_state.py")
+account_switch = _load_helper("account_switch.py")
 memory_review = _load_helper("memory_review.py")
 if memory_review.INTERNALS_MISSING:  # the startup check: the routes answer enabled:false, and the app sees no feature
     FEATURES.remove("memory_review")
@@ -205,7 +264,7 @@ def age_cache(seconds: float) -> None:
 
 def _hermes_version() -> str:
     """Hermes's version: ``hermes_cli.version_info.get_version_info().base_version`` first (since 1.0 the version lives in the install stamp, and the package
-    metadata is whatever an old install left: Alpha's 1.0.6 said 0.21.4), then the package metadata (0.23.x has no version_info), else "unknown". A source
+    metadata is whatever an old install left: one 1.0.6 install said 0.21.4), then the package metadata (0.23.x has no version_info), else "unknown". A source
     checkout reports 0.0.0 in the metadata: that reads as "unknown". Each source is tried inside its own try: any failure moves on, never an error."""
     try:
         from hermes_cli.version_info import get_version_info
@@ -617,9 +676,9 @@ def _proxy_put(scope: str, body: Dict[str, Any]) -> JSONResponse:
 # -- quota (v0.7) -------------------------------------------------------------------------------------------------------
 @router.get("/quota")
 def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONResponse:
-    """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in (spec D4). Hermes logins are per
+    """The subscription numbers of Claude, SuperGrok and ChatGPT / Codex for the profile this route runs in. Hermes logins are per
     profile, so an explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before anything is read or called. ``refresh=1``
-    asks for new numbers but never makes an upstream call less than 300 s after the last one (Nick, 14 Dec: at most every 5 minutes). Each row's ``login`` (Q2) is the login health, read only (see quota.py)."""
+    asks for new numbers but never makes an upstream call less than 300 s after the last one (at most every 5 minutes). Each row's ``login`` (Q2) is the login health, read only (see quota.py)."""
     own = ticket_meta.profile_name() or "default"
     if profile is not None and profile.strip():
         try:
@@ -631,10 +690,111 @@ def get_quota(profile: Optional[str] = None, refresh: bool = False) -> JSONRespo
     return JSONResponse(quota.build_answer(own, refresh=refresh))
 
 
+# -- accounts: rules, state, undo ----------------------------------------------------------------------------------------
+# No answer and no log line holds a key, a token, an email or a path: accounts are hashes, and an error is told by its kind or by our own sentence.
+# Like /quota, the per-bot routes serve only the bot they run in; the global rules hold for every bot and can be written from any of them.
+def _account_error(code: str, message: str, status: int, **more: Any) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": code, "detail": message, **more}, status_code=status)
+
+
+def _accounts_answer(check: Callable[[], Any], work: Callable[[Any], Dict[str, Any]] = lambda answer: answer) -> JSONResponse:
+    """*check* validates with our own sentences and may be all there is to do; *work* gets its answer and calls Hermes, whose error texts are never shown."""
+    try:
+        checked = check()
+    except ValueError as exc:  # includes a bad bot name
+        return _wrong_profile(exc) if isinstance(exc, memory_review.WrongProfile) else _meta_error(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _accounts_failure(exc)
+    try:
+        return JSONResponse(work(checked))
+    except Exception as exc:  # noqa: BLE001
+        return _accounts_failure(exc)
+
+
+def _accounts_failure(error: Exception) -> JSONResponse:
+    try:
+        raise error
+    except account_rules.ConflictError as exc:
+        return _account_error("conflict", exc.message, 409, current=exc.current)
+    except account_switch.UnknownAccount:
+        return _account_error("unknown_account", "This bot has no such account.", 404)
+    except account_switch.Inherited:
+        return _account_error("inherited", "This account belongs to the default bot. Try it again there.", 409, bot="default")
+    except account_switch.Unavailable as exc:
+        return _account_error("unavailable", f"Not possible with this version of Hermes: {exc}.", 503)
+    except account_state.Unreadable:
+        return _account_error("accounts_unreadable", "Hermes's account file could not be read.", 503)
+    except TimeoutError:
+        return _account_error("busy", "Hermes is using its account file. Try again in a moment.", 503)
+    except Exception as exc:  # noqa: BLE001 - one that got out would be logged with its message
+        _log.warning("accounts: the request failed (%s)", type(exc).__name__)
+        return _account_error("failed", "The accounts could not be read or changed. Try again in a moment.", 503)
+
+
+def _put_rules(scope: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    payload = dict(body)
+    if_updated_at = payload.pop("if_updated_at", None)
+    return {"ok": True, "rules": account_rules.put_rules(scope, payload, if_updated_at=if_updated_at, updated_by="app")}
+
+
+@router.get("/accounts/rules")
+def accounts_rules_get() -> JSONResponse:
+    return _accounts_answer(lambda: {**account_rules.list_rules(), "defaults": account_rules.DEFAULTS})
+
+
+@router.put("/accounts/rules/global")
+def accounts_rules_put_global(body: Dict[str, Any]) -> JSONResponse:
+    return _accounts_answer(lambda: _put_rules("global", body))
+
+
+@router.put("/accounts/rules/bot/{name}")
+def accounts_rules_put_bot(name: str, body: Dict[str, Any]) -> JSONResponse:
+    return _accounts_answer(lambda: _put_rules(_own_scope(name), body))
+
+
+@router.delete("/accounts/rules/bot/{name}")
+def accounts_rules_delete_bot(name: str, if_updated_at: Optional[int] = None) -> JSONResponse:
+    return _accounts_answer(lambda: {"ok": True, "deleted": account_rules.delete_rules(_own_scope(name), if_updated_at=if_updated_at)})
+
+
+def _accounts_bot(profile: Optional[str]) -> str:
+    """The bot this route runs for. Raises ``memory_review.WrongProfile`` for another name and ``ValueError`` for one that is none."""
+    own = ticket_meta.profile_name() or "default"
+    if profile is not None and profile.strip() and memory_review.normalize_profile(profile) != own.strip().lower():
+        raise memory_review.WrongProfile(f"this process serves profile {own!r} only.")
+    return own
+
+
+def _own_scope(name: str) -> str:
+    account_rules.validate_scope(f"bot:{name}")  # a blank name is no bot, and not this one either
+    return f"bot:{_accounts_bot(name)}"
+
+
+@router.get("/accounts/state")
+def accounts_state_get(profile: Optional[str] = None) -> JSONResponse:
+    """``rules`` are the ones this bot goes by; ``switch`` says whether this Hermes has all that the switching for tickets needs."""
+    def work(own: str) -> Dict[str, Any]:
+        return {"profile": own, "rules": account_rules.effective(own), "switch": account_switch.status(), "early": "not yet",
+                "providers": [{"provider": name, "accounts": account_state.states(own, name)} for name in account_state.providers(own)]}
+    return _accounts_answer(lambda: _accounts_bot(profile), work)
+
+
+@router.post("/accounts/undo")
+def accounts_undo(profile: Optional[str] = None, body: Any = Body(None)) -> JSONResponse:
+    """``undone`` is false when nothing held the account back (a second undo, for example)."""
+    def check() -> Tuple[str, str]:
+        _accounts_bot(profile)
+        provider, account = (body.get("provider"), body.get("account")) if isinstance(body, dict) else (None, None)
+        if not (isinstance(provider, str) and provider.strip() and isinstance(account, str) and account):
+            raise ValueError("provider and account are required.")
+        return provider.strip().lower(), account
+    return _accounts_answer(check, lambda wanted: {"ok": True, "undone": account_switch.undo(*wanted, account_state)})
+
+
 # -- usage (v0.8) -------------------------------------------------------------------------------------------------------
 @router.get("/usage")
 def get_usage(profile: Optional[str] = None, days: int = Query(30, ge=1, le=365)) -> JSONResponse:
-    """The subscription / API split per route, per day, and the top chats of the profile this route runs in (spec U1, D14, D15). ``state.db`` is opened
+    """The subscription / API split per route, per day, and the top chats of the profile this route runs in. ``state.db`` is opened
     read only (see usage.py). An explicit ``profile`` that is not the serving one answers 400 ``wrong_profile`` before the store is touched. A schema
     that lacks a column answers 200 ``{"ok": false, "error": "unsupported_schema", "missing": [...]}``; a store that cannot be read answers 503
     ``{"ok": false, "error": "state_unavailable"}`` (no path, no SQLite text). Cached 60 s per (profile, days)."""
@@ -717,6 +877,59 @@ def memory_review_undo(decision_id: str) -> JSONResponse:
     except memory_review.Unavailable as exc:
         return _review_unavailable(exc)
     return JSONResponse(result)
+
+
+# -- cards (v0.12) -----------------------------------------------------------------------------------------------------
+# The store is shared by every bot and the caller is the signed-in person, so these routes show and answer the cards of ALL bots, whichever
+# profile they run in. The requests hold the person's words and the answers card text; neither goes into a log or an error sentence. So a body is
+# taken as it comes (FastAPI's own 422 for a wrong type repeats it) and a failure is logged by its kind alone, without its message or a traceback.
+def _cards_answer(work: Callable[[], Dict[str, Any]]) -> JSONResponse:
+    try:
+        return JSONResponse({"ok": True, **work()})
+    except cards.Rejected as exc:
+        return JSONResponse({"ok": False, "error": exc.code, "detail": exc.detail, **exc.data}, status_code=exc.status)
+    except cards.Refused as exc:
+        return JSONResponse({"ok": False, "error": exc.code, "detail": exc.fix}, status_code=400)
+    except Exception as exc:  # noqa: BLE001 - one that got out would be logged with its message
+        if cards.is_busy(exc):
+            return JSONResponse({"ok": False, "error": "store_busy", "detail": "The card store is busy. Try again in a moment."}, status_code=503)
+        _log.warning("cards: the store could not be used (%s)", type(exc).__name__)
+        return JSONResponse({"ok": False, "error": "store_unavailable", "detail": "The card store could not be used."}, status_code=503)
+
+
+@router.get("/cards")
+def cards_list(state: str = "all", bot: Optional[str] = None, since: Optional[str] = None) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_list(state, bot, since, cards._now_ms()))
+
+
+@router.get("/cards/{bot}/{card_id}")
+def cards_get(bot: str, card_id: str) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_card(bot, card_id, cards._now_ms()))
+
+
+@router.post("/cards/{bot}/{card_id}/choice")
+def cards_choice(bot: str, card_id: str, body: Any = Body(None)) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_choose(bot, card_id, body, cards._now_ms()))
+
+
+@router.post("/cards/{bot}/{card_id}/undelivered")
+def cards_undelivered(bot: str, card_id: str) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_undelivered(bot, card_id, cards._now_ms()))
+
+
+@router.post("/cards/{bot}/{card_id}/reply")
+def cards_reply(bot: str, card_id: str, body: Any = Body(None)) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_reply(bot, card_id, body, cards._now_ms()))
+
+
+@router.post("/cards/{bot}/{card_id}/seen")
+def cards_seen(bot: str, card_id: str, body: Any = Body(None)) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_seen(bot, card_id, body, cards._now_ms()))
+
+
+@router.post("/cards/{bot}/{card_id}/read")
+def cards_read(bot: str, card_id: str) -> JSONResponse:
+    return _cards_answer(lambda: cards.app_read(bot, card_id, cards._now_ms()))
 
 
 # -- app chats (D-C8) --------------------------------------------------------------------------------------------------

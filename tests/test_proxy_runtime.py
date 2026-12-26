@@ -1,7 +1,7 @@
 """v0.4 proxy runtime: the four wrappers, against fakes shaped like STOCK Hermes (hermetic: no real Hermes module is touched).
 
 Each behaviour is asserted BEFORE ``apply()`` (that is stock Hermes: the bug) and AFTER it (the fix), so a test cannot pass by accident.
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -14,6 +14,7 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -140,7 +141,7 @@ class HonorLoopbackTest(RuntimeTest):
         for url in ("https://127.0.0.1:8443/x", "http://127.0.0.1", "http://127.0.0.1:3456/teamclaude"):
             self.assertTrue(self.rp._anthropic_base_url_override_ok(url), url)
 
-    # F5: Nick's Hermes trusts only the literal 127.0.0.1 (`localhost` can resolve to ::1, another listener).
+    # F5: only the literal 127.0.0.1 is trusted (`localhost` can resolve to ::1, another listener).
     def test_localhost_and_ipv6_are_not_honoured(self):
         self.apply()
         for url in ("http://localhost:3456", "http://[::1]:3456", "https://LOCALHOST"):
@@ -685,6 +686,53 @@ class N2ConfiguredRouteGuardTest(RuntimeTest):
         self.assertFalse(self.rp._anthropic_base_url_override_ok(LOOP))
         self.assertEqual(self.adapter.build_anthropic_client("k", CATALOG)["base_url"], CATALOG)
         self.assertIn("no such table", proxy.status()["fail_closed"][0])
+
+
+class OwnAddressTest(RuntimeTest):
+    """Whose ``ANTHROPIC_BASE_URL``: what Hermes answers for the bot is final. The process environment can hold another bot's."""
+
+    config = {"provider": "anthropic"}
+
+    def routes(self):
+        """What each of the two functions says: the address of a new client, and the one for a session that remembered Anthropic's own."""
+        return self.rp._anthropic_cfg_base_url({}), self.adapter.build_anthropic_client("k", CATALOG)["base_url"]
+
+    def setUp(self):
+        super().setUp()
+        os.environ["ANTHROPIC_BASE_URL"] = LOOP
+        self.apply()
+        self.assertEqual(self.routes(), (LOOP, LOOP))
+
+    def test_none_from_hermes_is_an_answer(self):
+        for none in ("", None):
+            with self.subTest(none=none):
+                self.mods["hermes_cli.runtime_provider"].get_secret_str = lambda name, default="": none
+                self.assertEqual(self.routes(), ("", CATALOG))
+
+    def test_a_read_that_fails_gives_no_address(self):
+        def refuse(name, default=""):
+            raise RuntimeError("which bot?")
+        self.mods["hermes_cli.runtime_provider"].get_secret_str = refuse
+        self.assertEqual(self.routes(), ("", CATALOG))
+
+    def test_a_runtime_module_without_the_reader_still_asks_hermes(self):
+        del self.mods["hermes_cli.runtime_provider"].get_secret_str
+        with mock.patch.dict(sys.modules, {"agent.secret_scope": types.SimpleNamespace(get_secret_str=lambda name, default="": "")}):
+            self.assertEqual(self.routes(), ("", CATALOG))
+
+    def test_a_reader_that_does_not_load_gives_no_address(self):
+        del self.mods["hermes_cli.runtime_provider"].get_secret_str
+        for error in (ImportError("broken"), ModuleNotFoundError("no such module", name="something_it_needs")):
+            with self.subTest(error=error), mock.patch.object(proxy.importlib, "import_module", side_effect=error):
+                self.assertEqual(self.routes(), ("", CATALOG))
+
+    def test_only_a_hermes_without_the_reader_uses_the_process_environment(self):
+        del self.mods["hermes_cli.runtime_provider"].get_secret_str
+        with mock.patch.dict(sys.modules, {"agent.secret_scope": types.ModuleType("agent.secret_scope")}):
+            self.assertEqual(self.routes(), (LOOP, LOOP))
+        for name in ("agent", "agent.secret_scope"):
+            with self.subTest(missing=name), mock.patch.object(proxy.importlib, "import_module", side_effect=ModuleNotFoundError("not there", name=name)):
+                self.assertEqual(self.routes(), (LOOP, LOOP))
 
 
 class N4LivenessTest(RuntimeTest):

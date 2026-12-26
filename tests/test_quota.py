@@ -1,9 +1,9 @@
-"""Quota Q1 (spec t_8e347a6f section 7): GET /quota answers the subscription numbers of Claude, SuperGrok and ChatGPT/Codex.
+"""Quota: GET /quota answers the subscription numbers of Claude, SuperGrok and ChatGPT/Codex.
 
 Nothing here reaches the network or uses a login: every upstream is the stub of ``fetch_account_usage`` / ``resolve_xai_http_credentials`` or an
 httpx mock transport that fails the test on any URL it was not told about. The clock is a fake one.
 
-Run: HERMES_HOME=<temp> PYTHONPATH=~/.hermes/hermes-agent <hermes python> -m unittest discover -s tests -p 'test_quota.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -36,8 +36,8 @@ TC_STATUS_URL = "http://127.0.0.1:3456/teamclaude/status"  # Q2: login health, r
 API_KEY_REASON = "Anthropic account limits are only available for OAuth-backed Claude accounts."
 TC_GOOD = {"aggregate": {"weeklyShared": {"utilization": 0.24, "nextResetAt": 1797498000160}, "fiveHour": None}}
 
-# The shape of pi-supergrok-usage's samples/grok-billing.json as the spec describes it (config.creditUsagePercent, config.currentPeriod,
-# productUsage, prepaidBalance). Rebuilt from the spec, not copied: that repo was not reachable from this card.
+# The shape of pi-supergrok-usage's samples/grok-billing.json (config.creditUsagePercent, config.currentPeriod,
+# productUsage, prepaidBalance). Rebuilt from a description of it, not copied.
 GROK_BILLING = {
     "config": {
         "creditUsagePercent": 1,
@@ -327,7 +327,7 @@ class ClaudeTest(QuotaCase):
         second = self._good_then_down(json_response({"aggregate": "x"}))
         self.assertEqual(second["reason"], "Claude usage not readable: unexpected answer shape")
 
-    # -- Q1b round 2: route first, then source -----------------------------------------------------------------------------------
+    # -- Q1b: route first, then source -----------------------------------------------------------------------------------
     def test_loopback_route_with_a_stock_that_would_answer_48_gives_teamclaude_and_stock_is_called_0_times(self):
         self.tc(TC_GOOD)
         self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)], plan="Max")
@@ -335,7 +335,7 @@ class ClaudeTest(QuotaCase):
         self.assertEqual((row["state"], row["source"], row["windows"][0]["used_percent"]), ("ok", "teamclaude", 24.0))
         self.assertEqual((self.claude_calls(), len(self.net.requests)), ([], 2))
 
-    def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # QA probe A: stock counts a ``cc-`` key as OAuth and sends it to Anthropic
+    def test_loopback_route_with_a_cc_proxy_key_in_the_env_never_reaches_stock(self):  # stock counts a ``cc-`` key as OAuth and sends it to Anthropic
         self.tc(TC_GOOD)
         sent = []
         self.quota._usage_fetcher = lambda provider, on_error, api_key=None, **kw: sent.append(os.environ.get("ANTHROPIC_API_KEY")) if provider == "anthropic" else None
@@ -345,7 +345,7 @@ class ClaudeTest(QuotaCase):
         row = self.row(self.get(), "anthropic")
         self.assertEqual((row["source"], sent), ("teamclaude", []))
 
-    def test_loopback_route_with_a_claude_code_login_present_never_reaches_stock(self):  # QA probe B: that login is another account than TeamClaude's
+    def test_loopback_route_with_a_claude_code_login_present_never_reaches_stock(self):  # that login is another account than TeamClaude's
         self.tc(TC_GOOD)
         self.usage["anthropic"] = snapshot("anthropic", [window("Current week", 48.0)])  # what a borrowed Claude Code login would answer
         row = self.row(self.get(), "anthropic")
@@ -991,15 +991,15 @@ class RouteTest(QuotaCase):
     def test_the_route_is_get_only(self):
         self.assertEqual(self.http.post(f"{BASE}/quota").status_code, 405)
 
-    def test_health_says_api_8_plugin_0_9_0_and_lists_quota(self):
+    def test_health_says_api_9_plugin_0_12_0_and_lists_quota(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.11.1", 8))
+        self.assertEqual((body["version"], body["api"]), ("0.12.0", 9))
         self.assertIn("quota", body["features"])
-        self.assertEqual(body["features"][-5:], ["quota", "usage", "quota_accounts", "litellm", "needs_you"])  # 0.10.0 keeps both sides: quota/usage, accounts/litellm, needs_you
+        self.assertEqual(body["features"][-7:], ["quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])  # each version appends
 
-    def test_plugin_yaml_and_manifest_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.11.1")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.11\.1$")
+    def test_plugin_yaml_and_manifest_say_0_12_0(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.12.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.12\.0$")
 
 
 if __name__ == "__main__":

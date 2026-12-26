@@ -1,5 +1,5 @@
 """Quota 0.9.0 (A5c): no starved logins. The one /quota deadline (``QUOTA_TOTAL_SECONDS``) is spent by the first slow logins of a provider; read in a fixed order,
-the logins behind them were never asked on any poll and stayed ``stale`` or ``unknown`` for good while their account was fine (QA's note on A5b, t_62cdbe96).
+the logins behind them were never asked on any poll and stayed ``stale`` or ``unknown`` for good while their account was fine.
 
 Rule: within each provider a poll reads the logins in the order of WHEN EACH WAS LAST ATTEMPTED, oldest first. A login the deadline skipped (or cut before
 it had its own full cap) keeps its old stamp, so it goes first next poll; a login never read goes before all that were. Ties keep the source's order. Order only:
@@ -10,7 +10,7 @@ Codex has nothing to reorder: it reads ONE login (the singleton, else the first 
 
 Timing is scaled (cap 0.3 s, budget 0.7 s) so the suite stays short; the polls are 301 s apart on the fake clock.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_quota_fairness.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota_fairness.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401

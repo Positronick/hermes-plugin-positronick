@@ -4,9 +4,11 @@ The judge is the same FAKE ``agent.auxiliary_client`` as in test_memory_review_j
 reuses); the memory code is the real Hermes one on a TEMP HERMES_HOME, so "over budget" is Hermes's own refusal
 (``tools.memory_tool_store.FAILURE_CLASS == "over_budget"``), not a message this file made up.
 
-Run: PYTHONDONTWRITEBYTECODE=1 HERMES_HOME=$(mktemp -d) PYTHONPATH=<a Hermes checkout> <hermes python> \\
-         -m unittest discover -s tests -p 'test_memory_review*.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_memory_review*.py' -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import json
 import sqlite3
 import unittest
@@ -231,14 +233,14 @@ class SchemaV5Test(BudgetCase):
                 INSERT INTO memory_review_log SELECT decision_id, profile, pending_id, target, created_at, decided_at,
                     verdict, rule, reason, payload_json, before_json, after_json, undone_at FROM v5_log;
                 DROP TABLE v5_log;
-                DELETE FROM schema_version WHERE v >= 5;  -- v6 (step settings) too: MAX(v) must drop below 5 for the v5 step to run again
+                DELETE FROM schema_version WHERE v >= 5;  -- the later versions too: MAX(v) must drop below 5 for the v5 step to run again
             """)
             conn.commit()
         self.meta.init_db()
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(memory_review_log)")}
             self.assertIn("hold_hash", columns)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 7)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM memory_review_log").fetchone()[0], 1, "the row survived")
         self.assertIsNone(self.rows()[0]["hold_hash"])
         self.mr.sweep("bot")

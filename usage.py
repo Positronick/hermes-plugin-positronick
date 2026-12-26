@@ -1,7 +1,7 @@
-"""Usage (v0.8, spec t_8e347a6f section U1): ``GET /usage``, the cost split and the top chats of the profile this route runs in.
+"""Usage (v0.8): ``GET /usage``, the cost split and the top chats of the profile this route runs in.
 
 Stock's analytics add up Hermes's price for every call, so a Claude Max or Codex subscription looks like API spend. This module reads the
-profile's own ``state.db`` and says, per route, whether the traffic was **subscription**, **api** or **unknown** (spec D14), and ranks chats (D15).
+profile's own ``state.db`` and says, per route, whether the traffic was **subscription**, **api** or **unknown** (D14), and ranks chats (D15).
 
 Pure stdlib plus the sibling ``quota.py`` (loaded by path, like every helper here); no FastAPI and no Hermes import at module level.
 
@@ -12,7 +12,7 @@ READ ONLY, by construction:
   new pages mixed) that is cached for 60 s. With ``mode=ro`` alone the read is a consistent snapshot. The db file and the ``-wal`` are never changed;
   SQLite may create or update the ``-shm`` read-lock index (any WAL reader, stock's too, does).
 
-Billing of a row (D14, with the rules of Quota Q1b and Q2's reviews; nothing here calls a stock resolver, ``select()`` or a refresh):
+Billing of a row (D14; nothing here calls a stock resolver, ``select()`` or a refresh):
 1. ``subscription``: ``cost_status == "included"``, or ``billing_mode == "subscription_included"``, or provider ``openai-codex`` / ``xai-oauth``.
 2. A loopback base URL with provider ``anthropic``: ``subscription`` when that origin is TeamClaude, else ``unknown``. Q1's cached answer for the
    origin is reused; else one ``GET <origin>/teamclaude/quota`` (only the literal ``127.0.0.1``, 2 s, no key, no redirect), at most once per 300 s per origin.
@@ -48,7 +48,7 @@ CHUNK = 500
 SUBSCRIPTION_PROVIDERS = ("openai-codex", "xai-oauth")
 ANTHROPIC_ENV = ("ANTHROPIC_TOKEN", "ANTHROPIC_API_KEY")  # the order of stock's resolver
 
-# What the answer needs from the store (spec U1 "Schema check"); a missing one is named as ``table.column``.
+# What the answer needs from the store; a missing one is named as ``table.column``.
 REQUIRED: Dict[str, Tuple[str, ...]] = {
     "sessions": ("id", "source", "parent_session_id", "started_at", "ended_at", "end_reason", "title", "archived", "last_activity_at", "model", "api_call_count",
                  "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "billing_provider", "billing_base_url", "billing_mode",
@@ -543,5 +543,5 @@ def build_answer(profile: str, days: int) -> Dict[str, Any]:
         return answer
 
 
-# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+# Lets dashboard/plugin_api.py tell this copy from a stale one held by a process that loaded an older plugin version.
 _positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)

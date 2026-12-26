@@ -1,6 +1,6 @@
 """/health of the plugin API: the Hermes version it reports (0.9.0, R13) and the 0.9.0 constants.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_plugin_api.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_plugin_api.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401
@@ -70,10 +70,10 @@ class HealthHermesVersionTest(unittest.TestCase):
         self.stub(info="", metadata=None)
         self.assertEqual(self.api._hermes_version(), "unknown")
 
-    def test_health_says_api_8_plugin_0_9_0_and_lists_quota_accounts_then_litellm(self):
+    def test_health_says_api_9_plugin_0_12_0_and_lists_needs_you_then_cards(self):
         body = self.api.health()
-        self.assertEqual((body["version"], body["api"]), ("0.11.1", 8))
-        self.assertEqual(body["features"][-3:], ["quota_accounts", "litellm", "needs_you"])
+        self.assertEqual((body["version"], body["api"]), ("0.12.0", 9))
+        self.assertEqual(body["features"][-5:], ["quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
 
 
 if __name__ == "__main__":

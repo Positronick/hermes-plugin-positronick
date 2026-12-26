@@ -1,6 +1,6 @@
-"""Positronick Agent companion plugin (v0.6).
+"""Positronick Agent companion plugin (v0.12).
 
-The agent half registers four tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list`` / ``propose_plan``,
+The agent half registers seven tools (``ticket_meta_get`` / ``ticket_meta_set`` / ``pins_list`` / ``propose_plan`` and the three of ``cards.py``,
 toolset ``positronick``) plus one short system-prompt section. The values live in plugin-owned
 sqlite storage (``ticket_meta.py`` and ``pins.py``, ``<root home>/plugin-data/positronick/data.db``),
 so they survive Hermes updates and are visible to every profile with this plugin installed. The
@@ -27,7 +27,15 @@ Plan mode (``plan_mode.py``): the app switches it per chat over REST; ``pre_tool
 is on (fail closed for chats that may be in plan mode: a database error blocks only a chat with a marker file), ``pre_llm_call`` says so (and vetoes the turn on the Codex runtime, where nothing
 could block), ``propose_plan`` ends it.
 
-Documented surfaces only: four hooks (``post_tool_call``, ``post_compaction``, ``pre_llm_call``, ``pre_tool_call``), no core edits. The helper modules are loaded by file path
+Cards (``cards.py``, v0.12): ``positronick_card`` posts or changes a decision or a note in an app chat, ``positronick_card_close`` withdraws
+one, ``positronick_cards`` reads the bot's own. The section ``positronick-cards`` explains them, only in chats where a card can be posted.
+A ``pre_llm_call`` gives a bot the answers it missed, once, and the last noes on a first turn.
+
+Account switch (``account_switch.py``): in a ticket's own process, three more hooks (``transform_api_error_classification``, ``api_request_error``,
+``on_session_end``) tell Hermes that the run's account is used up, so the ticket's next run starts on the bot's next account.
+``account_rules.py`` holds the person's switch for it.
+
+Hooks everywhere else: ``post_tool_call``, ``post_compaction``, ``pre_llm_call``, ``pre_tool_call``. No core edits. The helper modules are loaded by file path
 because Hermes loads a plugin's ``__init__.py`` outside a package; a hot update in a running gateway
 leaves the previous version's copies in ``sys.modules``, so they are refreshed when their file
 changed (see ``_refresh_helpers``).
@@ -55,6 +63,9 @@ HELPER_MODULES = (
     ("positronick_delivery_watch", "delivery_watch.py"),
     ("positronick_app_chats", "app_chats.py"),
     ("positronick_plan_mode", "plan_mode.py"),
+    ("positronick_cards", "cards.py"),
+    ("positronick_account_rules", "account_rules.py"),
+    ("positronick_account_switch", "account_switch.py"),
 )
 
 SYSTEM_PROMPT_SECTION_ID = "positronick-ticket-meta"
@@ -99,7 +110,8 @@ def _load_helper(name: str, filename: str):
 def _refresh_helpers() -> None:
     """Replace helper modules left in sys.modules by an older version of this plugin (a hot update in a running gateway).
 
-    The old runtime's wrappers are reverted first, then every helper is dropped and reloaded in dependency order.
+    The old runtime's wrappers are reverted first, then every helper is dropped and reloaded in dependency order. The shared names may hold
+    the copy of another bot in this process (its own plugin folder), which goes on using its module objects.
     """
     # A helper that is not loaded at all (a plugin that never had it, e.g. v0.4 -> v0.5 adds delivery_watch) is not stale: the loaders
     # below load it, and the modules already in use stay as they are.
@@ -107,16 +119,21 @@ def _refresh_helpers() -> None:
              if name in sys.modules and not _is_current(sys.modules[name], PLUGIN_DIR / filename)]
     if not stale:
         return
+    # Any copy's wrappers: Hermes has these functions once, so ours replace them anyway. A copy from before 0.12.0 goes by what it did, not
+    # by the functions, so only a revert tells it that it wraps nothing.
     revert = getattr(sys.modules.get("positronick_proxy_runtime"), "revert", None)
     if callable(revert):
         try:
             revert()
         except Exception:  # noqa: BLE001 - an old copy that cannot revert must not stop the new one
             pass
-    old_stop = getattr(sys.modules.get("positronick_delivery_watch"), "stop", None)  # its thread must not outlive its module
+    # Only our own copy's thread, which must not outlive its module: another bot's copy is still waiting for that bot's deliveries.
+    old_watch = sys.modules.get("positronick_delivery_watch")
+    old_stop, old_file = getattr(old_watch, "stop", None), getattr(old_watch, "__file__", None)
     if callable(old_stop):
         try:
-            old_stop()
+            if not old_file or Path(old_file).resolve().parent == PLUGIN_DIR:
+                old_stop()
         except Exception:  # noqa: BLE001
             pass
     for name, _filename in HELPER_MODULES:
@@ -175,6 +192,25 @@ def _load_plan_mode():
 
 plan_mode = _load_plan_mode()
 
+
+def _load_cards():
+    """Load cards.py by path (after ticket_meta and plan_mode, which it reuses)."""
+    return _load_helper("positronick_cards", "cards.py")
+
+
+cards = _load_cards()
+
+
+def _load_account_switch():
+    """Load account_switch.py by path (after ticket_meta and account_rules, which it reuses)."""
+    return _load_helper("positronick_account_switch", "account_switch.py")
+
+
+try:
+    account_switch = _load_account_switch()
+except Exception:  # noqa: BLE001 - without it a ticket waits on its used-up account, as on stock; the rest of the plugin still loads
+    account_switch = None
+
 APP_CLIENT_NAME = "positronick-app"
 RENDER_SECTION_ID = "positronick-render"
 RENDER_SECTION_MAX_CHARS = 2000
@@ -214,7 +250,7 @@ def on_post_compaction(session_id: Any = "", old_session_id: Any = "", **_kwargs
         app_chats.copy_mark(old_session_id, session_id)
     except Exception:  # noqa: BLE001
         pass
-    try:  # plan mode too: a compressed chat must not slip out of it (spec card 3). Its own try: one failure must not skip the other.
+    try:  # plan mode too: a compressed chat must not slip out of it. Its own try: one failure must not skip the other.
         plan_mode.copy_state(old_session_id, session_id)
     except Exception:  # noqa: BLE001
         pass
@@ -485,9 +521,13 @@ def register(ctx) -> None:
                       handler=handle_pins_list, emoji="📌")
     ctx.register_tool(name="propose_plan", toolset=TOOLSET, schema=PROPOSE_PLAN_SCHEMA,
                       handler=make_propose_plan_handler(), emoji="📋")
+    for schema, handler in zip((cards.CARD_SCHEMA, cards.CLOSE_SCHEMA, cards.LIST_SCHEMA), cards.make_handlers(ctx)):
+        ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler, emoji="🗳️")
     ctx.register_system_prompt_section(id=SYSTEM_PROMPT_SECTION_ID, content=SYSTEM_PROMPT_CONTENT,
                                        max_chars=SYSTEM_PROMPT_SECTION_MAX_CHARS)
     ctx.register_system_prompt_section(id=RENDER_SECTION_ID, content=render_hint, max_chars=RENDER_SECTION_MAX_CHARS)
+    ctx.register_system_prompt_section(id=cards.PROMPT_SECTION_ID, content=cards.make_prompt_section(ctx),
+                                       max_chars=cards.PROMPT_MAX_CHARS)
 
     # The proxy runtime (v0.4) wraps four small Hermes functions so a loopback Anthropic proxy is honoured, but only when a proxy
     # setting is stored: with none, the functions stay the stock originals. It probes each target first, declines and warns on any it
@@ -533,10 +573,23 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001 - no hook on this Hermes: a compressed chat just loses its hint
         pass
 
-    # Plan mode (D-C2/D-C5, spec card 3). Each hook has its own try: a Hermes without one of them must not lose the other. A Hermes that
+    # Plan mode (D-C2/D-C5). Each hook has its own try: a Hermes without one of them must not lose the other. A Hermes that
     # refuses pre_tool_call cannot enforce plan mode (requires_hermes >=0.23 has the hook).
     for hook_name, callback in (("pre_llm_call", on_pre_llm_call), ("pre_tool_call", on_pre_tool_call)):
         try:
             ctx.register_hook(hook_name, callback)
         except Exception:  # noqa: BLE001
             pass
+
+    # Cards: missed answers and earlier noes, after plan mode's pre_llm_call (its veto and its context come first; stock joins the
+    # contexts). Its own try: a Hermes without the hook must not cost the others. It never blocks.
+    try:
+        ctx.register_hook("pre_llm_call", cards.on_pre_llm_call)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # A ticket's used-up account: three hooks of its own, only in a ticket's own process (account_switch.register returns at once elsewhere).
+    try:
+        account_switch.register(ctx)
+    except Exception:  # noqa: BLE001 - it must not cost the rest of the plugin
+        pass

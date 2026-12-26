@@ -3,7 +3,7 @@
 An app chat is one whose ``info["client"]`` is ``positronick-app`` (attached gateway) or whose ``conversation_id`` / ``session_id`` the app marked
 over REST (both gateway kinds). The ``info`` keys are the ones stock Hermes passes a section (agent/system_prompt.py:87-100).
 
-Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_render_hint -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_render_hint.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -92,7 +92,7 @@ class RenderHintTest(unittest.TestCase):
         self.assertIn("MEDIA:", text)
         self.assertIn("window.hermes.send", text)
         self.assertIn("data-hermes-send", text)
-        self.assertIn("hidden turn", text, "a widget's message reaches the bot as a hidden turn (Nick's Q3 B)")
+        self.assertIn("hidden turn", text, "a widget's message reaches the bot as a hidden turn")
         self.assertIn("does not see it as a chat bubble", text)
         self.assertNotIn("as the person", text, "the widget does not send as the person")
         self.assertIn("propose_plan", text)

@@ -1,6 +1,6 @@
 name: positronick
-version: 0.11.1
-description: "Positronick Agent companion: a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app, plus plugin-owned ticket metadata (size, due date, milestone), chat pins, and a proxy setting that honors a loopback Anthropic proxy (no client impersonation), with four bot tools and REST routes, and an automatic, logged, undoable review of staged memory changes. Adds an observer hook (post_tool_call) that reports message_agent delivery status, a render-hint prompt section for chats the app marks, plan mode (a per-chat flag the app sets: pre_tool_call blocks every tool outside a read-only allowlist while it is on, pre_llm_call says so, propose_plan ends it), post_compaction to keep both on a compressed chat, a Needs-you list (two REST routes: the kanban cards blocked on the person with kind needs_input across every board, read only, and an answer that is written as a comment and unblocks the card through Hermes's own kanban calls) with a page for it in Hermes Desktop (desktop/plugin.js), and no dashboard tabs."
+version: 0.12.0
+description: "Positronick Agent companion: a read-only, cached view of positronick.com's public marketplace catalog for the phone and web app, plus plugin-owned ticket metadata (size, due date, milestone), chat pins, and a proxy setting that honors a loopback Anthropic proxy (no client impersonation), with seven bot tools and REST routes, and an automatic, logged, undoable review of staged memory changes. Adds an observer hook (post_tool_call) that reports message_agent delivery status, a render-hint prompt section for chats the app marks, plan mode (a per-chat flag the app sets: pre_tool_call blocks every tool outside a read-only allowlist while it is on, pre_llm_call says so, propose_plan ends it), post_compaction to keep both on a compressed chat, a Needs-you list (two REST routes: the kanban cards blocked on the person with kind needs_input across every board, read only, and an answer that is written as a comment and unblocks the card through Hermes's own kanban calls) with a page for it in Hermes Desktop (desktop/plugin.js), decision cards (a bot posts, changes and withdraws a card in an app chat, stored in the plugin's own database; pre_llm_call gives a bot an answer the app could not send, once, and the last noes on a first turn), an account switch (only in a ticket's own run: when the account is used up, Hermes's own function marks it, so the ticket's next run takes the bot's next account; transform_api_error_classification only looks and returns nothing, api_request_error starts the mark, on_session_end waits for it), and no dashboard tabs."
 author: "Positronick"
 requires_hermes: ">=0.23"
 provides_tools:
@@ -8,8 +8,14 @@ provides_tools:
   - ticket_meta_set
   - pins_list
   - propose_plan
+  - positronick_card
+  - positronick_card_close
+  - positronick_cards
 provides_hooks:
   - post_compaction
   - post_tool_call
   - pre_llm_call
   - pre_tool_call
+  - transform_api_error_classification
+  - api_request_error
+  - on_session_end

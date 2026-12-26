@@ -1,11 +1,11 @@
-"""Quota 0.8.1 safety fixes (review t_75f04fc8, M1-M3): only a HERMES-OWNED login is ever read through a stock resolver that can refresh.
+"""Quota 0.8.1 safety fixes (M1-M3): only a HERMES-OWNED login is ever read through a stock resolver that can refresh.
 
 * M1 / M2 (SuperGrok: no resolver, own home only) are replaced in 0.9.0 (A2): see ``test_quota_xai_codex.py``; no resolver is called at all any more.
 * M3: Claude on a non-TeamClaude route calls stock's fetcher only with a Hermes-owned credential; Claude Code's own login file alone is not one.
 
 Nothing here reaches the network or a real login: every upstream is a stub, every home is a temp dir outside ``~/.hermes``, ``auth.json`` files are fixtures.
 
-Run: HERMES_HOME=<temp> PYTHONPATH=~/.hermes/hermes-agent <hermes python> -m unittest discover -s tests -p 'test_quota*.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota*.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -191,14 +191,14 @@ class ClaudeRealOwnedTest(HomesCase):
         self.put_pool(self.root, [self.oauth_row(last_status="ok")])
         self.assertEqual(self.anthropic()["state"], "ok")
 
-    def test_a_manual_api_key_pool_row_beside_claude_codes_file_is_0_calls(self):  # QA F2 case 1: stock skips an api_key row and refreshes Claude Code's file
+    def test_a_manual_api_key_pool_row_beside_claude_codes_file_is_0_calls(self):  # stock skips an api_key row and refreshes Claude Code's file
         self.put_pool(self.root, [self.oauth_row(auth_type="api_key", access_token="sk-ant-api-FIXTURE-POOL")])
         self.claude_code_file()
         self.assertEqual(self.anthropic()["state"], "not_connected")
         self.assertEqual(self.claude_calls(), [])
         self.assertEqual(self.quota._default_presence("anthropic"), {"pool": False, "env": False})
 
-    def test_a_dead_oauth_pool_row_beside_claude_codes_file_is_0_calls(self):  # QA F2 case 2
+    def test_a_dead_oauth_pool_row_beside_claude_codes_file_is_0_calls(self):
         self.put_pool(self.root, [self.oauth_row(last_status="dead")])
         self.claude_code_file()
         self.assertEqual(self.anthropic()["state"], "not_connected")
@@ -216,7 +216,7 @@ class ClaudeRealOwnedTest(HomesCase):
         self.put_pool(self.root, [self.oauth_row(last_status="dead"), self.oauth_row(id="b", access_token="sk-ant-oat-FIXTURE-SECOND")])
         self.assertEqual((self.anthropic()["state"], self.fetch_keys), ("ok", ["sk-ant-oat-FIXTURE-SECOND"]))
 
-    def test_an_oat_env_key_with_no_file_but_a_keychain_login_is_0_refreshes_because_stock_never_resolves(self):  # QA F2 case 3: the key is passed explicitly
+    def test_an_oat_env_key_with_no_file_but_a_keychain_login_is_0_refreshes_because_stock_never_resolves(self):  # the key is passed explicitly
         os.environ["ANTHROPIC_TOKEN"] = self.OAT
         self.assertEqual(self.anthropic()["state"], "ok")
         self.assertEqual(self.fetch_keys, [self.OAT], "an explicit key: stock's resolver (file, Keychain) is not reached")

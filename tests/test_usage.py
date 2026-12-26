@@ -1,11 +1,11 @@
-"""Usage U1 (spec t_8e347a6f section U1): GET /usage, the subscription / API split per route and per day, and the top chats, from the profile's own
+"""Usage: GET /usage, the subscription / API split per route and per day, and the top chats, from the profile's own
 ``state.db`` opened read only.
 
 The fixture ``state.db`` is made by STOCK's own store (``hermes_state.SessionDB``: the real schema of the Hermes this runs on), then filled with plain
 ``sqlite3`` inserts. Nothing here reaches the network or a login: every upstream is an httpx mock transport that records what it was asked, the
 clock is a fake one, and the Anthropic credential comes from a temp ``HERMES_HOME`` (its ``.env`` and ``auth.json``).
 
-Run: HERMES_HOME=<temp outside ~/.hermes> TMPDIR=<same> PYTHONPATH=~/.hermes/hermes-agent <hermes python> -m unittest discover -s tests -p 'test_usage.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_usage.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -712,7 +712,7 @@ class ProfileScopeTest(UsageCase):
         old = self.usage._state_db
         self.usage._state_db = lambda: seen.append(1) or old()
         self.addCleanup(setattr, self.usage, "_state_db", old)
-        for other in ("muso", "Muso", "../x", "a b", "x" * 200):
+        for other in ("bob", "Bob", "../x", "a b", "x" * 200):
             response = self.get(profile=other)
             self.assertEqual(response.status_code, 400, other)
             self.assertEqual(response.json()["error"], "wrong_profile")
@@ -726,7 +726,7 @@ class ProfileScopeTest(UsageCase):
         os.environ["HERMES_PROFILE_NAME"] = "qa"
         self.assertEqual(self.get(profile="qa").status_code, 200)
         self.assertEqual(self.get(profile="default").status_code, 400)
-        self.assertEqual(self.get(profile="muso").status_code, 400)
+        self.assertEqual(self.get(profile="bob").status_code, 400)
         self.assertEqual(self.ok()["profile"], "qa")
 
     def test_the_cache_is_keyed_by_profile_and_by_days(self):
@@ -1116,21 +1116,21 @@ class NoSecretTest(UsageCase):
         os.remove(self.db)
         text = self.get().text
         self.assertNotIn(self.home, text)
-        text = self.get(profile="muso").text
+        text = self.get(profile="bob").text
         self.assertNotIn(self.home, text)
 
 
 class HealthTest(UsageCase):
-    def test_health_says_api_8_plugin_0_10_0_and_lists_usage_before_quota_accounts_litellm_and_needs_you(self):
+    def test_health_says_api_9_plugin_0_12_0_and_lists_usage_before_the_later_features(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual((body["version"], body["api"]), ("0.11.1", 8))
-        self.assertEqual(body["features"][-5:], ["quota", "usage", "quota_accounts", "litellm", "needs_you"])
+        self.assertEqual((body["version"], body["api"]), ("0.12.0", 9))
+        self.assertEqual(body["features"][-7:], ["quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
 
-    def test_plugin_yaml_and_manifest_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.11.1")
+    def test_plugin_yaml_and_manifest_say_0_12_0(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.12.0")
         import re
 
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.11\.1$")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.12\.0$")
         self.assertIsNone(re.search(r"0\.7\.1", (ROOT / "plugin.yaml").read_text().split("\n", 2)[1]))
 
     def test_the_route_is_get_only(self):

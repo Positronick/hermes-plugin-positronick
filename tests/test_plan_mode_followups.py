@@ -1,11 +1,11 @@
-"""Plan mode, the re-review's follow-ups (t_37bcae5d, card t_35e72593): its probes R7, R4 and R6 as tests.
+"""Plan mode, follow-ups of a safety review: its probes R7, R4 and R6 as tests.
 
-- R7 / 🟢2: the turn veto resolves the chat's compression lineage with stock's own walk, so a chat compacted two or more times is vetoed when the
+- R7: the turn veto resolves the chat's compression lineage with stock's own walk, so a chat compacted two or more times is vetoed when the
   ``on`` came through any id of the lineage (the tool hook already blocked it through the conversation id stock gives it).
-- R4 / 🟢4: an ``off`` that lands between ``on``'s marker write and its row commit must not leave a row without a marker.
-- R6 / 🔵6: the 503 detail names no local path; the path goes to the log.
+- R4: an ``off`` that lands between ``on``'s marker write and its row commit must not leave a row without a marker.
+- R6: the 503 detail names no local path; the path goes to the log.
 
-Everything runs against a TEMP HERMES_HOME. Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_plan_mode_followups -v
+Everything runs against a TEMP HERMES_HOME. Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_plan_mode_followups.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -25,6 +25,7 @@ from unittest import mock
 os.environ.setdefault("POSITRONICK_PROXY", "off")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _stock_tree import use_stock_tree  # noqa: E402
 from test_plan_mode_safety import SafetyTest  # noqa: E402  (the shared fixture: temp home, route, hooks)
 
 
@@ -32,11 +33,7 @@ class StockSessions(SafetyTest):
     """A real stock ``state.db`` in the temp home, so the lineage walk is stock's own."""
 
     def build_chain(self, *chain, forks=()):
-        stock = pathlib.Path(os.environ.get("HERMES_AGENT_DIR", os.path.expanduser("~/.hermes/hermes-agent")))
-        if not (stock / "hermes_state.py").exists():
-            self.skipTest("stock Hermes is not on this machine")
-        sys.path.insert(0, str(stock))
-        self.addCleanup(sys.path.remove, str(stock))
+        use_stock_tree(self, "hermes_state.py")
         self.assertTrue(os.path.realpath(os.environ["HERMES_HOME"]).startswith(os.path.realpath(self.home)))
         from hermes_state import SessionDB  # noqa: PLC0415 - stock's own writer, used to build a fixture in the TEMP home only
 
@@ -53,7 +50,7 @@ class StockSessions(SafetyTest):
 
 
 class TurnVetoLineageTest(StockSessions):
-    """🟢2 / R7."""
+    """R7: the turn veto follows the whole compression lineage."""
 
     def test_r7_a_chat_two_compactions_behind_the_on_id_is_vetoed_like_the_tool_hook_blocks_it(self):
         self.build_chain("hq-R", "hq-S", "hq-T")  # compacted R -> S -> T while plan mode was off: no plan_mode_links row exists
@@ -73,11 +70,7 @@ class TurnVetoLineageTest(StockSessions):
 
     def test_a_tool_sourced_chat_is_vetoed_through_its_rotation_root(self):
         """Stock's conversation id for a ``--source tool`` run is its rotation root (agent/prompt_cache_scope.py:62-70), which ``lineage()`` does not climb to."""
-        stock = pathlib.Path(os.path.expanduser("~/.hermes/hermes-agent"))
-        if not (stock / "hermes_state.py").exists():
-            self.skipTest("stock Hermes is not on this machine")
-        sys.path.insert(0, str(stock))
-        self.addCleanup(sys.path.remove, str(stock))
+        use_stock_tree(self, "hermes_state.py")
         from hermes_state import SessionDB  # noqa: PLC0415 - fixture in the TEMP home only
 
         db = SessionDB(db_path=pathlib.Path(self.home) / "state.db")
@@ -105,7 +98,7 @@ class TurnVetoLineageTest(StockSessions):
         self.assertIsNone(self.llm(session_id="hq-T", parent_session_id="hq-S"), "no veto, and no planning line either: that line is for the exact id")
 
     def test_an_unreadable_lineage_fails_closed_on_codex_and_never_raises(self):
-        """M1 (t_22e12a97) reversed the old rule (judge by the given ids): with the lineage unreadable, any chat is possibly in plan mode, so on a
+        """M1 reversed the old rule (judge by the given ids): with the lineage unreadable, any chat is possibly in plan mode, so on a
         Codex selector every turn is vetoed while plan mode is on anywhere; without one nothing is (third test below)."""
         self.plan.set_mode("old", True)
         self.set_runtime("codex_app_server")
@@ -117,16 +110,12 @@ class TurnVetoLineageTest(StockSessions):
             self.assertIsNone(self.llm(session_id="never-on"), "no Codex selector: the tool hook covers the rest")
 
     def stock_errors(self):
-        stock = pathlib.Path(os.environ.get("HERMES_AGENT_DIR", os.path.expanduser("~/.hermes/hermes-agent")))
-        if not (stock / "persistence" / "core" / "errors.py").exists():
-            self.skipTest("stock Hermes is not on this machine")
-        sys.path.insert(0, str(stock))
-        self.addCleanup(sys.path.remove, str(stock))
+        use_stock_tree(self, "persistence/core/errors.py")
         from persistence.core import errors  # noqa: PLC0415 - stock's own exception classes
         return errors
 
     def test_a_lineage_read_failure_vetoes_a_codex_turn_even_when_plan_mode_is_on_only_via_the_root(self):
-        """M1 (t_22e12a97): R -> S -> T, on via R only. Stock's real reader fails on an unreadable state.db (``chmod 000``) with StoreUnavailable; the
+        """M1: R -> S -> T, on via R only. Stock's real reader fails on an unreadable state.db (``chmod 000``) with StoreUnavailable; the
         root is then unknown, so the plugin cannot prove T is not in plan mode, and with a Codex selector in the config the turn must be vetoed."""
         self.stock_errors()
         self.build_chain("hq-R", "hq-S", "hq-T")
@@ -169,7 +158,7 @@ class TurnVetoLineageTest(StockSessions):
                 self.assertIsNone(self.llm(session_id="hq-T", parent_session_id="hq-S"), type(error).__name__)
 
     def test_with_a_broken_database_and_an_unlistable_marker_directory_the_turn_veto_still_vetoes(self):
-        """QA's probe-dir: ``Path.glob`` swallowed the PermissionError and listed nothing, so the veto returned None (base vetoed)."""
+        """``Path.glob`` swallows the PermissionError and lists nothing; read that way, the veto returned None."""
         self.plan.set_mode("hq-R", True)
         self.corrupt_database()
         self.set_runtime("codex_app_server")
@@ -222,7 +211,7 @@ class TurnVetoLineageTest(StockSessions):
 
 
 class MarkerRecheckTest(SafetyTest):
-    """🟢4 / R4, round 2: the marker and the row change are ONE serialised step (BEGIN IMMEDIATE ... COMMIT), for ``on`` and for ``off``."""
+    """R4: the marker and the row change are ONE serialised step (BEGIN IMMEDIATE ... COMMIT), for ``on`` and for ``off``."""
 
     def row_and_marker(self, session_id):
         return self.plan.is_on(session_id), self.plan.marker_exists(session_id)
@@ -268,7 +257,7 @@ class MarkerRecheckTest(SafetyTest):
         return result
 
     def test_r4_an_off_that_lands_during_an_on_leaves_no_row_without_its_marker(self):
-        """QA's probe: ``off`` commits right after ``on`` wrote its marker. The off now waits for ``on``'s write lock, so it runs after the whole ``on``."""
+        """``off`` commits right after ``on`` wrote its marker. The off now waits for ``on``'s write lock, so it runs after the whole ``on``."""
         released = threading.Event()
         pause = lambda: released.wait(0.3)  # noqa: E731 - the off thread is blocked on BEGIN IMMEDIATE meanwhile; the pause must not end it early
         result = self.run_pair(on_pause=pause)
@@ -311,7 +300,7 @@ class MarkerRecheckTest(SafetyTest):
         self.assertIn("Plan mode could not be checked", self.pre_tool("terminal", session_id="race", conversation_id="race"))
 
     def test_the_race_that_ends_with_the_row_on_blocks_terminal_after_the_database_breaks(self):
-        """The order of QA's probe, made certain: ``on`` is the last to commit, then the database breaks."""
+        """The same race with its order made certain: ``on`` is the last to commit, then the database breaks."""
         released = threading.Event()
         started = threading.Event()
         real_write = self.plan._write_marker
@@ -479,7 +468,7 @@ class MarkerRecheckTest(SafetyTest):
 
 
 class NoPathIn503Test(SafetyTest):
-    """🔵6 / R6."""
+    """R6: the 503 detail names no local path."""
 
     def test_the_marker_503_names_no_local_path_and_the_log_does(self):
         directory = self.plan.marker_dir()

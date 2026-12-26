@@ -1,4 +1,4 @@
-"""Pins for seven behaviours of the A2 quota readers that QA's mutation runs (t_f4260782, rounds 1-3) found unpinned: each of these mutants of ``quota.py``
+"""Pins for seven behaviours of the A2 quota readers that mutation runs found unpinned: each of these mutants of ``quota.py``
 kept the 268 quota tests green. The behaviour is right today; these tests make it a rule. They reuse the helpers of ``test_quota_xai_codex.py``.
 
 1. SuperGrok: the state token is listed once when a listed row has the same ``sub`` but ANOTHER token (dedupe by ``sub``).
@@ -9,7 +9,7 @@ kept the 268 quota tests green. The behaviour is right today; these tests make i
 6. Codex: ``inherited`` is true for a row read from the default profile and false for the bot's own (real reader).
 7. Codex: the email is the ``https://api.openai.com/profile`` claim only, never a top-level ``email`` claim.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_quota_a2_pins.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota_a2_pins.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401

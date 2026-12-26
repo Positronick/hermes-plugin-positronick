@@ -1,9 +1,9 @@
-"""Quota Q2 (spec D8): the ``login`` object of every row of GET /quota. Read only: no ``select()``, no refresh, no auth-store save.
+"""Quota Q2: the ``login`` object of every row of GET /quota. Read only: no ``select()``, no refresh, no auth-store save.
 
 Nothing here reaches the network or a login: every upstream is a stub (the httpx mock transport of test_quota, the stubs of the pool rows and
 the auth state). The clock is a fake one.
 
-Run: HERMES_HOME=<temp> PYTHONPATH=~/.hermes/hermes-agent <hermes python> -m unittest discover -s tests -p 'test_quota*.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota*.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401

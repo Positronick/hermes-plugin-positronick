@@ -4,7 +4,7 @@ Everything here runs against a TEMP HERMES_HOME. ``pins.py`` is pure stdlib and 
 database location and schema to ``ticket_meta.py``, so both modules open the same
 ``<root home>/plugin-data/positronick/data.db``.
 
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -412,7 +412,7 @@ class MigrationTest(TempHome):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("pins", tables)
             self.assertIn("pin_keep", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 7)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
         self.assertEqual(self.meta.get_items("scout")["t1"]["size"], "M")
         self.pins.put_pin(pid(1), pin_fields())
@@ -434,12 +434,12 @@ class RoutesTest(TempHome):
     def put(self, pin_id, body):
         return self.http.put(f"{self.base}/pins/{pin_id}", json=body)
 
-    def test_health_reports_api_8_and_the_features(self):
+    def test_health_reports_api_9_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 8)
-        self.assertEqual(body["version"], "0.11.1")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"])
+        self.assertEqual(body["api"], 9)
+        self.assertEqual(body["version"], "0.12.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
 
     def test_put_and_get_round_trip(self):
         response = self.put(pid(1), pin_fields(row_id=2, note="n"))

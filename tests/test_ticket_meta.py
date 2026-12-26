@@ -4,7 +4,7 @@ Everything here runs against a TEMP HERMES_HOME. The storage module is pure stdl
 resolves the Hermes ROOT home (not the active profile's home) on every call, so a tool running in
 profile `scout` writes the same file the dashboard reads.
 
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -235,12 +235,12 @@ class RoutesTest(TempHome):
     def put(self, board, task_id, body):
         return self.http.put(f"{self.base}/ticket-meta/{board}/{task_id}", json=body)
 
-    def test_health_reports_api_8_and_the_features(self):
+    def test_health_reports_api_9_and_the_features(self):
         body = self.http.get(f"{self.base}/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["api"], 8)
-        self.assertEqual(body["version"], "0.11.1")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"])
+        self.assertEqual(body["api"], 9)
+        self.assertEqual(body["version"], "0.12.0")
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
 
     def test_get_is_empty_before_anything_is_set(self):
         response = self.http.get(f"{self.base}/ticket-meta", params={"board": "scout"})
@@ -388,12 +388,13 @@ class ToolsTest(TempHome):
     def call(self, name, args):
         return json.loads(self.ctx.tools[name]["handler"](args))
 
-    def test_register_registers_the_four_tools_and_the_prompt_section(self):
-        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "propose_plan", "ticket_meta_get", "ticket_meta_set"])
+    def test_register_registers_the_seven_tools_and_the_prompt_sections(self):
+        self.assertEqual(sorted(self.ctx.tools), ["pins_list", "positronick_card", "positronick_card_close", "positronick_cards", "propose_plan",
+                                                  "ticket_meta_get", "ticket_meta_set"])
         for entry in self.ctx.tools.values():
             self.assertEqual(entry["toolset"], "positronick")
             self.assertEqual(entry["schema"]["parameters"]["type"], "object")
-        self.assertEqual([entry["id"] for entry in self.ctx.sections], ["positronick-ticket-meta", "positronick-render"])
+        self.assertEqual([entry["id"] for entry in self.ctx.sections], ["positronick-ticket-meta", "positronick-render", "positronick-cards"])
         section = self.ctx.sections[0]
         self.assertEqual(section["id"], "positronick-ticket-meta")
         self.assertEqual(section["max_chars"], 1200)
@@ -494,10 +495,10 @@ class MigrationTest(TempHome):
             self.assertIn("proxy_settings", tables)
             self.assertIn("proxy_runtime", tables)
             self.assertIn("schema_version", tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 7)
         self.meta.init_db()  # idempotent
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0], 7)
 
 
 if __name__ == "__main__":

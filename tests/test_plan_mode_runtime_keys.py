@@ -1,4 +1,4 @@
-"""Plan mode: WHICH config keys mean "this chat runs on the Codex runtime" (t_63a8e7e7, QA's finding on cec4d45).
+"""Plan mode: WHICH config keys mean "this chat runs on the Codex runtime".
 
 The other plan-mode tests stub ``configured_runtime``, so nothing pinned the keys. These tests run the REAL ``configured_runtime`` over REAL
 YAML written to the temp ``config.yaml``, read through a loader that behaves like stock's ``load_config_readonly`` (parse the file; a file that
@@ -8,11 +8,11 @@ imported, so the suite stays hermetic; the dev probe (not in the suite) compares
 Stock selects Codex from: ``model.openai_runtime`` (runtime_provider.py:357-361), ``model.api_mode`` (agent/agent_init.py:271-284), and the
 ``api_mode`` / ``transport`` of the provider entry the request names (``providers.<p>``: runtime_provider_custom.py:177; legacy
 ``custom_providers``: :197, folded by config_providers.py:243). Which entry a chat requests is not decided by ``model.provider`` alone: a launch
-flag (``HERMES_TUI_PROVIDER``), a composer pick and the fallback chain pick others (t_8e1601f3, QA's Q5a-Q6 on 64b70df). Daneel's ruling (option A):
+flag (``HERMES_TUI_PROVIDER``), a composer pick and the fallback chain pick others (rows Q5a-Q6 of the table). So
 ANY such selector anywhere in the config counts, active or not, so the table has no "a non-active provider is not Codex" row any more.
 
 Everything runs against a TEMP HERMES_HOME.
-Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_plan_mode_runtime_keys -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_plan_mode_runtime_keys.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -322,7 +322,7 @@ class RuntimeKeysTest(SafetyTest):
         self.assertFalse((pathlib.Path(self.home) / "config.yaml").exists())
         self.assertEqual(self.plan.configured_runtime(), AUTO)
 
-    # -- QA's probe config: the acceptance test ------------------------------------------------------------------------
+    # -- the probe config: the acceptance test ------------------------------------------------------------------------
     PROBE = ("model:\n  provider: myprov\n  default: gpt-5\nproviders:\n  myprov:\n    name: myprov\n    base_url: https://api.openai.com/v1\n"
              "    api_key: sk-not-real\n    api_mode: codex_app_server\n")
 
@@ -346,14 +346,14 @@ class RuntimeKeysTest(SafetyTest):
         self.assertNotIn("PLAN MODE is on", str(answer))
         self.assertNotIn("context", answer)
 
-    def test_the_409_text_is_the_rulings_sentence(self):
+    def test_the_409_text_is_the_documented_sentence(self):
         self.write_config(self.PROBE)
         self.set_stored("auto")
         detail = self.http.put(f"{self.base}/fresh", json={"on": True}).json()["detail"]
         self.assertIn("Plan mode is off on this Hermes while any provider or fallback in its config uses the Codex runtime (`codex_app_server`): "
                       "Codex's own tools can't be blocked.", detail)
 
-    # -- QA's rows Q5a, Q5b, Q5c, Q6 (t_63a8e7e7 on 64b70df) end to end: a refusal and a veto, never "PLAN MODE is on" ------------------------------
+    # -- rows Q5a, Q5b, Q5c, Q6 end to end: a refusal and a veto, never "PLAN MODE is on" ------------------------------
     def assert_refused_and_vetoed(self, text, env=None):
         self.write_config(text, env)
         self.set_stored("auto")

@@ -1,4 +1,4 @@
-"""Quota 0.9.0 (A2 of the accounts spec): ``accounts[]`` on the SuperGrok and Codex rows of GET /quota, inherited logins included.
+"""Quota 0.9.0 (A2): ``accounts[]`` on the SuperGrok and Codex rows of GET /quota, inherited logins included.
 
 * Codex: one account from the snapshot's ``identity`` (id = ``codex:`` + a hash, never the principal and never ``account_key``), its email from the
   ``https://api.openai.com/profile`` claim of its own token (D3); the other pool rows listed ``unknown`` "Not read" with their label and ``last_status``.
@@ -8,7 +8,7 @@
 
 Nothing here reaches the network or a real login: every upstream is a stub, every home is a temp dir outside ``~/.hermes``.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_quota_xai_codex.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota_xai_codex.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401
@@ -332,7 +332,7 @@ class SuperGrokFailureTest(QuotaCase):
 
 class NoRefreshNoWriteSpyTest(QuotaCase):
     """Hard rule: no resolver, no ``load_pool``, no ``select``, no refresh, no save on any /quota path that is read through the files and the fetcher: every one of
-    them raises if it is reached. Codex (0.9.0, t_8025e9d2) is read through stock's REAL ``fetch_account_usage`` in ``test_real_stock_codex_fetcher_*`` (with
+    them raises if it is reached. Codex (0.9.0) is read through stock's REAL ``fetch_account_usage`` in ``test_real_stock_codex_fetcher_*`` (with
     the module that CALLS the resolver trapped as well: stock binds the name at import); the other tests stub the fetcher, which proves nothing about stock's own
     resolver. Claude's per-login read passes its key explicitly (A1) and is covered by the stubbed tests only."""
 
@@ -546,7 +546,7 @@ MARKER = {"tokens": {}, "last_auth_error": {"code": "invalid_grant", "relogin_re
 
 
 class MarkerNextToLiveRowsTest(HomesCase):
-    """A2 round 2 (QA NO-GO @ e2da0c7, D2): stock's quarantine marker is a hint, never a verdict that beats a fresh ``ok`` read. These also restore 0.8.1's F1 / OwnHome
+    """D2: stock's quarantine marker is a hint, never a verdict that beats a fresh ``ok`` read. These also restore 0.8.1's F1 / OwnHome
     guards (their ``test_quota_own_login.py`` classes ``XaiTokenlessBlockTest`` and ``OwnHomeLoginHealthTest`` went with the resolver) against the new code."""
 
     def setUp(self):
@@ -560,14 +560,14 @@ class MarkerNextToLiveRowsTest(HomesCase):
         self.quota.reset()
         return self.row(self.get(**params), "xai-oauth")
 
-    def test_the_marker_next_to_two_live_inherited_rows_is_ok_and_the_accounts_are_ok(self):  # red on e2da0c7: login relogin "Refresh was refused"
+    def test_the_marker_next_to_two_live_inherited_rows_is_ok_and_the_accounts_are_ok(self):  # once: login relogin "Refresh was refused"
         write_auth(self.root, {"version": 1, "credential_pool": {"xai-oauth": self.roots}, "providers": {"xai-oauth": MARKER}})
         write_auth(self.profile, {"version": 1})
         row = self.login(self.profile)
         self.assertEqual([(a["state"], a["login"]["state"], a["inherited"]) for a in row["accounts"]], [("ok", "ok", True)] * 2)
         self.assertEqual((row["state"], row["login"]["state"]), ("ok", "ok"))
 
-    def test_the_marker_in_the_bots_own_auth_json_next_to_two_live_rows_is_ok(self):  # red on e2da0c7
+    def test_the_marker_in_the_bots_own_auth_json_next_to_two_live_rows_is_ok(self):
         write_auth(self.root, {"version": 1, "credential_pool": {"xai-oauth": self.roots}})
         write_auth(self.profile, {"version": 1, "providers": {"xai-oauth": MARKER}})
         row = self.login(self.profile)
@@ -606,7 +606,7 @@ class MarkerNextToLiveRowsTest(HomesCase):
         self.assertEqual([a["state"] for a in row["accounts"]], ["unknown", "unknown"])
         self.assertNotEqual(row["login"]["state"], "ok", "no account answered: the marker's hint stands")
 
-    def test_a_provider_state_token_with_no_pool_row_is_read_as_one_own_account(self):  # 0.8.1 "own provider state still reads" (QA r2 L2): red on dce5203 (not_connected, no GET)
+    def test_a_provider_state_token_with_no_pool_row_is_read_as_one_own_account(self):  # 0.8.1 "own provider state still reads"
         state_jwt = xai_token("sub-state")
         write_auth(self.root, {"version": 1})
         write_auth(self.profile, {"version": 1, "providers": {"xai-oauth": {"tokens": {"access_token": state_jwt, "id_token": jwt(sub="sub-state", email=EMAIL)}}}})
@@ -630,7 +630,7 @@ class MarkerNextToLiveRowsTest(HomesCase):
         self.assertRegex(account["id"], r"^xai:[0-9a-f]{16}$")
         self.assertNotIn("opaque-state-token", json.dumps(row))
 
-    def test_the_state_token_equal_to_a_pool_row_is_listed_once(self):  # round 3: the same login in state and pool is one account
+    def test_the_state_token_equal_to_a_pool_row_is_listed_once(self):  # the same login in state and pool is one account
         shared = self.roots[0]["access_token"]
         write_auth(self.root, {"version": 1})
         write_auth(self.profile, {"version": 1, "providers": {"xai-oauth": {"tokens": {"access_token": shared}}}, "credential_pool": {"xai-oauth": [self.roots[0]]}})
@@ -657,7 +657,7 @@ class MarkerNextToLiveRowsTest(HomesCase):
         row = self.login(self.profile)
         self.assertEqual((row["state"], row.get("accounts") or [], self.net.requests), ("not_connected", [], []))
 
-    def test_a_state_token_beats_the_roots_marker(self):  # round 3: the state token's fresh ok wins over the root's quarantine marker
+    def test_a_state_token_beats_the_roots_marker(self):  # the state token's fresh ok wins over the root's quarantine marker
         write_auth(self.root, {"version": 1, "providers": {"xai-oauth": MARKER}})
         write_auth(self.profile, {"version": 1, "providers": {"xai-oauth": {"tokens": {"access_token": xai_token("sub-state")}}}})
         row = self.login(self.profile)
@@ -726,7 +726,7 @@ class MarkerNextToLiveCodexTest(QuotaCase):
         self.usage["openai-codex"] = snapshot("openai-codex", [window("Weekly", 5.0)], identity=IDENTITY)
         return self.row(self.get(refresh=1), "openai-codex")
 
-    def test_the_marker_next_to_a_live_read_codex_account_is_ok(self):  # red on e2da0c7
+    def test_the_marker_next_to_a_live_read_codex_account_is_ok(self):
         row = self.read([codex_account("c1", PRINCIPAL), codex_account("c2", OTHER)])
         self.assertEqual((row["accounts"][0]["state"], row["accounts"][0]["login"]["state"], row["login"]["state"]), ("ok", "ok", "ok"))
 

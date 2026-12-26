@@ -2,7 +2,7 @@
 process that still holds the previous version's helper modules (they live under their own ``sys.modules`` names, which Hermes's unload does
 not purge) and may still hold its wrappers. These tests build that situation and check the new version cleans up after the old one.
 
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -22,7 +22,8 @@ os.environ.setdefault("POSITRONICK_PROXY", "off")  # nothing here may patch the 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELPERS = ("positronick_ticket_meta", "positronick_pins", "positronick_proxy_settings", "positronick_proxy_runtime",
-           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode")  # = HELPER_MODULES of __init__.py
+           "positronick_memory_review", "positronick_delivery_watch", "positronick_app_chats", "positronick_plan_mode",
+           "positronick_cards", "positronick_account_rules", "positronick_account_switch")  # = HELPER_MODULES of __init__.py
 _counter = [0]
 
 
@@ -67,7 +68,7 @@ class HotLoadTest(unittest.TestCase):
         self._env = {k: os.environ.get(k) for k in ("HERMES_HOME", "POSITRONICK_PROXY")}
         os.environ["HERMES_HOME"] = self.home
         os.environ["POSITRONICK_PROXY"] = "off"
-        prime_helpers(import_plugin_init())  # all eight present first: tearDown puts back the very objects the other files hold
+        prime_helpers(import_plugin_init())  # all of them present first: tearDown puts back the very objects the other files hold
         self._saved = {name: sys.modules.get(name) for name in HELPERS}
         self._restore_runtime = snapshot_runtime(sys.modules["positronick_proxy_runtime"])  # tests below replace its functions and add probes
 
@@ -102,7 +103,7 @@ class HotLoadTest(unittest.TestCase):
         import_plugin_init()
         for name in HELPERS[:3]:
             self.assertIsNot(sys.modules[name], stale[name], f"{name} still the v0.3 module")
-        self.assertEqual(sys.modules["positronick_ticket_meta"].SCHEMA_VERSION, 6, "the fresh ticket_meta knows the proxy and memory-review tables")
+        self.assertEqual(sys.modules["positronick_ticket_meta"].SCHEMA_VERSION, 7, "the fresh ticket_meta knows the proxy and memory-review tables")
         self.assertTrue(hasattr(sys.modules["positronick_proxy_settings"], "effective"))
 
     def test_the_previous_versions_wrappers_are_reverted_before_the_new_modules_load(self):
@@ -121,7 +122,7 @@ class HotLoadTest(unittest.TestCase):
         import_plugin_init()
         module = sys.modules["positronick_proxy_settings"]
         real = module._positronick_fingerprint
-        # The module is the one the other files (and plugin_api) hold: put the real fingerprint back, or the next setUp sees it as stale and replaces it (t_6be67385).
+        # The module is the one the other files (and plugin_api) hold: put the real fingerprint back, or the next setUp sees it as stale and replaces it.
         self.addCleanup(setattr, module, "_positronick_fingerprint", real)
         module._positronick_fingerprint = ("something else", 0)  # as if the file on disk had been replaced
         import_plugin_init()
@@ -187,7 +188,8 @@ class HotLoadTest(unittest.TestCase):
         runtime.apply_and_record = broken
         ctx = FakeCtx()
         plugin.register(ctx)
-        self.assertEqual([name for kind, name in ctx.order if kind == "tool"], ["ticket_meta_get", "ticket_meta_set", "pins_list", "propose_plan"])
+        self.assertEqual([name for kind, name in ctx.order if kind == "tool"], ["ticket_meta_get", "ticket_meta_set", "pins_list", "propose_plan",
+                                                                              "positronick_card", "positronick_card_close", "positronick_cards"])
 
 
 if __name__ == "__main__":

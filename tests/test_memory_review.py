@@ -4,8 +4,11 @@ Everything runs against a TEMP HERMES_HOME and the REAL Hermes ``tools.memory_to
 pinning, the threat scan, the budget and the file lock are Hermes's own). Every staged record is created with
 ``wa.stage_write`` under the profile's home, the way Hermes stages it. No real Hermes home is read or written.
 
-Run: PYTHONDONTWRITEBYTECODE=1 HERMES_HOME=$(mktemp -d) PYTHONPATH=<a Hermes checkout> <hermes python> -m unittest tests.test_memory_review -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_memory_review.py' -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import hashlib
 import importlib.util
 import json
@@ -754,14 +757,14 @@ class LogAndRoutesTest(ReviewCase):
 
     def test_health_names_the_feature_and_the_version(self):
         body = self.http.get("/api/plugins/positronick/health").json()
-        self.assertEqual(body["version"], "0.11.1")
+        self.assertEqual(body["version"], "0.12.0")
         self.assertIn("memory_review", body["features"])
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
 
     def test_versions_agree(self):
         text = (ROOT / "plugin.yaml").read_text()
-        self.assertIn("version: 0.11.1", text)
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.11.1")
+        self.assertIn("version: 0.12.0", text)
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.12.0")
 
     def test_schema_v4_is_additive_over_a_v3_database(self):
         self.meta.init_db()
@@ -774,7 +777,7 @@ class LogAndRoutesTest(ReviewCase):
         with closing(sqlite3.connect(self.meta.db_path())) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertLessEqual({"memory_review_log", "memory_review_claim"}, tables)
-            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT MAX(v) FROM schema_version").fetchone()[0], 7)
             self.assertEqual(conn.execute("SELECT size FROM ticket_meta WHERE task_id = 't1'").fetchone()[0], "M")
             with self.assertRaises(sqlite3.IntegrityError):  # verdict is one of applied / rejected / failed
                 conn.execute("INSERT INTO memory_review_log (decision_id, profile, pending_id, target, decided_at, verdict, "

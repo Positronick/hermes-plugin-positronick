@@ -1,7 +1,7 @@
-"""Quota 0.9.0 (A1 of the accounts spec): ``accounts[]`` on the Claude row of GET /quota: TeamClaude, the Hermes pool (inherited rows too) and an
+"""Quota 0.9.0 (A1): ``accounts[]`` on the Claude row of GET /quota: TeamClaude, the Hermes pool (inherited rows too) and an
 external-process route. Read only: nothing here reaches the network or a login; every upstream is a stub.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_quota_accounts.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota_accounts.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401
@@ -295,7 +295,7 @@ class PoolAccountsTest(PoolBase):
 
 
 class StaleRowAndEnvKeyTest(PoolBase):
-    """Round 2 (QA's NO-GO on e671048): a stale row keeps its old numbers and never its old login verdict; an env key that answers 401 is relogin."""
+    """A stale row keeps its old numbers and never its old login verdict; an env key that answers 401 is relogin."""
 
     def _status_401(self):
         return httpx.HTTPStatusError("401", request=httpx.Request("GET", "https://x"), response=httpx.Response(401, text=BODY_MARK))
@@ -316,16 +316,16 @@ class StaleRowAndEnvKeyTest(PoolBase):
         self.assertEqual(by["pool:bbb222"]["login"]["state"], "ok", "b's login verdict is that of its last read that answered")
         self.assertEqual((row["login"]["state"], row["login"]["why"]), ("expiring", "1 of 2 Claude accounts needs a new login"))
 
-    def test_a_dead_and_b_connect_error_is_expiring_with_b_stale(self):  # QA's d2-stale-edge
+    def test_a_dead_and_b_connect_error_is_expiring_with_b_stale(self):
         self._check_a_dead_b_stale(self._both_ok_then(fail_b=httpx.ConnectError("refused " + TOKEN)))
 
-    def test_a_dead_and_b_answering_401_is_expiring_with_b_stale(self):  # QA's d2-401-edge
+    def test_a_dead_and_b_answering_401_is_expiring_with_b_stale(self):
         row = self._both_ok_then(fail_b=self._status_401())
         by = {a["id"]: a for a in row["accounts"]}
         self.assertEqual((by["pool:bbb222"]["state"], by["pool:bbb222"]["reason"]), ("stale", "Not read: its sign-in renews when Hermes next uses it."))
         self._check_a_dead_b_stale(row)
 
-    def test_every_row_failing_shows_every_account_stale_and_none_as_ok(self):  # QA's all-fail-stale
+    def test_every_row_failing_shows_every_account_stale_and_none_as_ok(self):
         self.assertEqual([a["state"] for a in self.accounts()], ["ok", "ok"])
         self.clock.advance(301)
         self.per_key["tok-A"] = self.per_key["tok-B"] = httpx.ConnectError("refused")
@@ -388,7 +388,7 @@ class StaleRowAndEnvKeyTest(PoolBase):
         self.assertEqual(seen[0][0], "pool:aaa111")
         self.assertRegex(seen[0][1], r"^env:[0-9a-f]{16}$")
 
-    def test_a_stale_pool_row_that_answers_403_is_not_shown_with_an_ok_login(self):  # QA's login_ok-always mutant
+    def test_a_stale_pool_row_that_answers_403_is_not_shown_with_an_ok_login(self):  # red when ``login_ok`` is always true
         self.assertEqual([a["state"] for a in self.accounts()], ["ok", "ok"])
         self.clock.advance(301)
         self.per_key["tok-B"] = httpx.HTTPStatusError("403", request=httpx.Request("GET", "https://x"), response=httpx.Response(403, text=BODY_MARK))
@@ -413,7 +413,7 @@ class StaleRowAndEnvKeyTest(PoolBase):
 
 
 class StaleTeamClaudeAccountsTest(QuotaCase):
-    """Round 3 (QA's NO-GO on ef1433d): on the TeamClaude route this poll's /status verdict wins over a stale account's old one."""
+    """On the TeamClaude route this poll's /status verdict wins over a stale account's old one."""
 
     def _two_ok_then(self, status_a, quota_answer, status_b=None):
         self.model_cfg = {"model": {"provider": "anthropic", "base_url": "http://127.0.0.1:3456"}}

@@ -1,4 +1,4 @@
-"""Quota (v0.7, spec t_8e347a6f section 7 Q1): the subscription numbers of Claude, SuperGrok and ChatGPT / Codex for ``GET /quota``.
+"""Quota (v0.7): the subscription numbers of Claude, SuperGrok and ChatGPT / Codex for ``GET /quota``.
 
 Pure functions plus one cache, no FastAPI and no Hermes import at module level (Hermes loads ``dashboard/plugin_api.py`` outside a package,
 and this file is loaded by path the same way ``ticket_meta.py`` is). Three readers, one per provider:
@@ -19,6 +19,8 @@ and this file is loaded by path the same way ``ticket_meta.py`` is). Three reade
 
 Cache (per profile and provider): a good read is fresh for 5 minutes; anything else is read again after 5 minutes; no call reaches an upstream
 less than 300 s after the last one, ``refresh=1`` or not; the last good numbers survive a failed read for 6 hours and are served as ``stale``.
+Each account that was read well is also saved in our own database (``quota_seen``, ``_save_readings``), for ``account_state.py``; the answer never comes from there.
+The reads of Claude Code logins are shared by all bots through that database too (``login_reads``, ``_SharedReads``), and those numbers do reach the answer.
 Every failure becomes fixed text (the HTTP status and its standard reason phrase, or the exception's class name): an upstream body, header,
 URL or exception message never reaches the answer. The status of the last failed read is kept per provider for Q2 (``last_failure``).
 
@@ -26,7 +28,7 @@ Every provider row also carries ``warn_used_percent`` (Q1b): the warn threshold 
 ``display_mode`` is ``persistent``, else ``null`` (also on a Hermes without ``normalize_account_usage_policy``, v0.23.6). It is read when the
 answer is built and is not part of the cache.
 
-Login health (Q2, spec D8): every row's ``login`` object. Read only, never a write: no ``select()``, no refresh, no auth-store save. The route decides
+Login health (Q2): every row's ``login`` object. Read only, never a write: no ``select()``, no refresh, no auth-store save. The route decides
 the source, as for the numbers. A TeamClaude loopback route: ONLY TeamClaude's ``GET <origin>/teamclaude/status``, read inside the same call (so the same
 300 s floor and the same cache entry) as ``/teamclaude/quota``; the Anthropic pool and ``get_provider_auth_state("anthropic")`` are never touched there,
 and a config that cannot be read is ``unknown``. Every other row: the persisted pool rows' ``last_status``, the auth store's ``last_auth_error`` and Q1's
@@ -37,35 +39,45 @@ and calls the fetcher again only when one appeared that was not there at the las
 
 Never raises into the route: a reader that blows up is one row of ``unknown``.
 
-0.9.0 (A1 of the accounts spec): every row also carries ``accounts`` (the D1 list, Claude only for now). TeamClaude: from the two answers it already reads.
+0.9.0 (A1): every row also carries ``accounts`` (the D1 list, Claude only for now). TeamClaude: from the two answers it already reads.
 Hermes route: one EXPLICIT-key ``fetch_account_usage`` per owned pool row (inherited rows listed and marked), never ``load_pool`` / ``select()`` / a refresh /
-a write. External-process route (Alpha): the provider's own usage hook by slug. An account's ``id`` is a hash or a pool row id, never an email. Each account
+a write. External-process route: the provider's own usage hook by slug, once per login of this profile's list with that login's own reference (``_read_process``). An account's ``id`` is a hash or a pool row id, never an email. Each account
 has its own ``login``; the provider ``login`` is ``relogin`` only when every account is dead, else ``expiring`` "1 of 2 …" (Hermes and TeamClaude routes alike; fresh verdicts only: a stale or unknown account counts as neither). An account's ``reason`` is one sentence that ends with a full stop.
 A failed read keeps an account's old numbers (``stale``) but never its old login verdict. An env key is ``env:<hash>``, not a pool row, and its 401 is ``relogin``.
 """
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
+import hmac
+import importlib
 import json
+import logging
 import math
 import os
 import re
+import secrets
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
+
+logger = logging.getLogger("positronick.quota")
 
 PROVIDERS: Tuple[Tuple[str, str], ...] = (("anthropic", "Claude"), ("xai-oauth", "SuperGrok"), ("openai-codex", "ChatGPT / Codex"))
 _LABELS = dict(PROVIDERS)
 
 FRESH_SECONDS = 300.0        # a good read is served as it is for this long
-MIN_INTERVAL_SECONDS = 300.0  # the shortest time between two upstream reads of one provider, refresh or not; also how long a non-good read stands (Nick, 14 Dec: at most every 5 minutes)
+MIN_INTERVAL_SECONDS = 300.0  # the shortest time between two upstream reads of one provider, refresh or not; also how long a non-good read stands (at most every 5 minutes)
 STALE_KEEP_SECONDS = 6 * 3600.0
 
 GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
@@ -75,41 +87,47 @@ GROK_MAX_BYTES = 64 * 1024
 GET_TOTAL_SECONDS = 5.0  # one Grok billing or TeamClaude GET, in TOTAL (httpx's timeouts are per phase: a server that drips a byte every 3 s never trips them)
 TOO_SLOW = "did not answer in time"  # the fixed text of a GET cut at GET_TOTAL_SECONDS
 QUOTA_TOTAL_SECONDS = 10.0  # ONE deadline for the whole /quota answer, shared by every reader; the app's read limit is 15 s, so 5 s are left for local work and the network
-# What pi-supergrok-usage sends; used only when this Hermes has no xai_grok_proxy_headers_for (before 1.0.3). Spec D2.
+# What pi-supergrok-usage sends; used only when this Hermes has no xai_grok_proxy_headers_for (before 1.0.3).
 GROK_FALLBACK_HEADERS = {"x-grok-client-mode": "cli", "x-grok-client-version": "1.0.4"}
 TEAMCLAUDE_TIMEOUT = 2.0
 TEAMCLAUDE_MAX_BYTES = 256 * 1024
 TEAMCLAUDE_STATUS_MAX_BYTES = 1024 * 1024  # /teamclaude/status also lists sessions and a fleet timeline: 14 KB for two accounts today
 
+PROCESS_READS_PER_ANSWER = 4  # each read of an external-process login starts a program on the server
+PROCESS_OUT_KEEP_SECONDS = 900.0  # how old the numbers beside a "Usage limit" window may be (the app calls numbers older than 15 minutes stale)
 MAX_ACCOUNTS = 16           # D1: at most 16 accounts per provider row
 WHY_RENEWS = "Not read: its sign-in renews when Hermes next uses it"  # D4: a 401 on one pool row is not a dead login
 _EMAIL_RE = re.compile(r"[^\s@]{1,64}@[^\s@]{1,190}")  # D3: a full match, and at most 254 characters
 _ROW_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 _TIER_RE = re.compile(r"(?:default_)?claude_(max|pro|team|enterprise)(?:_(\d+x))?")
-COOLDOWN_SECONDS = 3600.0   # stock's default cooldown of an exhausted row (agent/credential_pool.py :136-142, :413-425), used only to tell "cooling down" from "ready"
+COOLDOWN_SECONDS = 3600.0   # how long a set-aside row without a return time is out when Hermes's own rule cannot be asked (``_out_until``)
+CLAIM_WAIT_MS = 1000        # the same wait when a read of a login is claimed, or its result saved for the other bots; after one failure the answer goes on without our database
+READ_LASTS_SECONDS = 15.0   # a claimed read that is not back after this long never will be (a read is cut at GET_TOTAL_SECONDS): its process is gone
+SAVE_WAIT_MS = 500          # SQLite's wait for our database when a reading is saved. The answer waits too, and on a Mac SQLite's short sleeps can take over twice this
 
 LOGIN_UNKNOWN = {"state": "unknown", "since": None, "code": None, "why": None, "expires_at": None, "command": None}
 EXPIRING_WITHIN_SECONDS = 72 * 3600.0
-# The fixed ``why`` texts of spec D8. Nothing an upstream said reaches a ``login`` field, except a ``code`` that is a short snake_case word and a
+# The fixed ``why`` texts of ``login``. Nothing an upstream said reaches a ``login`` field, except a ``code`` that is a short snake_case word and a
 # TeamClaude remedy that matches ``_REMEDY_RE``.
 WHY_DEAD = "Sign-in was revoked or expired"
 WHY_REFUSED = "Refresh was refused"
 WHY_TEAMCLAUDE = "TeamClaude: account needs a new login"
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{1,39}")  # Hermes's and TeamClaude's codes look like this; a token or free text does not, and is dropped
-_REMEDY_RE = re.compile(r"teamclaude [a-z -]+")  # spec D8, used with fullmatch (a trailing newline does not slip through)
+_REMEDY_RE = re.compile(r"teamclaude [a-z -]+")  # used with fullmatch (a trailing newline does not slip through)
 _PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 TEAMCLAUDE_DEFAULT_REMEDY = "teamclaude login"
 
 # Hermes labels (agent/account_usage.py v0.23.6 :693-694 for Anthropic, :415 for Codex) -> our wire ids.
 _HERMES_IDS = {
     "anthropic": {"Current session": "five_hour", "Current week": "week", "Opus week": "opus_week", "Sonnet week": "sonnet_week",
-                  "Fable week": "fable_week"},  # 0.9.0 (D11): Alpha's process route reports "Fable week"
+                  "Fable week": "fable_week"},  # 0.9.0 (D11): an external-process route reports "Fable week"
     "openai-codex": {"Session": "session", "Weekly": "week"},
 }
 _WINDOW_LABELS = {"five_hour": "5 hours", "session": "Session", "week": "Week", "opus_week": "Opus week", "sonnet_week": "Sonnet week",
-                  "fable_week": "Fable week"}
-# TeamClaude aggregate keys, in the order the answer lists them (spec D2).
+                  "fable_week": "Fable week",
+                  "limit": "Usage limit"}  # a login Hermes set aside for a usage limit: 100 % until the time Hermes stored
+# TeamClaude aggregate keys, in the order the answer lists them.
 _TEAMCLAUDE_BUCKETS: Tuple[Tuple[str, str, str], ...] = (
     ("fiveHour", "five_hour", "account"), ("weeklyShared", "week", "account"),
     ("weeklySonnet", "sonnet_week", "model"), ("weeklyFable", "fable_week", "model"),
@@ -163,7 +181,7 @@ def _default_usage_fetcher(provider: str, on_error: Callable[[BaseException], No
 
 
 def _default_xai_headers() -> Dict[str, str]:
-    """Hermes's own Grok Build headers for the proxy host when this Hermes has them (>= 1.0.3), else the pi pair (spec D2)."""
+    """Hermes's own Grok Build headers for the proxy host when this Hermes has them (>= 1.0.3), else the pi pair."""
     try:
         from hermes_cli.auth_xai import xai_grok_proxy_headers_for
 
@@ -181,8 +199,9 @@ def _default_read_config() -> Any:
 
     read = getattr(config_module, "load_config_readonly", None) or config_module.load_config
     cfg = read()
-    if getattr(cfg, "read_error", None) is not None:
-        raise RuntimeError("config unreadable")
+    error = getattr(cfg, "read_error", None)
+    if error is not None:
+        raise RuntimeError("config unreadable") from (error if isinstance(error, BaseException) else None)
     return cfg
 
 
@@ -209,7 +228,7 @@ def _default_warn_percent(pid: str) -> Optional[float]:
 
 
 def _default_process_route(cfg: Any) -> Optional[Tuple[str, str, bool]]:
-    """``(slug, display name, is_main)`` of the first Claude route that runs through an external process (D11, Alpha's case), or None: ``model.provider``,
+    """``(slug, display name, is_main)`` of the first Claude route that runs through an external process (D11), or None: ``model.provider``,
     then the providers of ``fallback_model`` (a dict or a chain list). Decided by the registered ``auth_type == "external_process"`` and a ``claude-`` slug,
     never by a ``process://`` URL (stock keys every such rule on ``auth_type``: v1.0.3 hermes_cli/auth_plugin_providers.py :327-330)."""
     from hermes_cli.auth_plugin_providers import registry_lookup
@@ -242,6 +261,19 @@ def _default_pool_entries(pid: str) -> Any:
     from hermes_cli.auth import read_credential_pool
 
     return read_credential_pool(pid)
+
+
+def _process_rows(slug: str) -> List[Any]:
+    """This profile's OWN login rows of an external-process provider, by the same read-only reader. Stock never lends the default profile's rows of such a
+    provider to a named one (v1.0.8 hermes_cli/auth.py :942-946 with auth_plugin_providers.py :327-330, v0.23.6 auth.py :956-960). A Hermes without that rule
+    (``pool_is_per_profile``) has no such lists, and one that cannot be read says nothing: ``[]`` for both."""
+    try:
+        from hermes_cli.auth_plugin_providers import pool_is_per_profile  # noqa: F401 - its presence is the question
+
+        rows = _pool_entries(slug)
+    except Exception:  # noqa: BLE001
+        return []
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, (list, tuple)) else []
 
 
 def _default_auth_state(pid: str) -> Any:
@@ -338,7 +370,7 @@ def _default_claude_accounts() -> List[Dict[str, Any]]:
     env = _claude_env_token()
     if env:
         out.append({"key": "@env", "env": True, "label": "Environment key", "token": env, "status": None, "status_at": None, "status_reason": None, "reset_at": None,
-                    "inherited": False, "dead": False})
+                    "inherited": False, "dead": False, "rid": None})
     rows = _pool_entries("anthropic")
     own = _own_auth_store().get("credential_pool")
     own = own.get("anthropic") if isinstance(own, dict) else None
@@ -357,7 +389,10 @@ def _default_claude_accounts() -> List[Dict[str, Any]]:
         out.append({"key": rid if _ROW_ID_RE.fullmatch(rid) else hashlib.sha256(f"row{index}".encode()).hexdigest()[:8],
                     "label": _field(row, "label"), "token": str(_field(row, "access_token") or "").strip(), "status": status,
                     "status_at": _field(row, "last_status_at"), "status_reason": _field(row, "last_error_reason"),
-                    "reset_at": _field(row, "last_error_reset_at"), "inherited": inherited, "dead": status == "dead"})
+                    "reset_at": _field(row, "last_error_reset_at"), "inherited": inherited, "dead": status == "dead", **_mark_fields(row, rows)})
+    if env:  # Hermes lists the same key as a row that holds only its fingerprint
+        print_ = "sha256:" + hashlib.sha256(env.encode("utf-8")).hexdigest()[:16]
+        out[0]["rid"] = next((_field(row, "id") for row in (rows if isinstance(rows, (list, tuple)) else ()) if _field(row, "secret_fingerprint") == print_), None)
     return out
 
 
@@ -385,7 +420,7 @@ def _default_xai_accounts() -> List[Dict[str, Any]]:
     ``read_credential_pool("xai-oauth")``, which gives THIS profile's rows, else the DEFAULT profile's (v1.0.3 hermes_cli/auth.py :945-949, a read-only fallback:
     ``_load_global_auth_store`` :508; the desktop payload's :928-946 is the same, `_load_global_auth_store` :508), dead ones included. ``inherited`` is True when this home's own ``auth.json``
     holds none. A login held ONLY as this home's own provider state (``providers.xai-oauth.tokens.access_token``, no pool row) is one more account, first,
-    ``inherited`` False (round 3, 0.8.1's reading kept); never the root's state token. A row is a subscription login when it is ``auth_type: oauth``. Each dict carries that row's access token and the ``id_token`` candidates (the row's
+    ``inherited`` False (0.8.1's reading kept); never the root's state token. A row is a subscription login when it is ``auth_type: oauth``. Each dict carries that row's access token and the ``id_token`` candidates (the row's
     own, then ``providers.xai-oauth.tokens.id_token`` from the same read-only fallback) for ONE read: the caller keeps them in locals and drops them, they are
     never stored or answered. NEVER ``resolve_xai_http_credentials`` / ``load_pool`` / ``select()`` / a refresh / a save: the resolver runs
     ``load_pool("xai-oauth").select()`` (desktop payload hermes_cli/auth_xai.py :790-792), which refreshes a row and writes the auth store, the ROOT's included
@@ -424,8 +459,8 @@ def _default_xai_accounts() -> List[Dict[str, Any]]:
         out.append({"key": rid if _ROW_ID_RE.fullmatch(rid) else hashlib.sha256(f"row{index}".encode()).hexdigest()[:8],
                     "label": _field(row, "label"), "token": token, "sub": sub, "email": email,
                     "status": status, "status_at": _field(row, "last_status_at"), "status_reason": _field(row, "last_error_reason"),
-                    "reset_at": _field(row, "last_error_reset_at"), "inherited": inherited, "dead": status == "dead"})
-    # Round 3 (0.8.1 kept): a login stored ONLY as this home's own provider state, ``providers.xai-oauth.tokens.access_token`` of its OWN auth.json (never the
+                    "reset_at": _field(row, "last_error_reset_at"), "inherited": inherited, "dead": status == "dead", **_mark_fields(row, rows)})
+    # Kept from 0.8.1: a login stored ONLY as this home's own provider state, ``providers.xai-oauth.tokens.access_token`` of its OWN auth.json (never the
     # root's: stock's fallback is not this bot's login), is one more account, ``inherited: False``. A pool row wins: the state token is skipped when a listed
     # row holds the same token or the same ``sub`` (stock mirrors the singleton into the pool), so one login is never listed twice. Its token is read
     # from the file here and passed to the billing GET like any row's: no resolver, no refresh, no write.
@@ -488,6 +523,7 @@ def _default_codex_accounts() -> List[Dict[str, Any]]:
         rid = str(_field(row, "id") or "").strip()
         out.append(entry(rid if _ROW_ID_RE.fullmatch(rid) else hashlib.sha256(f"row{index}".encode()).hexdigest()[:8], _field(row, "label"),
                          _field(row, "access_token"), _field(row, "last_status"), _field(row, "last_status_at"), _field(row, "last_error_reason"), inherited))
+        out[-1]["rid"] = _field(row, "id")
     try:
         state = _auth_state("openai-codex")
         tokens = state.get("tokens") if isinstance(state, dict) else None
@@ -674,7 +710,9 @@ def _result(pid: str, state: str, *, connected: bool, source: Optional[str] = No
     # including a reader that blew up before it knew the route, is ``unknown``: no source is asked.
     return {"id": pid, "state": state, "connected": connected, "source": source, "account_key": account_key, "plan": plan,
             "windows": windows or [], "reason": reason, "failed": failed, "status": status, "detail": detail, "as_of": None,
-            "route": route, "tc_accounts": tc_accounts, "accounts": accounts or [], "process_route": process_route, "has_env": False}
+            "route": route, "tc_accounts": tc_accounts, "accounts": accounts or [], "process_route": process_route, "has_env": False,
+            "per_login": False,  # True: ``state``, ``windows`` and ``as_of`` already are one account's own, old numbers included (``_process_row``)
+            "look_again": False}  # True: the next poll reads again whatever the age of this answer (``_reusable``)
 
 
 def _not_connected(pid: str) -> Dict[str, Any]:
@@ -1048,7 +1086,8 @@ def _fetch_snapshot(slug: str, extra: Dict[str, Any], deadline: Optional[float] 
         finally:
             done.set()
 
-    threading.Thread(target=work, name="positronick-quota-usage", daemon=True).start()
+    # In a copy of the caller's context: the provider plugin asks Hermes for the bot's secrets, and with several bots Hermes gives them out only there.
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), name="positronick-quota-usage", daemon=True).start()
     if not done.wait(left):
         return None, [_Unreadable(TOO_SLOW)]
     if "error" in box:
@@ -1056,22 +1095,47 @@ def _fetch_snapshot(slug: str, extra: Dict[str, Any], deadline: Optional[float] 
     return box["snapshot"], list(errors)
 
 
-def _cooling(item: Dict[str, Any], now: float) -> bool:
-    """Is this pool row benched by Hermes right now (``exhausted`` with a reset in the future, or inside stock's default cooldown)? A read of the row's own
-    fields (agent/credential_pool.py v1.0.3 :413-425), our clock."""
+def _mark_fields(row: Any, rows: Any) -> Dict[str, Any]:
+    """What ``_out_until`` needs of a row beside its status and times, its cooldowns for single models, and its id in Hermes's list."""
+    alive = sum(1 for other in rows if str(_field(other, "last_status") or "").strip().lower() != "dead")
+    return {"rid": _field(row, "id"), "code": _field(row, "last_error_code"), "failure_reason": _field(row, "failure_reason"), "cooldown_kind": _field(row, "cooldown_kind"),
+            "transient_strikes": _field(row, "transient_strikes"), "sole": alive <= 1, "model_cooldowns": _field(row, "model_cooldowns")}
+
+
+def _out_until(item: Dict[str, Any]) -> Optional[float]:
+    """Until when Hermes leaves this row out (epoch seconds; it can lie in the past), or None when it is not set aside. The time Hermes stored, else Hermes's own wait for
+    this kind of refusal: ``_exhausted_until`` (v1.0.8 agent/credential_pool/entries.py :350-365, v0.23.6 agent/credential_pool.py :419), for example 30 s to 5 minutes for a short
+    throttle, 5 minutes for a 401 and an hour for a spent allowance. A Hermes without that function, or with another one: the hour. ``account_state`` uses this rule too."""
     if item.get("status") != "exhausted":
-        return False
-    reset = _epoch(item.get("reset_at"))
-    if reset is not None:
-        return reset > now
-    since = _epoch(item.get("status_at"))
-    return since is not None and now - since < COOLDOWN_SECONDS
+        return None
+    reset, since = _pool_epoch(item.get("reset_at")), _epoch(item.get("status_at"))
+    try:
+        from agent.credential_pool import _exhausted_until
+
+        row = SimpleNamespace(last_status="exhausted", last_error_reset_at=reset, last_status_at=since, last_error_code=item.get("code"),
+                              failure_reason=item.get("failure_reason"), cooldown_kind=item.get("cooldown_kind"), transient_strikes=item.get("transient_strikes"))
+        return _number(_exhausted_until(row, sole_credential=bool(item.get("sole"))))
+    except Exception:  # noqa: BLE001
+        return reset if reset is not None else since + COOLDOWN_SECONDS if since is not None else None
+
+
+def _cooling(item: Dict[str, Any], now: float) -> bool:
+    """Is this row set aside by Hermes right now?"""
+    until = _out_until(item)
+    return until is not None and until > now
 
 
 def _strategy_is_fill_first(cfg: Any, pid: str = "anthropic") -> bool:
     strategies = cfg.get("credential_pool_strategies") if isinstance(cfg, dict) else None
     value = strategies.get(pid) if isinstance(strategies, dict) else None
     return str(value or "fill_first").strip().lower() == "fill_first"
+
+
+def _active_key(rows: List[Dict[str, Any]], cfg: Any, pid: str, now: float) -> Optional[str]:
+    """The ``key`` of the login in use: under ``fill_first`` the first row that is neither dead nor set aside; under another strategy None (it cannot be told)."""
+    if not _strategy_is_fill_first(cfg, pid):
+        return None
+    return next((str(r.get("key")) for r in rows if not r.get("dead") and not _cooling(r, now)), None)
 
 
 def _pool_row_entry(aid: str, common: Dict[str, Any], src: Dict[str, Any], snapshot: Any, errors: List[BaseException], now: float, profile: str,
@@ -1175,9 +1239,7 @@ def _read_pool(profile: str, cfg: Any, deadline: Optional[float] = None) -> Dict
     if not rows:
         return _not_connected("anthropic")
     now = _clock()
-    first_live = None
-    if _strategy_is_fill_first(cfg):
-        first_live = next((str(r.get("key")) for r in rows if not r.get("dead") and not _cooling(r, now)), None)
+    first_live = _active_key(rows, cfg, "anthropic", now)
     by_row: Dict[int, Dict[str, Any]] = {}
     for index in _read_order(profile, "anthropic", [str(r.get("key")) for r in rows]):  # A5c: the longest-unread login first; the answer keeps the source order
         item = rows[index]
@@ -1186,7 +1248,7 @@ def _read_pool(profile: str, cfg: Any, deadline: Optional[float] = None) -> Dict
         label = label.strip() if isinstance(label, str) else None
         email = _account_email(label)
         common = {"email": email, "label": None if email else label, "active": key == first_live, "inherited": bool(item.get("inherited")), "plan": None}
-        src = {"dead": bool(item.get("dead")), "status_at": item.get("status_at"), "status_reason": item.get("status_reason")}
+        src = {"dead": bool(item.get("dead")), "status_at": item.get("status_at"), "status_reason": item.get("status_reason"), "rids": [item.get("rid")]}
         is_env = bool(item.get("env"))
         aid = _hash_id("env", "anthropic") if is_env else f"pool:{key}"  # an env key is not a pool row: its own id space, never a pool row id
         if item.get("dead"):
@@ -1206,9 +1268,10 @@ def _read_pool(profile: str, cfg: Any, deadline: Optional[float] = None) -> Dict
     return _from_accounts(entries)
 
 
-def _read_process(slug: str, display: str, deadline: Optional[float] = None) -> Dict[str, Any]:
-    """D11: a Claude subscription that Hermes reaches through an external-process route (Alpha). ``fetch_account_usage(<slug>)`` with NO key goes to the
-    provider plugin's own usage hook (v1.0.3 agent/account_usage.py :742-745, :816-822); stock's resolver is not involved and the CLI is never run here.
+def _read_process_single(slug: str, display: str, deadline: Optional[float] = None) -> Dict[str, Any]:
+    """D11: a Claude subscription that Hermes reaches through an external-process route, when the profile has no login list for it.
+    ``fetch_account_usage(<slug>)`` with NO key goes to the provider plugin's own usage hook (v1.0.3 agent/account_usage.py :742-745, :816-822); stock's resolver is not involved. This file starts no program, but the plugin's hook
+    may: the Claude Code provider plugin starts ``claude`` for this read.
     No reader (None, or no windows) is ``unknown`` but connected: the route IS the main model, so never ``not_connected``."""
     aid = _hash_id("proc", slug)
     cant = f"Claude via {display}: Hermes can't read its limits."
@@ -1233,12 +1296,480 @@ def _read_process(slug: str, display: str, deadline: Optional[float] = None) -> 
     return result
 
 
+_PROCESS_FOLDER = "claude-config-dir:"  # how the provider plugin stores a login that is a Claude Code folder; the path follows
+_PATH_IN_TEXT = re.compile(r"(?:^|[\s=:(\"'])~?/\S|^~")  # an absolute or a home path, alone or inside a label
+WHY_TOKEN = "Not read: Claude Code can't report the limits of a token login"
+WHY_BROKEN = "Not read: its entry in Hermes's list names no Claude Code folder"
+WHY_FOLDER_GONE = "Not read: its Claude Code folder is missing"
+WHY_NOT_YET = "Not read yet"
+WHY_NOT_THIS_TIME = "Not read this time: only a few logins are read at once"
+WHY_JUST_ASKED = "Not read: it was asked less than 5 minutes ago"
+WHY_BEING_READ = "Being read right now"
+WHY_USED_UP = "Used up: Hermes set it aside until its limit resets"
+WHY_SET_ASIDE = "Set aside by Hermes for now, after a refused request"
+
+_process_reads: Dict[str, Tuple[float, Optional[str]]] = {}  # ``_place`` of a login -> (when this process last STARTED a read of it, why that read gave no numbers; ``WHY_BEING_READ`` until it is back)
+_logged: set = set()  # what ``_log_once`` has said
+
+
+def _log_once(what: str, text: str, kind: str) -> None:
+    """A warning once per process. ``kind`` is the name of an exception class, never its text: that can hold a path or a value from the config."""
+    with _guard:
+        if what in _logged:
+            return
+        _logged.add(what)
+    logger.warning(text, kind)
+
+
+def _process_login(value: Any, fallback: str) -> Tuple[str, str]:
+    """``(kind, account id)`` of a row's stored reference: ``folder``, ``gone`` (a folder that does not exist), ``token`` or ``broken``. The id is a hash of the
+    folder (symlinks resolved) or of the token, so one login has one id in every bot; ``fallback`` names a row that has neither. Only a ``folder`` may be handed
+    to the provider: it answers for ANOTHER login when it does not know the reference."""
+    text = value if isinstance(value, str) else ""
+    path = text[len(_PROCESS_FOLDER):].strip() if text.startswith(_PROCESS_FOLDER) else ""
+    try:
+        path = os.path.expanduser(path)
+        if os.path.isabs(path):
+            return ("folder" if os.path.isdir(path) else "gone"), _hash_id("proc", "folder\n" + os.path.realpath(path))
+        token = text.strip()
+        if token.startswith("sk-ant-") and not token.startswith("sk-ant-api"):
+            return "token", _hash_id("proc", "token\n" + token)
+    except (OSError, ValueError):  # a path or a token no system takes (a NUL byte, half a character)
+        pass
+    return "broken", _hash_id("proc", "row\n" + fallback)
+
+
+def _process_label(label: Any, value: Any) -> Tuple[Optional[str], Optional[str]]:
+    """``(email, label)`` of a row by the rule of the other pools (``_row_label``); a label that is or holds a path, the reference or a token is left out, also when
+    it reads as an email (``/x/me@host``)."""
+    text = label.strip() if isinstance(label, str) else ""
+    secret = value.strip() if isinstance(value, str) else ""
+    secret = secret[len(_PROCESS_FOLDER):].strip() if secret.startswith(_PROCESS_FOLDER) else secret
+    if _PATH_IN_TEXT.search(text) or "sk-ant-" in text or (secret and secret in text):
+        return None, None
+    email = _account_email(text)
+    return email, _row_label(text, email)
+
+
+def _limit_reached(row: Any) -> bool:
+    """Was this set-aside row refused for a usage limit (and not for a sign-in, a short throttle or a server error)? Hermes's own ``cooldown_kind`` when it stored one
+    (v1.0.8 agent/credential_pool_errors.py :84-103), else the status, the reason and whether the provider named a reset."""
+    code = _number(_field(row, "last_error_code"))
+    if code is not None and (code == 401 or code >= 500):
+        return False
+    kind = _field(row, "cooldown_kind")
+    if isinstance(kind, str) and kind:
+        return kind in ("window", "quota")
+    return code in (402, 429) or _field(row, "failure_reason") in ("billing", "usage_window") or _pool_epoch(_field(row, "last_error_reset_at")) is not None
+
+
+def _process_items(profile: str, slug: str, now: float, rows: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
+    """The login rows in Hermes's order (``priority``), one per login: two rows of one login are one account, the usable one if they differ. ``ref`` is the stored
+    reference, for ONE read; it is never answered, logged or cached. ``row_ids``: Hermes's ids of every row of the login. ``rows``: the list, when the caller has read it."""
+    rows = _process_rows(slug) if rows is None else rows
+    found = []
+    for index, row in enumerate(rows):
+        priority = _number(_field(row, "priority"))
+        found.append((priority if priority is not None else float(index), index, row))
+    items: Dict[str, Dict[str, Any]] = {}
+    for _priority, index, row in sorted(found, key=lambda item: item[:2]):
+        ref = _field(row, "access_token")
+        kind, aid = _process_login(ref, f"{profile}\n{_field(row, 'id') or index}")
+        email, label = _process_label(_field(row, "label"), ref)
+        status = str(_field(row, "last_status") or "").strip().lower()
+        item = {"key": aid, "kind": kind, "ref": ref, "email": email, "label": label, "status": status, "dead": status == "dead",
+                "status_at": _field(row, "last_status_at"), "status_reason": _field(row, "last_error_reason"), "reset_at": _pool_epoch(_field(row, "last_error_reset_at")),
+                "row_ids": [_field(row, "id")], **_mark_fields(row, rows)}
+        item["aside"] = not item["dead"] and _cooling(item, now)
+        item["limit"] = item["aside"] and _limit_reached(row)
+        known = items.get(aid)
+        if known is not None:
+            item["row_ids"] = known["row_ids"] = known["row_ids"] + item["row_ids"]
+        if known is None or ((known["dead"] or known["aside"]) and not (item["dead"] or item["aside"])):
+            items[aid] = item  # a dict keeps the place of the first row
+    return list(items.values())[:MAX_ACCOUNTS]
+
+
+# -- one read per login, whichever bot asks --------------------------------------------------------------------------------------------
+# Hermes can run each bot's plugin in a process of its own, so the 300 s floor of a login is kept in our database, which all bots share. Two bots share a login only
+# when both list it by the same path and nothing we can see could send their reads another way: behind another address or with other headers the numbers may be another
+# account's. So everything that could matter is compared, known or not, and only what is named here as harmless is left out.
+_ROUTE_NAME = re.compile(r"(?:CLAUDE|ANTHROPIC_|NODE_|SSL_|DISABLE_|AWS_|GOOGLE_|VERTEX_|CLOUD_ML_).*|.*_PROXY|.*(?:CA_BUNDLE|CA_CERT).*|USE_(?:.*_)?OAUTH|HOME|USER|USERNAME|PATH", re.IGNORECASE | re.DOTALL)
+_HARMLESS_SETTINGS = frozenset({"max_concurrent", "claude_code_telemetry", "extra_usage", "extra_usage_allowed_until", "extra_usage_reserve_percent"})  # when and how often it runs
+_MODEL_KEYS = frozenset({"provider", "default", "model", "default_model", "context_length", "max_tokens"})  # they name a model or its limits; a read uses no model
+# The login a bot has beside its list. For a folder of the list, Hermes's Claude Code provider plugin (0.5.10, directsdk_setup.py) removes the token and both folder
+# variables and sets the folder of the list (``apply_config_dir``, then ``apply_pool_login``, which also overrides the setting), and it removes the API keys
+# (``drop_api_credentials``). Only for that plugin: what another one does with them we don't know.
+_LIST_WINS_PLUGIN = "claude-subscription-directsdk-experimental"
+_LIST_WINS_NAMES = frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR",
+                              "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY"})
+_LIST_WINS_SETTING = "claude_config_dir"
+_MEMORY_KEY = os.urandom(16)
+_stretched: Dict[Tuple[bytes, str], bytes] = {}  # (salt, ``_route_tag``) -> the key of ``_SharedReads``: made once, because it is slow on purpose
+
+
+def _route_variables(slug: str) -> Dict[str, List[Optional[str]]]:
+    """Each variable that could change a read (``_ROUTE_NAME``) -> what the bot's own secrets say and, when that differs, what the process says: a provider plugin
+    may use either. A name that is set but empty counts too. Raises when the bot's secrets can't be listed."""
+    process: Dict[str, str] = dict(os.environ)
+    own: Dict[str, Any] = {}
+    get_secret: Callable[[str], Optional[str]] = process.get
+    try:
+        from agent import secret_scope
+    except ImportError:  # a Hermes without it has one bot per process
+        pass
+    else:
+        scope = secret_scope.current_secret_scope()
+        if scope is None and secret_scope.serves_routed_profile():
+            raise RuntimeError("another bot, and none of its secrets")
+        own, get_secret = dict(scope or {}), secret_scope.get_secret
+    skip = _LIST_WINS_NAMES if slug == _LIST_WINS_PLUGIN else frozenset()
+    found = {}
+    for name in {**process, **own}:
+        if _ROUTE_NAME.fullmatch(name) and name not in skip:
+            mine, theirs = own[name] if name in own else get_secret(name), process.get(name)
+            found[name] = [mine] if mine == theirs else [mine, theirs]
+    return found
+
+
+def _route_settings(slug: str, cfg: Any) -> List[List[Any]]:
+    """Every key the config holds about this provider, as ``[box, key, value]``, but for the harmless ones."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    def named(box: Any) -> List[Any]:
+        return [value for key, value in box.items() if str(key).strip().lower() == slug] if isinstance(box, dict) else []
+
+    plugins = cfg.get("plugins")
+    boxes = [("model", cfg.get("model"))]
+    for key in ("fallback_model", "fallback_providers"):
+        chain = cfg.get(key)
+        boxes += [("fallback", entry) for entry in (chain if isinstance(chain, list) else [chain])]
+    boxes = [(what, box) for what, box in boxes if isinstance(box, dict) and str(box.get("provider") or "").strip().lower() == slug]
+    boxes += [("provider", box) for box in named(cfg.get("providers"))]
+    found = [[what, key, value] for what, box in boxes if isinstance(box, dict) for key, value in box.items()
+             if key not in _MODEL_KEYS and not (key == "base_url" and value in (None, "", f"process://{slug}"))]  # how Hermes writes "no address"
+    skip = _HARMLESS_SETTINGS | ({_LIST_WINS_SETTING} if slug == _LIST_WINS_PLUGIN else set())
+    for entry in named(plugins.get("entries") if isinstance(plugins, dict) else None):
+        settings = entry.get("settings") if isinstance(entry, dict) else None
+        found += [["setting", key, value] for key, value in settings.items() if key not in skip] if isinstance(settings, dict) else []
+    return found
+
+
+def _route_material(slug: str, cfg: Any) -> Optional[str]:
+    """Everything this bot sets that could decide where a read of its logins goes, with which headers and by which program, as one text. It holds secrets: never
+    stored, logged or cached. None when it can't be told (Hermes refuses a secret outside the bot's context): then this bot shares nothing."""
+    try:
+        return json.dumps([slug, _route_variables(slug), sorted(json.dumps(item, sort_keys=True, default=repr) for item in _route_settings(slug, cfg))], sort_keys=True)
+    except Exception:  # noqa: BLE001 - never logged: the text of the error can hold a value
+        return None
+
+
+def _route_tag(profile: str, material: Optional[str]) -> str:
+    """One tag per way to reach a login, for this process's memory only (a keyed hash; the key is never stored)."""
+    text = "bot\n" + profile if material is None else "way\n" + material
+    return hmac.new(_MEMORY_KEY, text.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]
+
+
+def _listed_login(aid: str, ref: str) -> bytes:
+    """What names a ``folder`` of a bot's list for ``_place`` and for the shared table: its account id and its path as Claude Code gets it. On macOS Claude Code
+    names its Keychain item after the text of that path, so a folder and a symlink to it can be two accounts, though they are one ``id``. The text is therefore changed
+    only as Hermes's Claude Code provider plugin does it (0.5.10 directsdk_setup.py ``_expand_config_dir``): stripped, and a leading ``~`` expanded. It is private:
+    never stored, logged or cached but through a keyed hash."""
+    text = ref[len(_PROCESS_FOLDER):].strip()
+    if os.name != "nt" and (text == "~" or text.startswith("~/")):
+        text = str(Path(os.environ.get("HOME") or Path.home())) + text[1:]
+    else:
+        text = os.path.expanduser(text)
+    return f"{aid}\n{text}".encode("utf-8", "surrogatepass")  # a path can hold half a character
+
+
+def _place(tag: str, login: bytes) -> str:
+    """The key of a login's memory in this process: one per ``_route_tag`` and ``_listed_login`` (a keyed hash; the key is never stored)."""
+    return hmac.new(_MEMORY_KEY, tag.encode("ascii") + b"\n" + login, hashlib.sha256).hexdigest()[:32]
+
+
+@contextmanager
+def _claims_db(deadline: Optional[float] = None) -> Iterator[Any]:
+    """One short write transaction on our database. Nothing slow may run inside. Waits for another writer at most ``CLAIM_WAIT_MS``, and hardly at all after ``deadline``."""
+    left = CLAIM_WAIT_MS if deadline is None else (deadline - time.monotonic()) * 1000
+    conn = ticket_meta.connect(wait_ms=int(max(50, min(CLAIM_WAIT_MS, left))))
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+    finally:
+        conn.close()
+
+
+class _SharedReads:
+    """The reads all bots know of (table ``login_reads``), for one answer. After the first trouble with the database it is ``off``: the rest of the answer goes by this
+    process's own memory (``_process_reads``), so a locked database costs one wait."""
+
+    def __init__(self, material: Optional[str], tag: str, deadline: Optional[float] = None) -> None:
+        self.material, self.tag, self.deadline, self.off, self.key = material, tag, deadline, material is None, b""
+
+    def _try(self, work: Callable[[], Any]) -> Any:
+        if self.off:
+            return None
+        try:
+            return work()
+        except Exception as exc:  # noqa: BLE001 - only the kind of error: its text can hold a path
+            self.off = True
+            _log_once("shared", "quota: reads can't be shared with the other bots (%s)", type(exc).__name__)
+            return None
+
+    def _name(self, login: bytes) -> str:
+        """The name in the table of a ``_listed_login``. The way to reach it can hold a secret, so that goes through a slow salted hash first, as a password would."""
+        if not self.key:
+            rows = ticket_meta.read_rows("login_reads_salt")
+            if not rows:
+                with _claims_db(self.deadline) as conn:
+                    conn.execute("INSERT OR IGNORE INTO login_reads_salt (id, salt) VALUES (1, ?)", (os.urandom(16),))
+                    rows = conn.execute("SELECT salt FROM login_reads_salt").fetchall()
+            salt = bytes(rows[0]["salt"])
+            if (salt, self.tag) not in _stretched:
+                _stretched[(salt, self.tag)] = hashlib.pbkdf2_hmac("sha256", str(self.material).encode("utf-8", "replace"), salt, 200_000)
+            self.key = _stretched[(salt, self.tag)]
+        return hmac.new(self.key, login, hashlib.sha256).hexdigest()[:32]
+
+    def look(self, login: bytes) -> Optional[Dict[str, Any]]:
+        """The login's row, without a claim. A start in the future (the clock moved back) becomes now, so the wait is never longer than the floor."""
+        def work() -> Optional[Dict[str, Any]]:
+            name = self._name(login)
+            row = next(iter(ticket_meta.read_rows("login_reads", "login = ?", (name,))), None)
+            now = int(_clock() * 1000)
+            if row is not None and now < row["started_at"]:
+                with _claims_db(self.deadline) as conn:
+                    conn.execute("UPDATE login_reads SET started_at = ? WHERE login = ? AND started_at > ?", (now, name, now))
+                row["started_at"] = now
+            return row
+        return self._try(work)
+
+    def claim(self, login: bytes) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """``(claim, row)``: a claim when this bot may start the read now, else None; the row as it was before. Both None: ask the memory (``off``)."""
+        def work() -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+            floor, row = int(MIN_INTERVAL_SECONDS * 1000), self.look(login)
+            if self.off or (row is not None and int(_clock() * 1000) - row["started_at"] < floor):
+                return None, row  # the usual case takes no lock
+            name = self._name(login)
+            with _claims_db(self.deadline) as conn:
+                now = int(_clock() * 1000)  # read while we hold the database, so that a wait for it doesn't count
+                found = conn.execute("SELECT * FROM login_reads WHERE login = ?", (name,)).fetchone()
+                row = dict(found) if found is not None else None
+                if row is not None and now - row["started_at"] < floor:  # another bot was faster
+                    return None, row
+                claim = secrets.token_hex(8)
+                conn.execute("INSERT INTO login_reads (login, claim, started_at, running) VALUES (?, ?, ?, 1) ON CONFLICT(login) DO UPDATE SET "
+                             "claim = excluded.claim, started_at = excluded.started_at, running = 1, why = NULL", (name, claim, now))
+                conn.execute("DELETE FROM login_reads WHERE started_at < ?", (now - int(STALE_KEEP_SECONDS * 1000),))
+            return claim, row
+        return self._try(work) or (None, None)
+
+    def save(self, login: bytes, claim: Optional[str], why: Optional[str], cached: Optional[Dict[str, Any]] = None) -> None:
+        """The result of the read this bot claimed: new numbers, or ``why`` there are none (the older ones stay). Nothing when another read was claimed since."""
+        def work() -> None:
+            name = self._name(login)
+            with _claims_db(self.deadline) as conn:
+                if cached is None:
+                    conn.execute("UPDATE login_reads SET running = 0, why = ? WHERE login = ? AND claim = ?", (why, name, claim))
+                else:
+                    conn.execute("UPDATE login_reads SET running = 0, why = NULL, windows = ?, plan = ?, as_of = ? WHERE login = ? AND claim = ?",
+                                 (json.dumps(cached["windows"]), cached["plan"], int(cached["at"] * 1000), name, claim))
+        if claim is not None:
+            self._try(work)
+
+
+def _take_over(place: str, row: Optional[Dict[str, Any]]) -> None:
+    """Put the numbers another bot's read saved into this process's cache, with their own time, unless we have newer ones."""
+    try:
+        windows, at = json.loads(row["windows"]), row["as_of"] / 1000.0
+        if not windows or not all({"id", "label", "used_percent", "resets_at", "scope"} <= set(w) for w in windows):
+            return
+        found = {"windows": windows, "plan": row["plan"], "as_of": _iso(at), "at": at}
+    except Exception:  # noqa: BLE001 - no row or no numbers yet: there is nothing to take over
+        return
+    now = _clock()
+    with _guard:
+        known = _row_cache.get(("", place))
+        if at <= now and (known is None or known["at"] < at or known["at"] > now):
+            _row_cache[("", place)] = found
+
+
+def _claim_in_memory(place: str, start: bool) -> bool:
+    """The floor of one login in this process: True when it started no read of it in the last ``MIN_INTERVAL_SECONDS`` (good, failed or cut); ``start`` then stamps it
+    now. A clock that moved back starts the wait again instead of allowing a read."""
+    now = _clock()
+    with _guard:
+        for gone in [k for k, (at, _why) in _process_reads.items() if now - at >= STALE_KEEP_SECONDS]:
+            del _process_reads[gone]
+        last = _process_reads.get(place)
+        if last is not None and now < last[0]:
+            _process_reads[place] = (now, last[1])
+            return False
+        if last is not None and now - last[0] < MIN_INTERVAL_SECONDS:
+            return False
+        if start:
+            _process_reads[place] = (now, WHY_BEING_READ)
+        return True
+
+
+def _claim_process_read(item: Dict[str, Any], shared: _SharedReads) -> Tuple[bool, Optional[str], Optional[str]]:
+    """``(may start, claim, why there are no fresh numbers)``. Two floors hold: the one of all bots, and this process's own, which also knows a read that was started
+    while the database could not be used."""
+    login, place = item["login"], item["place"]
+    free = _claim_in_memory(place, start=False)
+    claim, row = shared.claim(login) if free else (None, shared.look(login))
+    _take_over(place, row)
+    if claim is not None or (free and shared.off):
+        if _claim_in_memory(place, start=True):
+            return True, claim, None
+        free = False  # another thread of this process was faster
+    with _guard:
+        own = _process_reads.get(place)
+    if row is not None and (own is None or row["started_at"] / 1000.0 > own[0]):  # the newest read is another bot's
+        if row["running"]:
+            return False, None, WHY_BEING_READ if _clock() - row["started_at"] / 1000.0 < READ_LASTS_SECONDS else WHY_JUST_ASKED
+        return False, None, row["why"]
+    return False, None, own[1] if own is not None else WHY_JUST_ASKED
+
+
+def _read_process_login(profile: str, slug: str, item: Dict[str, Any], cant: str, deadline: float, shared: _SharedReads) -> Optional[Dict[str, Any]]:
+    """One read of one login: its own stored reference goes to the provider's usage hook, which then reads exactly that login. The numbers go into the cache and to the
+    other bots (only from here, so a read that comes back after the deadline changes nothing). ``{"status", "detail", "why"}`` of a failure, None when the numbers are
+    fresh. Marks the item: ``started`` (a read was started) or ``waits`` (an earlier read stands in the way)."""
+    aid, place = item["key"], item["place"]
+    begun = _begin_attempt(deadline)
+    if begun is None:
+        return {"status": None, "detail": TOO_SLOW, "why": f"Claude usage not readable: {TOO_SLOW}"}
+    may_start, claim, why = _claim_process_read(item, shared)
+    if not may_start:
+        item["waits"] = True
+        now = _clock()
+        with _guard:
+            cached = _row_cache.get(("", place))
+        if why is None and cached is not None and 0 <= now - cached["at"] < FRESH_SECONDS:
+            return None
+        return {"status": None, "detail": "asked a moment ago", "why": why or WHY_JUST_ASKED}
+    item["started"] = True
+    try:
+        snapshot, errors = _fetch_snapshot(slug, {"api_key": item["ref"]}, deadline=deadline)
+    except Exception as exc:  # noqa: BLE001 - an ImportError (this Hermes takes no key) included: never asked without the key, that would be another login
+        snapshot, errors = None, [exc]
+    _end_attempt(profile, slug, aid, begun, _is_too_slow(errors))
+    windows = [] if errors or snapshot is None or getattr(snapshot, "unavailable_reason", None) else _snapshot_windows("anthropic", snapshot)
+    if windows:
+        plan = getattr(snapshot, "plan", None)
+        now = _clock()
+        numbers = {"windows": windows, "plan": plan[:40] if isinstance(plan, str) and plan.strip() else None, "as_of": _iso(now), "at": now}
+        with _guard:
+            _row_cache[("", place)] = numbers
+            _process_reads[place] = (_process_reads.get(place, begun)[0], None)
+        shared.save(item["login"], claim, None, numbers)
+        return None
+    status, detail = describe(errors[0]) if errors else (None, "usage not available")
+    why = f"Claude usage not readable: {detail}" if errors and not isinstance(errors[0], ImportError) else cant
+    with _guard:
+        _process_reads[place] = (_process_reads.get(place, begun)[0], why)
+    shared.save(item["login"], claim, why)
+    return {"status": status, "detail": detail, "why": why}
+
+
+def _process_entry(item: Dict[str, Any], active: bool, tried: bool, failure: Optional[Dict[str, Any]], now: float) -> Dict[str, Any]:
+    """One account from its row and its newest numbers. A set-aside login carries ``set_aside`` and ``back_at``; one that is out for a usage limit is ``ok`` (Hermes's
+    mark is current) with the "Usage limit" window first, so the time Hermes stored is the one shown whatever its other windows say."""
+    src = {"listed": True, "dead": item["dead"], "status_at": item["status_at"], "status_reason": item["status_reason"]}
+    common = {"email": item["email"], "label": item["label"], "active": active}
+    if item["dead"]:
+        return _account(item["key"], state="unknown", reason=WHY_DEAD, src=src, **common)
+    with _guard:
+        cached = _row_cache.get(("", item["place"])) if item["kind"] == "folder" else None
+    age = now - cached["at"] if cached is not None else 0.0
+    if not 0 <= age < STALE_KEEP_SECONDS:
+        cached = None
+    if failure is not None:
+        src.update(failed_status=failure["status"], failed_detail=failure["detail"])
+    if cached is not None:
+        src["login_ok"] = failure is None or failure["status"] not in (401, 403)
+        fresh = failure is None and (tried or age < FRESH_SECONDS)
+        entry = _account(item["key"], state="ok" if fresh else "stale", windows=[dict(w) for w in cached["windows"]], plan=cached["plan"], as_of=cached["as_of"],
+                         reason=None if fresh else failure["why"] if failure else WHY_NOT_THIS_TIME, src=src, **common)
+    else:
+        why = {"token": WHY_TOKEN, "broken": WHY_BROKEN, "gone": WHY_FOLDER_GONE}.get(item["kind"]) or (failure["why"] if failure else WHY_NOT_YET)
+        entry = _account(item["key"], state="unknown", reason=why, src=src, **common)
+    if item["aside"]:
+        back = _any_time(item["reset_at"])
+        entry.update(set_aside=True, back_at=back)
+        if item["limit"]:
+            if cached is None or age >= PROCESS_OUT_KEEP_SECONDS:
+                entry.update(windows=[], as_of=_iso(now))
+            entry.update(state="ok", reason=WHY_USED_UP, windows=[_window("limit", 100.0, back, "account")] + entry["windows"])
+        else:
+            entry["reason"] = WHY_SET_ASIDE
+    return entry
+
+
+def _process_row(items: List[Dict[str, Any]], entries: List[Dict[str, Any]], active: Optional[str], slug: str) -> Dict[str, Any]:
+    """The provider row from its accounts: the active one's windows and state, good or not. With none active: when every login that is not dead is out for a usage limit,
+    the one that is back first; else the first readable one of those Hermes can use now (another strategy), else of the rest."""
+    pairs = list(zip(items, entries))
+    live = [(item, entry) for item, entry in pairs if not item["dead"]]
+    if active is not None:
+        shown = next(entry for item, entry in pairs if item["key"] == active)
+    elif live and all(item["limit"] for item, _entry in live):
+        shown = min(live, key=lambda pair: (pair[0]["reset_at"] is None, pair[0]["reset_at"] or 0.0))[1]
+    else:
+        usable = [e for i, e in live if not i["aside"]] or [e for i, e in live if not i["limit"]] or entries
+        shown = min(usable, key=lambda entry: ("ok", "stale", "unknown").index(entry["state"]))  # the first of the best
+    src = shown["_src"]
+    failed = shown["state"] != "ok" and "failed_detail" in src
+    result = _result("anthropic", shown["state"], connected=True, source="process", windows=[dict(w) for w in shown["windows"]], plan=shown["plan"], reason=shown["reason"],
+                     failed=failed, status=src.get("failed_status") if failed else None, detail=src.get("failed_detail") if failed else None, process_route=slug)
+    result.update(accounts=entries, route="process", per_login=True, as_of=shown["as_of"])
+    return result
+
+
+def _read_process(profile: str, cfg: Any, slug: str, display: str, deadline: Optional[float] = None) -> Dict[str, Any]:
+    """D11: a Claude subscription behind an external-process route. No login list: ``_read_process_single``. With one: an account per login, in Hermes's order; the
+    active one by the rule of the other pools (``_active_key``). Each read starts a program on the server, so: the active login first, then the longest unread; at most
+    ``PROCESS_READS_PER_ANSWER`` per answer and one per login in 300 s, whichever bot asks (``_SharedReads``); one after another inside the ONE deadline. While a login
+    waits for an earlier read, the next poll looks again, which asks nobody. NEVER ``load_pool`` / ``select()`` / ``external_process_pool_key`` / a refresh / a write
+    to Hermes's files."""
+    now = _clock()
+    items = _process_items(profile, slug, now)
+    if not items:
+        return _read_process_single(slug, display, deadline=deadline)
+    if deadline is None:
+        deadline = time.monotonic() + QUOTA_TOTAL_SECONDS
+    active = _active_key(items, cfg, slug, now)
+    readable = [item for item in items if item["kind"] == "folder" and not item["dead"]]
+    order = [readable[i] for i in _read_order(profile, slug, [item["key"] for item in readable])]
+    order.sort(key=lambda item: item["key"] != active)  # stable
+    cant = f"Claude via {display}: Hermes can't read its limits."
+    material = _route_material(slug, cfg)
+    tag = _route_tag(profile, material)
+    shared = _SharedReads(material, tag, deadline)
+    for item in readable:
+        item["login"] = _listed_login(item["key"], item["ref"])
+        item["place"] = _place(tag, item["login"])
+    tried: Dict[str, Optional[Dict[str, Any]]] = {}
+    for item in order:
+        if sum(1 for other in order if other.get("started")) < PROCESS_READS_PER_ANSWER:
+            tried[item["key"]] = _read_process_login(profile, slug, item, cant, deadline, shared)
+        else:
+            _take_over(item["place"], shared.look(item["login"]))
+    now = _clock()
+    entries = [_process_entry(item, item["key"] == active, item["key"] in tried, tried.get(item["key"]), now) for item in items]
+    result = _process_row(items, entries, active, slug)
+    result["look_again"] = any(item.get("waits") for item in items)
+    return result
+
+
 def read_anthropic(profile: str = "default", deadline: Optional[float] = None) -> Dict[str, Any]:
     """Route first, then source (Q1b). On a TeamClaude loopback route (``model.provider: anthropic`` and the literal ``127.0.0.1``) the ONLY source is
     TeamClaude's ``/teamclaude/quota`` (and ``/teamclaude/status``): Hermes's fetcher is never called there, not even after a TeamClaude failure. Why: stock's
     resolver counts the proxy's ``cc-`` key as OAuth and would send it to api.anthropic.com every 5 minutes, and with no env key it reads (and can refresh)
     Claude Code's own login, which is not the account TeamClaude serves. A failed TeamClaude read is a failed read: the stale rule keeps the last good numbers.
-    A config that cannot be read is a failed read too (we cannot prove the route is not TeamClaude), with no call to either source.
+    A config that cannot be read is a failed read too (we cannot prove the route is not TeamClaude), with no call to either source; the next poll tries again.
     On every other route (0.9.0, A1): a Claude route through an external process that is the MAIN model is read through its own hook (``_read_process``, D11);
     else each login Hermes itself holds is read with its own key, EXPLICITLY (``_read_pool``: an owned env or ``.env`` key and the ``anthropic`` pool rows,
     inherited ones listed and marked, D12); with none, a process route in the fallback chain; else ``not_connected``. Stock is never asked to resolve a
@@ -1246,9 +1777,10 @@ def read_anthropic(profile: str = "default", deadline: Optional[float] = None) -
     try:
         cfg = _read_config()
         found = _origin_of(cfg)
-    except Exception:  # noqa: BLE001 - the exception's text is never used
+    except Exception as exc:  # noqa: BLE001 - the exception's text is never used
+        _log_once("config", "quota: the config could not be read (%s)", type(exc.__cause__ or exc).__name__)
         result = _failed("anthropic", _Unreadable("config unreadable"), connected=False)
-        result["route"] = "unreadable"
+        result["route"], result["look_again"] = "unreadable", True
         return result
     if found is not None:
         return _read_teamclaude(*found, deadline=deadline)
@@ -1257,10 +1789,10 @@ def read_anthropic(profile: str = "default", deadline: Optional[float] = None) -
     except Exception:  # noqa: BLE001 - cannot tell: the pool route below, as in 0.8.2
         process = None
     if process is not None and process[2]:
-        return _read_process(process[0], process[1], deadline=deadline)
+        return _read_process(profile, cfg, process[0], process[1], deadline=deadline)
     result = _read_pool(profile, cfg, deadline=deadline)
     if result["state"] == "not_connected" and not result["accounts"] and process is not None:
-        return _read_process(process[0], process[1], deadline=deadline)
+        return _read_process(profile, cfg, process[0], process[1], deadline=deadline)
     result["route"] = "hermes"
     return result
 
@@ -1294,7 +1826,7 @@ def _codex_entries(result: Dict[str, Any], now: float, head: Optional[Dict[str, 
     ident = principal if principal is not None else own.get("principal")
     first = _account(_hash_id("codex", ident if ident else "unread"), email=own.get("email"), label=_row_label(own.get("label"), own.get("email")), active=True,
                      plan=result.get("plan"), state="ok", windows=[dict(w) for w in result["windows"]], as_of=_iso(now), inherited=bool(own.get("inherited")),
-                     src={"dead": False})
+                     src={"dead": False, "rids": [r.get("rid") for r in rows if r is match or (ident and r.get("principal") == ident)]})
     if head is not None:
         first.update(head)
     out = [first]
@@ -1390,7 +1922,7 @@ def _grok_account(profile: str, item: Dict[str, Any], first_live: Optional[str],
     sub = item.get("sub")
     aid = _hash_id("xai", sub if isinstance(sub, str) and sub else "row\n" + key)  # D1: the sub, hashed; a row with no readable sub: its row id, hashed
     common = {"email": email, "label": _row_label(item.get("label"), email), "active": key == first_live, "inherited": bool(item.get("inherited")), "plan": None}
-    src = {"dead": bool(item.get("dead")), "status_at": item.get("status_at"), "status_reason": item.get("status_reason")}
+    src = {"dead": bool(item.get("dead")), "status_at": item.get("status_at"), "status_reason": item.get("status_reason"), "rids": [item.get("rid")]}
     if item.get("dead"):
         return _account(aid, state="unknown", reason=WHY_DEAD, src=src, **common)
     token = str(item.get("token") or "")
@@ -1470,7 +2002,7 @@ def _safe_read(pid: str, profile: str = "default", deadline: Optional[float] = N
         return _failed(pid, exc, connected=False)
 
 
-# -- login health (Q2, spec D8) ----------------------------------------------------------------------------------------------------
+# -- login health (Q2) ----------------------------------------------------------------------------------------------------
 def _login(state: str = "unknown", *, since: Optional[str] = None, code: Optional[str] = None, why: Optional[str] = None,
            expires_at: Optional[str] = None, command: Optional[str] = None) -> Dict[str, Any]:
     return {"state": state, "since": since, "code": code, "why": why, "expires_at": expires_at, "command": command}
@@ -1551,7 +2083,7 @@ def _hermes_login(profile: str, pid: str, connected: bool, failure: Optional[Dic
 
 
 def read_login(profile: str, pid: str, result: Dict[str, Any], failure: Optional[Dict[str, Any]], denied_since: Optional[str], now: float) -> Dict[str, Any]:
-    """The ``login`` object of one row (spec D8). Route first: on a TeamClaude route Claude's login is TeamClaude's ``/status`` ONLY (read with the numbers);
+    """The ``login`` object of one row. Route first: on a TeamClaude route Claude's login is TeamClaude's ``/status`` ONLY (read with the numbers);
     an unreadable config gives ``unknown`` with no source asked; every other row reads Hermes's stored state. Never raises, never a write."""
     try:
         if pid == "anthropic":
@@ -1598,7 +2130,16 @@ def reset() -> None:
         _key_locks.clear()
         _tc_attempts.clear()
         _row_cache.clear()
+        _process_reads.clear()
         _attempted.clear()
+        _logged.clear()
+        _saved.clear()
+    try:
+        if ticket_meta.read_rows("login_reads"):
+            with _claims_db() as conn:
+                conn.execute("DELETE FROM login_reads")
+    except Exception:  # noqa: BLE001 - a database that can't be used holds nothing to forget
+        pass
     litellm = sys.modules.get(_sibling_module_name("litellm.py"))
     if litellm is not None:
         litellm.reset()
@@ -1638,8 +2179,9 @@ def _reusable(entry: _Entry, now: float, refresh: bool, presence: Optional[Dict[
     """May the last attempt be served instead of asking upstream? A clock that moved back makes the age negative: read again.
     A ``not_connected`` row may skip the floor in one case only: stock's resolvers behind a ``None`` can refresh (Claude Code's token POST, ``select()`` for
     Codex and for xAI), so the floor stands unless a local presence check (``presence``, file reads only) finds a credential that was not there at the last
-    read (0.8.1, M1: SuperGrok is no exception any more)."""
-    if entry.result is None:
+    read (0.8.1, M1: SuperGrok is no exception any more).
+    ``look_again``: the config could not be read, so nobody was asked, or a login waits for an earlier read and has a floor of its own (``_claim_process_read``)."""
+    if entry.result is None or entry.result["look_again"]:
         return False
     if entry.result["state"] == "not_connected":
         if presence is not None and _appeared(entry.presence, presence):
@@ -1652,14 +2194,17 @@ def _reusable(entry: _Entry, now: float, refresh: bool, presence: Optional[Dict[
 
 
 def _settle(entry: _Entry, result: Dict[str, Any], now: float) -> None:
-    result["as_of"] = _iso(now)
+    if not result["per_login"]:
+        result["as_of"] = _iso(now)
     entry.result = result
     entry.last_attempt = now
     if result["failed"] and result["status"] in (401, 403) and result["route"] != "teamclaude":
         entry.denied_since = entry.denied_since or _iso(now)
     else:
         entry.denied_since = None
-    if result["state"] == "ok":
+    if result["per_login"]:  # nothing to fall back on: the last good row may be another login's
+        entry.good, entry.failure = None, {"status": result["status"], "detail": result["detail"], "at": _iso(now)} if result["failed"] else None
+    elif result["state"] == "ok":
         entry.good, entry.good_at, entry.failure = result, now, None
     elif result["failed"]:
         entry.failure = {"status": result["status"], "detail": result["detail"], "at": _iso(now)}
@@ -1697,13 +2242,13 @@ def _row(entry: _Entry, now: float) -> Dict[str, Any]:
     result = entry.result
     assert result is not None
     shown, state = result, result["state"]
-    if result["failed"]:
+    if result["failed"] and not result["per_login"]:
         if entry.good is not None and now - entry.good_at < STALE_KEEP_SECONDS:
             shown, state = entry.good, "stale"
         else:
             entry.good = None
     accounts = shown.get("accounts") or ()
-    if state == "stale":
+    if state == "stale" and not result["per_login"]:
         if result.get("route") == "hermes" and result.get("accounts"):
             accounts = result["accounts"]  # every pool row already carries its own state (ok, stale with its own numbers, dead, unknown): never the old row's
         elif result.get("route") == "teamclaude" and result.get("tc_accounts") is not None:
@@ -1724,6 +2269,10 @@ def _account_login(profile: str, account: Dict[str, Any], now: float) -> Dict[st
     aid = str(account.get("id") or "")
     if aid.startswith("tc:"):
         return _tc_account_login(src, now)
+    if src.get("listed"):  # a login of an external-process list. No command: `hermes auth add` refuses a login that is already listed, and the right one names its folder
+        if src.get("dead"):
+            return _login("relogin", since=_any_time(src.get("status_at")), code=_vetted_code(src.get("status_reason")), why=WHY_DEAD)
+        return _login("ok") if src.get("login_ok") else _login()
     if aid.startswith("pool:") and src.get("dead"):
         return _login("relogin", since=_any_time(src.get("status_at")), code=_vetted_code(src.get("status_reason")), why=WHY_DEAD,
                       command=_auth_add_command(profile, "anthropic"))
@@ -1759,12 +2308,13 @@ def _finish_accounts(profile: str, row: Dict[str, Any], now: float, failed: bool
             account["login"] = _account_login(profile, account, now)
         hermes = any(str(a["id"]).startswith(("pool:", "env:", "xai:", "codex:")) for a in accounts) and row["id"] in ("anthropic", "xai-oauth", "openai-codex")
         tc = row["id"] == "anthropic" and any(str(a["id"]).startswith("tc:") for a in accounts)
-        if hermes or tc:
+        listed = any((a.get("_src") or {}).get("listed") for a in accounts)
+        if hermes or tc or listed:
             dead = [a for a in accounts if a["login"]["state"] == "relogin"]
             if dead and len(dead) == len(accounts):  # D2: relogin only when EVERY account is dead
                 row["login"] = dict(dead[0]["login"])
             elif dead:  # one remedy per route: Hermes's `auth add`, or the dead account's own `teamclaude login`
-                command = _auth_add_command(profile, row["id"]) if hermes else (dead[0]["login"].get("command") or TEAMCLAUDE_DEFAULT_REMEDY)
+                command = None if listed else _auth_add_command(profile, row["id"]) if hermes else (dead[0]["login"].get("command") or TEAMCLAUDE_DEFAULT_REMEDY)
                 row["login"] = _login("expiring", why=f"{len(dead)} of {len(accounts)} {_NOUNS[row['id']]} accounts {'needs' if len(dead) == 1 else 'need'} a new login",
                                       command=command)
             elif hermes and row["login"]["state"] == "relogin" and any(a.get("state") == "ok" and a["login"]["state"] == "ok" for a in accounts):
@@ -1790,6 +2340,53 @@ def _warn_threshold(pid: str) -> Optional[float]:
     return _percent(number) if number is not None else None
 
 
+def _load_ticket_meta() -> Any:
+    """ticket_meta.py by path (the owner of our database), reusing sys.modules under this module's prefix."""
+    import importlib.util
+
+    name = _sibling_module_name("ticket_meta.py")
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ticket_meta.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+ticket_meta = _load_ticket_meta()  # bound once: a bot on another version of the plugin can put its own copy under this name later
+
+
+_saved: Dict[Tuple[str, str], List[Any]] = {}  # (profile, provider) -> what ``_save_readings`` wrote last: an answer that only looked again has nothing new
+
+
+def _save_readings(profile: str, pid: str, result: Dict[str, Any], now: float) -> None:
+    """Keep the numbers of every account that was read well in ``quota_seen``, for ``account_state``. Runs after the read, so nothing slow happens while our database is
+    locked. Old numbers (``stale``), a read cut at the deadline (it is a failure) and the "Usage limit" window (Hermes's mark, not a reading) are not saved. A database that
+    cannot be written costs only the saving. An inherited account is filed under the default bot, whose it is."""
+    try:
+        found = []
+        for account in result.get("accounts") or ():
+            windows = [w for w in account["windows"] if w["id"] != "limit"] if account["state"] == "ok" else []
+            if windows:
+                as_of = int((_epoch(account["as_of"]) or now) * 1000)
+                refs = [ticket_meta.account_ref(rid) for rid in (account.get("_src") or {}).get("rids") or () if rid] or [account["id"]]
+                found += [("default" if account["inherited"] else profile, result.get("process_route") or pid, ref, json.dumps(windows), as_of) for ref in refs]
+        if not found or _saved.get((profile, pid)) == found:
+            return
+        conn = ticket_meta.connect(wait_ms=SAVE_WAIT_MS)
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(  # a slower process must not put older numbers over newer ones; a time from a clock that ran ahead does not count
+                    "INSERT INTO quota_seen (profile, provider, account, windows, as_of) VALUES (?, ?, ?, ?, ?) ON CONFLICT(profile, provider, account) DO UPDATE "
+                    "SET windows = excluded.windows, as_of = excluded.as_of WHERE as_of IS NULL OR as_of <= excluded.as_of OR as_of > " + str(int(now * 1000)), found)
+        finally:
+            conn.close()
+        _saved[(profile, pid)] = found
+    except Exception as exc:  # noqa: BLE001 - only the kind of error: its text can hold a path
+        logger.warning("quota: the numbers were read but not saved (%s)", type(exc).__name__)
+
+
 def _provider(profile: str, pid: str, refresh: bool, deadline: Optional[float] = None) -> Dict[str, Any]:
     key = (profile, pid)
     with _guard:
@@ -1804,6 +2401,7 @@ def _provider(profile: str, pid: str, refresh: bool, deadline: Optional[float] =
             # pool is not touched there).
             seen = _safe_presence(pid) if result["state"] == "not_connected" else {}
             now = _clock()
+            _save_readings(profile, pid, result, now)
             with _guard:
                 _settle(entry, result, now)
                 entry.presence = seen
@@ -1842,6 +2440,28 @@ def _litellm_row(profile: str, refresh: bool, deadline: Optional[float] = None) 
         return None
 
 
+# What the readers import from Hermes. The first answer of a process would start these imports in several threads at the same moment, and Hermes then uses modules that
+# another thread is still loading. Seen: a config with a ``${VAR}`` can't be read (an ``AttributeError``: it takes ``agent.secret_scope`` out of ``sys.modules``,
+# hermes_cli/config_env_refs.py), and a list of logins looks empty (a ``KeyError``: ``hermes_cli.config`` drops a ``utils`` that lacks a name, stale_modules.py).
+_HERMES_MODULES = ("hermes_constants", "hermes_cli.config", "hermes_cli.auth", "agent.secret_scope", "agent.account_usage", "agent.credential_pool", "providers",
+                   "hermes_cli.auth_plugin_providers", "hermes_cli.auth_xai", "hermes_cli.auth_codex")
+_import_lock = threading.Lock()
+_imported: List[bool] = []
+
+
+def _import_hermes() -> None:
+    """Load ``_HERMES_MODULES`` once, one after another, before a reader thread starts. A module this Hermes doesn't have is its reader's business."""
+    with _import_lock:
+        if _imported:
+            return
+        for name in _HERMES_MODULES:
+            try:
+                importlib.import_module(name)
+            except Exception:  # noqa: BLE001
+                pass
+        _imported.append(True)
+
+
 def build_answer(profile: str, refresh: bool = False) -> Dict[str, Any]:
     """The D4 answer for ``profile`` (the one this process serves; the route checks that before it calls). The three providers, and the LiteLLM keys (0.9.0, A5),
     are read at the same time, so the slowest one bounds the call, not their sum. The ``litellm`` row comes AFTER the three subscription rows, and only when a key was detected.
@@ -1850,9 +2470,11 @@ def build_answer(profile: str, refresh: bool = False) -> Dict[str, Any]:
     turn comes after it is not asked (``stale`` with its old numbers and the fixed text ``TOO_SLOW``, or ``unknown`` if it was never read) and counts as attempted,
     so the 300 s floor stands and the next poll does not pile on."""
     deadline = time.monotonic() + QUOTA_TOTAL_SECONDS
+    _import_hermes()
     with ThreadPoolExecutor(max_workers=len(PROVIDERS) + 1, thread_name_prefix="positronick-quota") as pool:
-        futures = [pool.submit(_provider, profile, pid, refresh, deadline=deadline) for pid, _text in PROVIDERS]
-        llm = pool.submit(_litellm_row, profile, refresh, deadline=deadline)
+        # Each in its own copy of the caller's context, which holds the bot's home and secrets. Two threads can't run in one copy.
+        futures = [pool.submit(contextvars.copy_context().run, _provider, profile, pid, refresh, deadline=deadline) for pid, _text in PROVIDERS]
+        llm = pool.submit(contextvars.copy_context().run, _litellm_row, profile, refresh, deadline=deadline)
         rows = [future.result() for future in futures]
         extra = llm.result()
         if extra is not None:
@@ -1860,5 +2482,5 @@ def build_answer(profile: str, refresh: bool = False) -> Dict[str, Any]:
     return {"profile": profile, "fetched_at": _iso(_clock()), "providers": rows}
 
 
-# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+# Lets dashboard/plugin_api.py tell this copy from a stale one held by a process that loaded an older plugin version.
 _positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)

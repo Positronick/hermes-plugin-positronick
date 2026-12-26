@@ -5,7 +5,7 @@ positronick.com refuses `*`), and the Hermes skills hub shows no seals and caps 
 Everything here keeps that fetch incapable of anything else: GET only, https, one pinned host, two allowed paths, no cookies or
 credentials, no redirects, a short timeout and a size cap, plus a cache so the phone does not hammer positronick.com.
 
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -75,7 +75,7 @@ class CatalogProxyTest(unittest.TestCase):
     def test_health_says_what_is_running(self):
         body = self.http.get("/api/plugins/positronick/health").json()
         self.assertEqual(body["plugin"], "positronick")
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"])
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
         self.assertRegex(body["version"], r"^\d+\.\d+\.\d+")
         self.assertIn("hermes", body)  # the Hermes version, or "unknown" when it cannot be read: never an error
         self.assertEqual(self.upstream.requests, [], "health must not touch the network")
@@ -414,11 +414,9 @@ class PluginFilesTest(unittest.TestCase):
 
         module.register(Ctx())
         self.addCleanup(sys.modules["positronick_delivery_watch"].stop)
-        self.assertEqual(calls, ["register_tool", "register_tool", "register_tool", "register_tool",
-                                 "register_system_prompt_section", "register_system_prompt_section",
-                                 "register_hook", "register_hook", "register_hook", "register_hook"],
-                         "four tools (three plus propose_plan), the ticket-meta and render-hint prompt sections and the post_tool_call, "
-                         "post_compaction, pre_llm_call and pre_tool_call hooks; no commands")
+        self.assertEqual(calls, ["register_tool"] * 7 + ["register_system_prompt_section"] * 3 + ["register_hook"] * 5,
+                         "seven tools, the ticket-meta, render-hint and cards prompt sections and the post_tool_call, "
+                         "post_compaction, pre_llm_call and pre_tool_call hooks and the cards' pre_llm_call; no commands")
 
     def test_it_imports_no_hermes_internals_at_module_level(self):
         source = (ROOT / "dashboard" / "plugin_api.py").read_text()

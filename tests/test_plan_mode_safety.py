@@ -1,13 +1,13 @@
-"""Plan mode, the independent safety review's fixes (t_f053e3fd, card t_9e531d07): the review's probes P1, P2 and P6 as tests.
+"""Plan mode, the fixes of a safety review: its probes P1, P2 and P6 as tests.
 
-- P1 / 🟡1: on the Codex runtime plan mode cannot be enforced (Codex's own shell and apply_patch skip pre_tool_call, and its MCP-bridged Hermes
+- P1: on the Codex runtime plan mode cannot be enforced (Codex's own shell and apply_patch skip pre_tool_call, and its MCP-bridged Hermes
   tools arrive with no ids), so ``on`` is refused there (409) and a turn of a chat in plan mode is vetoed in pre_llm_call.
-- P6 / 🟡2: a broken plugin database must not stop every bot: a database error blocks only a chat that has a plan-mode marker (one file per
+- P6: a broken plugin database must not stop every bot: a database error blocks only a chat that has a plan-mode marker (one file per
   stored id, written with every ``on``, removed with every ``off`` of the lineage). Both reads failing blocks.
-- P2 / 🔵4: ``off`` for an id with nothing on in its lineage is 404 ``not_in_plan_mode``, not a silent 200.
+- P2: ``off`` for an id with nothing on in its lineage is 404 ``not_in_plan_mode``, not a silent 200.
 
 Everything runs against a TEMP HERMES_HOME.
-Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_plan_mode_safety -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_plan_mode_safety.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401
@@ -28,6 +28,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _stock_tree import use_stock_tree  # noqa: E402
 from test_plan_mode import ROOT, TempHome, load_module  # noqa: E402  (the shared temp-home fixture)
 
 TOOLS_WITH_EFFECTS = ("terminal", "send_message", "cronjob_manage", "write_file", "kanban_create")
@@ -78,7 +79,7 @@ class SafetyTest(TempHome):
 
 
 class CodexRuntimeTest(SafetyTest):
-    """🟡1 / P1. Option (a): the plugin can tell the runtime from the process's Hermes config, so ``on`` is refused and the turn is vetoed."""
+    """P1. The plugin can tell the runtime from the process's Hermes config, so ``on`` is refused and the turn is vetoed."""
 
     def test_on_is_refused_with_409_on_the_codex_runtime_and_nothing_is_written(self):
         self.set_runtime("codex_app_server")
@@ -175,9 +176,9 @@ class CodexRuntimeTest(SafetyTest):
 
 
 class StoredRouteTest(SafetyTest):
-    """🟡1 of round 2 (QA on e2d345a). A chat that ran on Codex keeps ``api_mode=codex_app_server`` on its session row; after ``/codex-runtime auto``
+    """A chat that ran on Codex keeps ``api_mode=codex_app_server`` on its session row; after ``/codex-runtime auto``
     the live config says auto, but a resumed chat applies the stored route (tui_gateway/agent_factory.py:146,181,603; a gateway /model override is
-    written to the same row, gateway/slash_commands_model.py:229-233). The stored route counts as well as the config. 🟢2: the turn veto asks the
+    written to the same row, gateway/slash_commands_model.py:229-233). The stored route counts as well as the config. The turn veto asks the
     conversation id (and the parent session id, the lineage id stock's pre_llm_call carries) like the tool hook."""
 
     def codex_row(self):
@@ -246,7 +247,7 @@ class StoredRouteTest(SafetyTest):
         self.set_stored("auto")
         self.assertEqual(self.llm(), {"context": self.plan.PLAN_CONTEXT})
 
-    # -- 🟢2: the conversation id -------------------------------------------------------------------------------------
+    # -- the conversation id -------------------------------------------------------------------------------------
     def test_the_turn_veto_matches_the_conversation_id_like_the_tool_hook(self):
         self.plan.set_mode("root", True)
         self.set_runtime("codex_app_server")
@@ -269,11 +270,7 @@ class StoredRouteTest(SafetyTest):
 
     # -- the reader itself, against stock's real SessionDB ------------------------------------------------------------
     def real_session_db(self):
-        stock = pathlib.Path(os.environ.get("HERMES_AGENT_DIR", os.path.expanduser("~/.hermes/hermes-agent")))
-        if not (stock / "hermes_state.py").exists():
-            self.skipTest("stock Hermes is not on this machine")
-        sys.path.insert(0, str(stock))
-        self.addCleanup(sys.path.remove, str(stock))
+        use_stock_tree(self, "hermes_state.py")
         from hermes_state import SessionDB  # noqa: PLC0415 - stock's own writer, used here only to build a fixture in the TEMP home
 
         self.assertTrue(os.path.realpath(os.environ["HERMES_HOME"]).startswith(os.path.realpath(self.home)))
@@ -320,7 +317,7 @@ class IdLessCallTest(SafetyTest):
 
 
 class MarkerTest(SafetyTest):
-    """🟡2 / P6. A broken database blocks only a chat that has a marker."""
+    """P6. A broken database blocks only a chat that has a marker."""
 
     def test_on_writes_a_marker_and_off_removes_it(self):
         self.plan.set_mode("sess-1", True)
@@ -494,7 +491,7 @@ class MarkerTest(SafetyTest):
 
 
 class UnrelatedOffTest(SafetyTest):
-    """🔵4 / P2. An off that clears nothing is a 404, so the app can see its id does not match."""
+    """P2. An off that clears nothing is a 404, so the app can see its id does not match."""
 
     def off(self, session_id):
         return self.http.put(f"{self.base}/{session_id}", json={"on": False})

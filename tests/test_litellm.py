@@ -1,9 +1,9 @@
-"""Quota 0.9.0 (A5 of the accounts spec): LiteLLM key spend and budget in ``GET /quota``, and ``litellm_key`` on ``GET /usage`` ``by_route`` rows.
+"""Quota 0.9.0 (A5): LiteLLM key spend and budget in ``GET /quota``, and ``litellm_key`` on ``GET /usage`` ``by_route`` rows.
 
 Nothing here reaches the network: every upstream is an httpx mock transport that fails the test on an URL nobody registered, and a socket guard
 fails the test if anything else tries to connect. The key is a made-up string; no real LiteLLM is called.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_litellm.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_litellm.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401
@@ -461,7 +461,7 @@ class StockUrlKeysTest(LitellmCase):
         found = self.candidates()
         self.assertEqual([c["base_urls"] for c in found], [[BASE]], "only the http(s) one, query and fragment dropped, the unexpanded placeholder refused")
 
-    def test_a_nick_shaped_config_gives_exactly_one_candidate(self):
+    def test_a_native_model_beside_one_gateway_gives_exactly_one_candidate(self):
         # providers.acme-gateway: {api: <expanded base url>, key_env: ...}, fake values; a model section beside it that is a plain native route
         self.env["ACME_GATEWAY_API_KEY"] = KEY
         self.model_cfg = {"model": {"provider": "openai-codex", "default": "gpt-5"},

@@ -2,7 +2,7 @@
 the post_compaction hook that carries it to a compressed chat's new id.
 
 Everything runs against a TEMP HERMES_HOME.
-Run: HERMES_HOME=$(mktemp -d) <hermes python> -m unittest tests.test_app_chats -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_app_chats.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E401

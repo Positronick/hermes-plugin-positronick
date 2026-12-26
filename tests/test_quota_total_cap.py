@@ -4,12 +4,12 @@ httpx's timeout is per phase: an upstream that sends a byte every 3 s never trip
 the request in a worker thread that the caller waits for at most ``GET_TOTAL_SECONDS``, and the body loop checks the same monotonic deadline per chunk. A timeout is the
 existing failure path (stale keeps the old numbers, the reason is fixed text), and a thread left behind writes into its own local box only.
 
-Round 2: the 5 s is per request; the whole answer also has ONE deadline (``QUOTA_TOTAL_SECONDS``, 10 s) that ``build_answer`` passes to every reader (Claude pool rows and
+The 5 s is per request; the whole answer also has ONE deadline (``QUOTA_TOTAL_SECONDS``, 10 s) that ``build_answer`` passes to every reader (Claude pool rows and
 stock's usage calls, TeamClaude, Codex, every SuperGrok login, LiteLLM), so many slow logins or providers never add up past the app's 15 s read limit.
 
 Nothing here reaches the network: every upstream is an httpx mock transport that fails the test on an URL nobody registered.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_quota_total_cap.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota_total_cap.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401

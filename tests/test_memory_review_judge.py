@@ -4,9 +4,11 @@
 from a script), so no model is ever called. Everything else is the real Hermes memory code on a TEMP HERMES_HOME, as in
 test_memory_review.py (whose fixtures this file reuses).
 
-Run: PYTHONDONTWRITEBYTECODE=1 HERMES_HOME=$(mktemp -d) PYTHONPATH=<a Hermes checkout> <hermes python> \
-         -m unittest discover -s tests -p 'test_memory_review*.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_memory_review*.py' -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import json
 import re
 import sys
@@ -84,7 +86,7 @@ class JudgeVerdictTest(JudgeCase):
         self.assertEqual(self.entries(), ["Lives in Rome", "Likes tea in the morning"])
 
     def test_2_reject_and_unsure_are_rejected_with_the_reason_and_the_payload_is_kept(self):
-        for word, reason in (("REJECT", "the change drops where Nick lives"), ("UNSURE", "cannot tell if the tea fact still holds")):
+        for word, reason in (("REJECT", "the change drops where Alice lives"), ("UNSURE", "cannot tell if the tea fact still holds")):
             with self.subTest(word=word):
                 self.seed(["Lives in Rome", "Likes tea in the morning"])
                 before = self.read_bytes()

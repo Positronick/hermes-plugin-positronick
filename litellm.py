@@ -1,4 +1,4 @@
-"""LiteLLM keys in ``GET /quota`` (0.9.0, A5 of the accounts spec, decisions D1, D3, D9 and D13): what each LiteLLM key a route uses has spent, and its budget.
+"""LiteLLM keys in ``GET /quota`` (0.9.0): what each LiteLLM key a route uses has spent, and its budget.
 
 Pure stdlib plus the sibling ``quota.py`` (loaded by path, like ``usage.py`` does); no FastAPI and no Hermes import at module level.
 
@@ -8,7 +8,7 @@ then the profile's ``.env``). The key is resolved IN-PROCESS and lives in a loca
 route on the literal loopback (TeamClaude) is not a candidate: its proxy key goes only to the TeamClaude readers of ``quota.py``. At most 8 candidates.
 
 Detection (D9): ``GET <origin>/key/info`` with the route's OWN key answers 200 and JSON ``{"key": <string>, "info": {"spend": <number>, "status": <string>}}``
-(LiteLLM ``key_management_endpoints.py:6190-6214``). The ``x-litellm-version`` header (Alpha shows none behind Cloudflare), ``/health/readiness`` and the URL never
+(LiteLLM ``key_management_endpoints.py:6190-6214``). The ``x-litellm-version`` header (a gateway behind Cloudflare may show none), ``/health/readiness`` and the URL never
 count; the header is shown as ``version`` when it comes. A 404 or 401 means "not LiteLLM, or a key LiteLLM does not know": no row, no retry for 6 hours. Anything
 else that is not an answer of that shape is no row either, and the next read comes after the floor.
 
@@ -417,5 +417,5 @@ def keys_by_base_url(profile: str) -> Dict[str, str]:
     return found
 
 
-# Lets __init__.py tell this copy from a stale one held by a gateway that loaded an older plugin version.
+# Lets dashboard/plugin_api.py tell this copy from a stale one held by a process that loaded an older plugin version.
 _positronick_fingerprint = (os.stat(__file__).st_mtime_ns, os.stat(__file__).st_size)

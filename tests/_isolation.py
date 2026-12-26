@@ -1,10 +1,10 @@
-"""Shared test-isolation helpers (t_6be67385: the suite must pass in any module order).
+"""Shared test-isolation helpers (the suite must pass in any module order).
 
 ``prime_helpers(plugin)``: a test that saves ``sys.modules`` entries in ``setUp`` and puts them back in ``tearDown`` pops every helper that was
-not loaded when it started. ``__init__.py`` loads six of the eight helpers; ``positronick_proxy_settings`` and ``positronick_memory_review`` come
+not loaded when it started. ``__init__.py`` does not load all of them itself; ``positronick_proxy_settings`` and ``positronick_memory_review`` come
 only from ``dashboard/plugin_api.py`` or another test. ``plugin_api`` is loaded once and cached, and keeps the objects it first found, so a pop
 leaves a later file patching a ``sys.modules`` copy that the routes no longer use (a 200 where the test expects the 503 it forced; or a
-``KeyError`` for the helper in the hot-load tests that run first). Loading all eight before the save makes the restore a no-op for them.
+``KeyError`` for the helper in the hot-load tests that run first). Loading them all before the save makes the restore a no-op for them.
 """
 
 

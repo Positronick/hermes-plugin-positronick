@@ -225,3 +225,7 @@ def answer(board: Any, task_id: Any, text: Any, *, author: Any = None, resume: A
                                  f"{': it is still ' + now if now else ''}.", status=now, failed=failure is not None) from failure
         after = kanban_db.get_task(conn, card)
     return {"ok": True, "board": slug, "id": card, "status": str(getattr(after, "status", "") or ""), "resumed": resumed}
+
+
+# Lets dashboard/plugin_api.py tell this copy from a stale one held by a process that loaded an older plugin version.
+_positronick_fingerprint = (Path(__file__).stat().st_mtime_ns, Path(__file__).stat().st_size)

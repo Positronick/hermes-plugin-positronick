@@ -1,7 +1,7 @@
-"""Quota 0.9.0, Codex numbers (t_8025e9d2): ``/quota`` reads Codex with THIS home's own token, passed to stock explicitly, ``read_only=True``. Never a resolver,
-a refresh, a pool ``select()`` or a write (spec D12: "Never: load_pool, select, a refresh, or a write to either auth.json").
+"""Quota 0.9.0, Codex numbers: ``/quota`` reads Codex with THIS home's own token, passed to stock explicitly, ``read_only=True``. Never a resolver,
+a refresh, a pool ``select()`` or a write to either ``auth.json`` (D12).
 
-Before this card ``read_codex`` called stock's ``fetch_account_usage("openai-codex")`` with NO key, so stock's ``_resolve_codex_usage_credentials`` ran
+Before 0.9.0 ``read_codex`` called stock's ``fetch_account_usage("openai-codex")`` with NO key, so stock's ``_resolve_codex_usage_credentials`` ran
 ``resolve_codex_runtime_credentials(refresh_if_expiring=True)`` (tier 2), a forced refresh on a 401, and ``load_pool().select()`` (tier 3).
 
 * ``CodexFetcherArgsTest``: what ``read_codex`` hands the fetcher (stubbed fetcher), the 401 rule, no stock call when there is nothing to read.
@@ -9,7 +9,7 @@ Before this card ``read_codex`` called stock's ``fetch_account_usage("openai-cod
 * ``CodexCredentialTest``: the real ``_default_codex_credential`` on temp homes (which login, which host).
 * ``test_quota_xai_codex.NoRefreshNoWriteSpyTest.test_real_stock_codex_fetcher_*``: the REAL stock fetcher, httpx stubbed at the transport.
 
-Run: HERMES_HOME=<temp outside ~/.hermes> PYTHONPATH=<stock tree> <hermes python> -m unittest discover -s tests -p 'test_quota_codex_token.py' -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_quota_codex_token.py' -v
 """
 
 import os as _os, sys as _sys  # noqa: E402,E401

@@ -5,8 +5,11 @@ must name its profile itself: an empty ``profile`` is the active one, any other 
 answers 400 ``wrong_profile``), and an undo of another profile's row is refused. Everything runs against a temp
 HERMES_HOME; the active profile is patched (``self.active``, see ``ReviewCase.setUp``) and the judge is a stub: no model.
 
-Run: PYTHONDONTWRITEBYTECODE=1 HERMES_HOME=$(mktemp -d) PYTHONPATH=<a Hermes checkout> <hermes python> -m unittest tests.test_memory_review_profile_reach -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -p 'test_memory_review_profile_reach.py' -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import json
 import os
 import sys

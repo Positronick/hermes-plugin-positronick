@@ -47,10 +47,13 @@ CATALOG_HOST = "api.anthropic.com"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1"})
 ENV_OFF = "POSITRONICK_PROXY"
 _MARK = "_positronick_proxy_original"
+_BY_ANOTHER = "another copy of the plugin"
 
 _state: Dict[str, Any] = {
     "applied": [], "skipped": [], "originals": {}, "hermes": None, "at": None, "done": False,
     "fail_closed": [], "alive": [], "released": False,
+    "targets": {},  # patch key -> (module, attribute, stock function), for each function that was looked at
+    "said": [],  # the patches the last status row or apply() called applied
 }
 _warned: set = set()
 
@@ -79,6 +82,27 @@ def is_catalog_url(url: Any) -> bool:
     return not text or host_of(text) == CATALOG_HOST
 
 
+def own_env_url(runtime: Any) -> str:
+    """The loopback ``ANTHROPIC_BASE_URL`` of the bot that asks ('' when it has none).
+
+    Hermes's own reader decides, also when it says "none": the process environment holds the default bot's ``.env``, so reading it here would send
+    another bot's key to the default bot's proxy. Hermes reads that environment itself where it is right (one bot). When it refuses, because it can't
+    tell which bot asks, or the read fails, there is no address. The process environment itself is read only on a Hermes without that reader.
+    """
+    try:
+        reader = getattr(runtime, "get_secret_str", None)
+        if not callable(reader):
+            try:
+                reader = getattr(importlib.import_module("agent.secret_scope"), "get_secret_str", None)
+            except ModuleNotFoundError as exc:
+                if exc.name not in ("agent", "agent.secret_scope"):  # it is there and does not load: that is a failed read
+                    return ""
+        value = str((reader if callable(reader) else os.environ.get)("ANTHROPIC_BASE_URL", "") or "").strip().rstrip("/")
+    except Exception:  # noqa: BLE001 - never a guess
+        return ""
+    return value if is_loopback_url(value) else ""
+
+
 def _off_by_env() -> bool:
     return os.environ.get(ENV_OFF, "").strip().lower() in {"off", "0", "false", "no"}
 
@@ -97,8 +121,9 @@ def _note_fail_closed(reason: str) -> None:
     reasons.append(reason)
     logger.warning("positronick proxy: %s; proxy is OFF, Hermes keeps its stock behaviour", reason)
     try:
-        skipped = list(_state["skipped"]) + [{"patch": "all", "target": "-", "reason": reason}]
-        _load_settings_module().record_runtime(os.getpid(), role(), _state["hermes"], _state["applied"], skipped)
+        now = status()
+        skipped = now["skipped"] + [{"patch": "all", "target": "-", "reason": reason}]
+        _load_settings_module().record_runtime(os.getpid(), role(), _state["hermes"], now["applied"], skipped)
     except Exception:  # noqa: BLE001 - recording is a convenience; Hermes must keep working
         pass
 
@@ -129,31 +154,122 @@ def is_alive() -> bool:
     After the LAST registration was released it stays False until the next ``set_alive``: an empty list must not read as "never installed",
     or a wrapper reference held outside a module attribute would redirect again.
     """
-    if _state["released"]:
-        return False
-    probes = _state["alive"]
-    return not probes or any(_probe_answers(probe) for probe in probes)
+    return _lives(globals())
+
+
+# Hermes has the four functions once per process, but each bot may have its own copy of the plugin, and so of this module. A copy is known
+# here by its module namespace, which a wrapper carries as ``__globals__``. Copies back to 0.6.0 have the same ``_state`` keys that are read here.
+def _lives(copy: Dict[str, Any]) -> bool:
+    """Whether the wrappers of *copy* do anything: ``is_alive`` for any copy."""
+    state = copy.get("_state") or {}
+    probes = state.get("alive") or []
+    return not state.get("released") and (not probes or any(_probe_answers(probe) for probe in probes))
+
+
+def _serves_a_bot(copy: Dict[str, Any]) -> bool:
+    """Whether a live registration stands behind *copy*. A dashboard API with helpers of its own has none: nothing ever takes its wrappers off."""
+    return bool((copy.get("_state") or {}).get("alive")) and _lives(copy)
+
+
+def _is_a_copy(namespace: Any) -> bool:
+    return isinstance(namespace, dict) and namespace.get("_MARK") == _MARK and "_state" in namespace
+
+
+def _wrapped_by(function: Any) -> Optional[Dict[str, Any]]:
+    """The copy whose wrapper *function* is, or None for a function that is no wrapper of this plugin. The mark alone does not tell:
+    ``functools.wraps`` copies it onto somebody else's function around ours. Never raises, whatever stands in the function's place."""
+    try:
+        copy = getattr(function, "__globals__", None)
+        return copy if getattr(function, _MARK, None) is not None and _is_a_copy(copy) else None
+    except Exception:  # noqa: BLE001 - somebody else's lazy object
+        return None
+
+
+def _leave_to(copy: Dict[str, Any]) -> bool:
+    """Whether a turn leaves the wrappers of *copy* in place: another copy that serves a bot, or any live one while this copy serves none.
+    They read the settings of the bot that calls, so they serve this copy's bot too."""
+    return copy is not globals() and (_serves_a_bot(copy) or (_lives(copy) and not _serves_a_bot(globals())))
+
+
+def _applied_by_others() -> List[Dict[str, Any]]:
+    """The patches that other live copies apply now. It looks at the functions only: ``revert()`` empties what this copy knew of them."""
+    found = []
+    for cls in PATCHES:
+        copy = _wrapped_by(getattr(sys.modules.get(cls.module_name), cls.attr, None))
+        if copy is not None and copy is not globals() and _lives(copy):
+            found.append({"patch": cls.key, "target": f"{cls.module_name}.{cls.attr}", "by": _BY_ANOTHER})
+    return found
+
+
+def _hand_over(wrapped: bool) -> None:
+    """This copy is unloaded: let the copy of another bot wrap all the functions now, not at that bot's next turn. ``wrapped``: this copy
+    had wrappers in place. If it had none, what another live copy wraps stays as it is; if it had some, the other copy may have the rest,
+    and one copy gets them all. Only while a setting is stored: copies before 0.11.0 wrap without asking. Never raises."""
+    try:
+        if _off_by_env() or not _has_stored_settings() or (not wrapped and _applied_by_others()):
+            return
+        for name, plugin in list(sys.modules.items()):
+            held = vars(plugin).get("proxy_runtime") if name.startswith("hermes_plugins.") and hasattr(plugin, "__dict__") else None
+            copy = getattr(held, "__dict__", None)
+            if not _is_a_copy(copy) or copy is globals() or not _serves_a_bot(copy):
+                continue
+            try:
+                copy["revert"]()  # an old copy still believes that it wraps, and would do nothing
+                if copy["apply_and_record"]()["applied"]:
+                    return
+            except Exception:  # noqa: BLE001 - try the next copy
+                continue
+    except Exception:  # noqa: BLE001 - the unload must finish; the other bot's next turn wraps
+        pass
 
 
 def release(probe: Callable[[], Any]) -> None:
-    """A registration was unloaded: forget its probe and, when no other registration is alive, put every original back."""
+    """A registration was unloaded: forget its probe and, when no other registration is alive, put every original back and let another
+    bot's copy wrap them."""
     if probe not in _state["alive"]:
         return
     _state["alive"] = [known for known in _state["alive"] if known is not probe]
     if not any(_probe_answers(known) for known in _state["alive"]):
         _state["released"] = True
-        revert()
-        _record_unloaded()
+        _take_off()
 
 
-def _record_unloaded() -> None:
-    """Leave this process's row saying nothing is applied any more (the wrappers were just put back), so GET /proxy/status does not show
-    a stale "applied" after ``plugins disable``/``remove``. Never raises."""
+def _take_off() -> None:
+    """This copy is unloaded: its wrappers go, whatever else fails. Never raises."""
+    wrapped, declined = True, []
     try:
-        reason = "plugin unloaded in this process (disabled or removed): its patches are off; restart Hermes to apply the plugin again"
-        _load_settings_module().record_runtime(
-            os.getpid(), role(), _state["hermes"], [], [{"patch": "all", "target": "-", "reason": reason}]
-        )
+        wrapped = any(getattr(module, attr, None) is wrapper for module, attr, _original, wrapper in list(_state["originals"].values()))
+        declined = status()["skipped"]
+    except Exception:  # noqa: BLE001 - a turn of this bot can be in the middle of apply(), in another thread
+        pass
+    revert()
+    _hand_over(wrapped)
+    _record_unloaded(declined)
+
+
+def _record_unloaded(declined: List[Dict[str, Any]]) -> None:
+    """Leave this process's row saying what is applied now that this copy's wrappers are off, so GET /proxy/status does not show a stale
+    "applied" after ``plugins disable``/``remove``. It goes by the functions, not by what the hand-over reported: a copy can fail halfway,
+    and a dashboard API's copy can keep some. A row that already names the same patches stands. ``declined``: what no copy
+    applied before, and why. Never raises."""
+    try:
+        store = _load_settings_module()
+        applied = _applied_by_others()
+        names = {item["patch"] for item in applied}
+        if applied:
+            row = next((item for item in store.runtime_status()["processes"] if item["pid"] == os.getpid()), None)
+            if row is not None and {item["patch"] for item in row["applied"]} == names:
+                return
+            reason = "a copy of the plugin was unloaded in this process (disabled or removed), and no other copy applies this patch"
+            known = {item["patch"]: item for item in declined}
+            skipped = [
+                known.get(cls.key) or {"patch": cls.key, "target": f"{cls.module_name}.{cls.attr}", "reason": reason}
+                for cls in PATCHES if cls.key not in names
+            ]
+        else:
+            reason = "plugin unloaded in this process (disabled or removed): its patches are off; restart Hermes to apply the plugin again"
+            skipped = [{"patch": "all", "target": "-", "reason": reason}]
+        store.record_runtime(os.getpid(), role(), _state["hermes"], applied, skipped)
     except Exception:  # noqa: BLE001 - recording is a convenience; the unload must finish
         pass
 
@@ -191,10 +307,17 @@ def _load_settings_module():
 
 def _has_stored_settings() -> bool:
     """True when a proxy setting (global or bot) is stored. Read-only, never raises; missing helper or unreadable store answers False
-    (no wrappers on a guess: with no readable stored setting the Hermes functions stay the stock originals)."""
+    (no wrappers on a guess: with no readable stored setting the Hermes functions stay the stock originals).
+
+    The helper can be another bot's: the copy that loaded last holds the name. Before 0.10.0 it had no ``has_stored_settings``, but its
+    note on the store says the same."""
     try:
-        check = getattr(_load_settings_module(), "has_stored_settings", None)
-        return bool(check()) if callable(check) else False
+        module = _load_settings_module()
+        check = getattr(module, "has_stored_settings", None)
+        if callable(check):
+            return bool(check())
+        note = module._store_note()
+        return bool(note["global_row"] or note["bot_rows"])
     except Exception:  # noqa: BLE001
         return False
 
@@ -335,9 +458,7 @@ class _Patch:
         configured = str(model_cfg.get("base_url") or "").strip().rstrip("/")
         if is_loopback_url(configured):
             return configured
-        env = getattr(self.runtime, "get_secret_str", None)
-        value = str((env("ANTHROPIC_BASE_URL", "") if callable(env) else "") or os.environ.get("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
-        return value if is_loopback_url(value) else ""
+        return own_env_url(self.runtime)
 
     def probe(self, module: Any, original: Callable) -> Optional[str]:
         """None when the target is in the shape and state we expect; else why not."""
@@ -383,7 +504,7 @@ class _HonorLoopbackUrl(_Patch):
 class _ConfiguredRoute(_Patch):
     """``_anthropic_cfg_base_url(model_cfg)``: the base URL a native-Anthropic runtime uses. Stock reads ``model.base_url`` only. This
     adds the plugin's explicit proxy URL (first, and only for a bot whose provider is Anthropic unless the bot itself switched it on)
-    and ``ANTHROPIC_BASE_URL`` (last), both loopback only."""
+    and the bot's own ``ANTHROPIC_BASE_URL`` (last, ``own_env_url``), both loopback only."""
 
     key = "configured_route"
     module_name = "hermes_cli.runtime_provider"
@@ -398,17 +519,6 @@ class _ConfiguredRoute(_Patch):
         except Exception as exc:  # noqa: BLE001
             return f"probe failed: {exc}"
         return None
-
-    def _env_url(self, module) -> str:
-        getter = getattr(module, "get_secret_str", None)
-        value = ""
-        if callable(getter):
-            try:
-                value = str(getter("ANTHROPIC_BASE_URL", "") or "")
-            except Exception:  # noqa: BLE001
-                value = ""
-        value = (value or os.environ.get("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
-        return value if is_loopback_url(value) else ""
 
     def wrap(self, module, original):
         patch = self
@@ -428,7 +538,7 @@ class _ConfiguredRoute(_Patch):
             if found or eff is None:
                 return found
             try:
-                return patch._env_url(module) or found
+                return own_env_url(module) or found
             except Exception:  # noqa: BLE001
                 return found
 
@@ -570,6 +680,7 @@ def apply(
     force: bool = False,
     ready: Optional[Callable[[], None]] = None,
     stored: Optional[Callable[[], bool]] = None,
+    take_over: bool = True,
 ) -> Dict[str, Any]:
     """Probe each target and wrap those that need it, but only when a proxy setting is stored. Never raises.
 
@@ -580,6 +691,9 @@ def apply(
 
     ``ready`` runs before anything is wrapped (the default, when no settings callable is injected, is
     ``proxy_settings.ensure_ready()``); if it raises, nothing is wrapped and the reason is recorded.
+
+    ``take_over``: a copy that loads replaces the wrappers of any other copy (a hot update must run the new code). ``sync_with_store()``
+    passes False: what another live copy wraps stays (``_leave_to``).
     """
     if _state["done"] and not force:
         return status()
@@ -624,14 +738,18 @@ def apply(
             original = getattr(module, patch.attr, None)
             if not callable(original):
                 raise AttributeError("not found")
-        except Exception as exc:  # noqa: BLE001 - a Hermes without this target
+            previous = getattr(original, _MARK, None)
+        except Exception as exc:  # noqa: BLE001 - a Hermes without this target, or an object there that raises when it is looked at
             _state["skipped"].append({**entry, "reason": f"target missing: {exc}"})
             _warn_once(patch.key, "positronick proxy: %s NOT applied (target missing: %s); Hermes keeps its stock behaviour", patch.key, exc)
             continue
-        previous = getattr(original, _MARK, None)
+        _state["targets"][patch.key] = (module, patch.attr, original if previous is None else previous)
         if previous is not None:
-            # A wrapper left behind by an older copy of this module that was never reverted (a hot update): put its original back and
-            # wrap that, so the two copies do not stack.
+            holder = _wrapped_by(original)
+            if not take_over and (holder is None or _leave_to(holder)):  # None: somebody else's function around a wrapper
+                continue
+            # Another copy's wrapper (another bot's, or one left behind by a hot update): put its original back and wrap that, so the two
+            # copies do not stack.
             setattr(module, patch.attr, previous)
             _rebind_everywhere(original, previous, patch.attr)
             original = previous
@@ -647,7 +765,9 @@ def apply(
         rebound = _rebind_everywhere(original, wrapper, patch.attr)
         _state["originals"][patch.key] = (module, patch.attr, original, wrapper)
         _state["applied"].append({**entry, "rebound_modules": rebound})
-    return status()
+    result = status()
+    _state["said"] = _patches(result)
+    return result
 
 
 def revert() -> None:
@@ -660,16 +780,59 @@ def revert() -> None:
         except Exception:  # noqa: BLE001
             pass
     _state["originals"].clear()
+    _state["targets"] = {}
     _state.update(applied=[], skipped=[], done=False, fail_closed=[])
 
 
+def _patches(result: Dict[str, Any]) -> List[str]:
+    return [item["patch"] for item in result["applied"]]
+
+
+def _is_ours(key: str, function: Any) -> bool:
+    return key in _state["originals"] and _state["originals"][key][3] is function
+
+
+def _must_wrap_again() -> bool:
+    """After an ``apply()``: whether a function this copy would wrap is stock again, or has the wrapper of a copy it need not leave alone.
+    A function somebody else put there is neither. Cheap: it only looks at the four attributes."""
+    declined = {item["patch"] for item in _state["skipped"]}
+    for key, (module, attr, stock) in list(_state["targets"].items()):
+        function = getattr(module, attr, None)
+        if _is_ours(key, function):
+            continue
+        copy = _wrapped_by(function)
+        if (function is stock and key not in declined) if copy is None else not _leave_to(copy):
+            return True
+    return False
+
+
+def _in_place() -> tuple:
+    """(applied, skipped) by what the functions are now. ``by`` marks a patch that another bot's copy of the plugin applies for this one."""
+    ours = {item["patch"]: item for item in _state["applied"]}
+    skipped = {item["patch"]: item for item in _state["skipped"]}
+    applied = []
+    for key, (module, attr, _stock) in list(_state["targets"].items()):
+        function = getattr(module, attr, None)
+        copy = _wrapped_by(function)
+        target = next(f"{cls.module_name}.{cls.attr}" for cls in PATCHES if cls.key == key)
+        if _is_ours(key, function):
+            applied.append(ours[key])
+        elif copy is not None and copy is not globals() and _lives(copy):
+            applied.append({"patch": key, "target": target, "by": _BY_ANOTHER})
+            skipped.pop(key, None)
+        elif key not in skipped:
+            skipped[key] = {"patch": key, "target": target, "reason": "not in place any more: something else replaced or wrapped this function"}
+    return applied, list(skipped.values())
+
+
 def status() -> Dict[str, Any]:
-    """What this process did: which patches are applied, which were declined and why, and whether the proxy is alive."""
+    """What is in place in this process now: which patches are applied, which are not and why, and whether the proxy is alive."""
+    applied, skipped = _in_place()
     return {
         "hermes": _state["hermes"],
         "at": _state["at"],
-        "applied": [dict(item) for item in _state["applied"]],
-        "skipped": [dict(item) for item in _state["skipped"]],
+        "applied": [dict(item) for item in applied],
+        "skipped": [dict(item) for item in skipped],
         "off_by_env": _off_by_env(),
         "alive": is_alive(),
         "fail_closed": list(_state["fail_closed"]),
@@ -684,6 +847,19 @@ def role() -> str:
     return "cli"
 
 
+def _record(result: Dict[str, Any]) -> None:
+    """Leave *result* as this process's row for ``GET /proxy/status``. Never raises."""
+    try:
+        _state["said"] = _patches(result)
+        known = {item.get("reason") for item in result["skipped"]}
+        skipped = list(result["skipped"]) + [
+            {"patch": "all", "target": "-", "reason": reason} for reason in result.get("fail_closed", []) if reason not in known
+        ]
+        _load_settings_module().record_runtime(os.getpid(), role(), result["hermes"], result["applied"], skipped)
+    except Exception:  # noqa: BLE001 - recording is a convenience
+        pass
+
+
 def apply_and_record(alive: Optional[Callable[[], Any]] = None, **apply_kwargs: Any) -> Dict[str, Any]:
     """Plugin entry point: install the liveness probe, apply, log one line, and leave a row for ``GET /proxy/status``. Never raises."""
     try:
@@ -694,14 +870,11 @@ def apply_and_record(alive: Optional[Callable[[], Any]] = None, **apply_kwargs: 
             "positronick proxy: applied=%s skipped=%s",
             [item["patch"] for item in result["applied"]], [f"{item['patch']} ({item['reason']})" for item in result["skipped"]],
         )
-        try:
-            known = {item.get("reason") for item in result["skipped"]}
-            skipped = list(result["skipped"]) + [
-                {"patch": "all", "target": "-", "reason": reason} for reason in result.get("fail_closed", []) if reason not in known
-            ]
-            _load_settings_module().record_runtime(os.getpid(), role(), result["hermes"], result["applied"], skipped)
-        except Exception:  # noqa: BLE001
-            pass
+        if not result["applied"] or not all("by" in item for item in result["applied"]):  # else the row of the copy that wraps stands
+            _record(result)
+        if _state["released"]:  # unloaded meanwhile, in another thread: what was wrapped after that goes too, and so does the row above
+            _take_off()
+            return status()
         return result
     except Exception as exc:  # noqa: BLE001
         logger.warning("positronick proxy: runtime not applied (%s); Hermes keeps its stock behaviour", exc)
@@ -712,19 +885,25 @@ def sync_with_store(**apply_kwargs: Any) -> Dict[str, Any]:
     """Install the wrappers when a proxy setting is stored and put the originals back when none is. Never raises.
 
     Called by the dashboard after a proxy setting is saved or deleted, and by ``pre_llm_call`` in every other Hermes process so
-    a setting stored later (or deleted) takes effect without a restart. Cheap when nothing is stored and nothing is applied: one
-    read-only check of the store. ``apply_kwargs`` are for tests (resolve, settings, stored, ...); production calls it bare.
+    a setting stored later (or deleted) takes effect without a restart. It goes by the functions as they are, not by what this copy did
+    before: another bot's copy may have replaced its wrappers, and gone. Cheap when there is nothing to do: one read-only check of the
+    store and a look at the four functions. ``apply_kwargs`` are for tests (resolve, settings, stored, ...); production calls it bare.
     """
     try:
         if _off_by_env():
             return status()
         stored = bool(apply_kwargs.get("stored")()) if callable(apply_kwargs.get("stored")) else _has_stored_settings()
         if stored:
-            if _state["applied"]:
-                return status()
-            return apply_and_record(**apply_kwargs)
-        if _state["applied"] or _state["originals"]:
+            if not _state["done"] or not _state["targets"] or _must_wrap_again():  # no targets: none could be imported yet
+                return apply_and_record(**{**apply_kwargs, "force": True, "take_over": False})
+            result = status()
+            if _patches(result) != _state["said"]:
+                _record(result)
+            return result
+        wrapped = any(_is_ours(key, getattr(module, attr, None)) for key, (module, attr, _stock) in list(_state["targets"].items()))
+        if _state["targets"]:
             revert()
+        if wrapped:
             try:
                 reason = "no proxy setting stored"
                 _load_settings_module().record_runtime(

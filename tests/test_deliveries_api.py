@@ -4,8 +4,11 @@ Receipts are real JSON files under temp homes (``<home>/runtime/bot_live_deliver
 ``delivery_watch`` that reach Hermes (the home list and the receipt reader) are replaced, and put back afterwards. Nothing
 reads a real Hermes home.
 
-Run: HERMES_HOME=<temp> <hermes python> -m unittest discover -s tests -v
+Run: scripts/run_stock.sh <stock tree> -m unittest discover -s tests -v
 """
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _live_home_guard  # noqa: E402,F401  (first: refuses a run that could write into the live ~/.hermes)
 import importlib.util
 import json
 import os
@@ -43,7 +46,7 @@ def load_api():
     return load_module("positronick_plugin_api", ROOT / "dashboard" / "plugin_api.py")
 
 
-def full_record(delivery_id=D1, status="settled", author="bot:daneel", **extra):
+def full_record(delivery_id=D1, status="settled", author="bot:alice", **extra):
     """A record shaped like the dev one (keys: admission_id, delivery_id, message, operator, principal_id, profile_home, reply,
     session_id, status) plus the author."""
     return {"admission_id": "adm-1", "delivery_id": delivery_id, "message": "SECRET TEXT", "operator": {"id": "op-1"},
@@ -81,7 +84,7 @@ class DeliveriesApiTest(unittest.TestCase):
         path.write_text(json.dumps(record))
         os.utime(path, (mtime, mtime))
 
-    def get(self, delivery_id=D1, bot="daneel", **params):
+    def get(self, delivery_id=D1, bot="alice", **params):
         if bot is not None:
             params["bot"] = bot
         return self.http.get(f"{BASE}/deliveries/{delivery_id}", params=params)
@@ -91,26 +94,26 @@ class DeliveriesApiTest(unittest.TestCase):
         self.assertEqual(response.json(), {"delivery_id": delivery_id, "status": None})
 
     # ---- health ---------------------------------------------------------------------------------------------------
-    def test_health_lists_bot_delivery_and_reports_0_9_0_api_8(self):
+    def test_health_lists_bot_delivery_and_reports_0_12_0_api_9(self):
         body = self.http.get(f"{BASE}/health").json()
-        self.assertEqual(body["version"], "0.11.1")
-        self.assertEqual(body["api"], 8)
-        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you"])
+        self.assertEqual(body["version"], "0.12.0")
+        self.assertEqual(body["api"], 9)
+        self.assertEqual(body["features"], ["catalog", "ticket_meta", "pins", "proxy", "memory_review", "bot_delivery", "app_chats", "plan_mode", "quota", "usage", "quota_accounts", "litellm", "needs_you", "cards", "account_switch"])
 
-    def test_the_manifest_and_plugin_yaml_say_0_9_0(self):
-        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.11.1")
-        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.11\.1$")
+    def test_the_manifest_and_plugin_yaml_say_0_12_0(self):
+        self.assertEqual(json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"], "0.12.0")
+        self.assertRegex((ROOT / "plugin.yaml").read_text(), r"(?m)^version: 0\.12\.0$")
 
     # ---- the owner ------------------------------------------------------------------------------------------------
     def test_the_owner_gets_the_status_from_to_and_the_record_files_mtime(self):
         self.put(self.scout, full_record(status="claimed"))
         response = self.get()
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"delivery_id": D1, "status": "claimed", "from": "daneel", "to": "scout", "updated_at": MTIME})
+        self.assertEqual(response.json(), {"delivery_id": D1, "status": "claimed", "from": "alice", "to": "scout", "updated_at": MTIME})
 
     def test_a_receipt_in_the_root_home_says_to_default(self):
         self.put(self.root, full_record(delivery_id=D2, status="queued"))
-        self.assertEqual(self.get(D2).json(), {"delivery_id": D2, "status": "queued", "from": "daneel", "to": "default", "updated_at": MTIME})
+        self.assertEqual(self.get(D2).json(), {"delivery_id": D2, "status": "queued", "from": "alice", "to": "default", "updated_at": MTIME})
 
     def test_every_status_is_passed_through_and_the_status_follows_the_file(self):
         for status in ("queued", "claimed", "settled", "failed", "cancelled", "ambiguous"):
@@ -128,13 +131,13 @@ class DeliveriesApiTest(unittest.TestCase):
         self.assertEqual(set(self.get().json()), KEYS, "only the owner's body carries from, to and updated_at")
 
     def test_a_prefix_of_the_owner_is_not_the_owner(self):
-        self.put(self.scout, full_record(author="bot:daneel2"))
-        self.assertUnknown(self.get(bot="daneel"), D1)
-        self.put(self.scout, full_record(author="bot:dan"))
-        self.assertUnknown(self.get(bot="daneel"), D1)
+        self.put(self.scout, full_record(author="bot:alice2"))
+        self.assertUnknown(self.get(bot="alice"), D1)
+        self.put(self.scout, full_record(author="bot:ali"))
+        self.assertUnknown(self.get(bot="alice"), D1)
 
     def test_a_record_without_an_owner_belongs_to_nobody(self):
-        for author in (None, "", {"id": None}, {"id": "daneel"}, {"id": "user:daneel"}, [], "bot:daneel"):
+        for author in (None, "", {"id": None}, {"id": "alice"}, {"id": "user:alice"}, [], "bot:alice"):
             record = full_record()
             record["author"] = author
             self.put(self.scout, record)
@@ -158,8 +161,8 @@ class DeliveriesApiTest(unittest.TestCase):
         self.assertEqual(reads, [], "a bad id is refused before any file is read")
 
     def test_a_bad_bot_gets_no_status_even_for_an_id_that_exists(self):
-        self.put(self.scout, full_record(author="bot:Daneel"))
-        for bad in ("Daneel", "dane el", "a" * 65, "", "da/neel", "dan.eel"):
+        self.put(self.scout, full_record(author="bot:Alice"))
+        for bad in ("Alice", "ali ce", "a" * 65, "", "al/ice", "ali.ce"):
             self.assertUnknown(self.get(bot=bad), D1)
 
     def test_the_bot_query_is_required(self):
@@ -190,12 +193,12 @@ class DeliveriesApiTest(unittest.TestCase):
         self.watch._read_delivery = lambda home, delivery_id: full_record() if home == self.scout else None  # the file is not where the stat looks
         self.path(self.scout, D1).unlink()
         body = self.get().json()
-        self.assertEqual((body["status"], body["from"], body["to"], body["updated_at"]), ("settled", "daneel", "scout", None))
+        self.assertEqual((body["status"], body["from"], body["to"], body["updated_at"]), ("settled", "alice", "scout", None))
 
     # ---- what never leaves ----------------------------------------------------------------------------------------
     def test_the_response_never_holds_the_message_the_reply_a_principal_or_a_home_even_when_the_record_has_them(self):
         self.put(self.scout, full_record(extra_secret="X-LEAK"))
-        for bot in ("daneel", "scout"):  # the owner, and a stranger
+        for bot in ("alice", "scout"):  # the owner, and a stranger
             response = self.get(bot=bot)
             body = response.json()
             self.assertTrue(set(body) <= KEYS, body)
@@ -212,9 +215,9 @@ class DeliveriesApiTest(unittest.TestCase):
     def test_it_is_get_only_and_has_no_listing(self):
         self.put(self.scout, full_record())
         for method in ("post", "put", "delete", "patch"):
-            self.assertEqual(getattr(self.http, method)(f"{BASE}/deliveries/{D1}", params={"bot": "daneel"}).status_code, 405, method)
-        self.assertIn(self.http.get(f"{BASE}/deliveries", params={"bot": "daneel"}).status_code, (404, 405))
-        self.assertEqual(self.http.get(f"{BASE}/deliveries/", params={"bot": "daneel"}).status_code, 404)
+            self.assertEqual(getattr(self.http, method)(f"{BASE}/deliveries/{D1}", params={"bot": "alice"}).status_code, 405, method)
+        self.assertIn(self.http.get(f"{BASE}/deliveries", params={"bot": "alice"}).status_code, (404, 405))
+        self.assertEqual(self.http.get(f"{BASE}/deliveries/", params={"bot": "alice"}).status_code, 404)
 
     def test_it_does_not_change_the_receipt(self):
         self.put(self.scout, full_record())
